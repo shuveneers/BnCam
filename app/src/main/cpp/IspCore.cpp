@@ -6906,6 +6906,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             baselinePhysicalChroma={};
 #endif
     }
+    // New luma coherency gate follows the exact Single Frame / Spectra OFF chroma authority.
+    baselinePhysicalLuma.adaptiveCoherentLuma = neutralDefaultRaw && baselinePhysicalChroma.protectCoherentDetail;
     // Downstream covariance stays a conservative pre-filter prediction: adaptive support is
     // data-dependent. Do not claim a measured posterior from a global colour-field variance.
     bncam::spectra2::NoiseState preWbNoiseState = residualNoiseState.postDemosaic;
