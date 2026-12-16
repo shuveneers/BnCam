@@ -52,22 +52,8 @@ object Routes {
     const val LENS_RAW_STREAM_BINDING = "lens_detail/{lensId}/raw_stream_binding"
     const val PROFILE_LIST = "profile_list/{lensId}/{profileCount}"
     const val PROFILE_EDIT = "profile_edit/{lensId}/{profileIndex}"
-    const val PROFILE_JPEG = "profile_edit/{lensId}/{profileIndex}/jpeg"
-    const val PROFILE_SPECTRA = "profile_edit/{lensId}/{profileIndex}/noise/spectra" // legacy deep link -> Neural Denoise
-    const val PROFILE_CAPTURE_EXPOSURE = "profile_edit/{lensId}/{profileIndex}/capture/exposure"
-    const val PROFILE_DENOISE = "profile_edit/{lensId}/{profileIndex}/isp/denoise"
-    const val PROFILE_LIGHT_SHADOW = "profile_edit/{lensId}/{profileIndex}/isp/light_shadow"
-    const val PROFILE_AWB = "profile_edit/{lensId}/{profileIndex}/isp/awb"
-    const val PROFILE_COLOR_MANAGER = "profile_edit/{lensId}/{profileIndex}/isp/color_manager"
-    const val PROFILE_EXPOSURE = "profile_edit/{lensId}/{profileIndex}/isp/exposure" // legacy deep link
-    const val PROFILE_TONAL_RANGE = "profile_edit/{lensId}/{profileIndex}/isp/tonal_range"
-    const val PROFILE_CONTRAST_LOCAL_TONE = "profile_edit/{lensId}/{profileIndex}/isp/contrast_local_tone"
-    const val PROFILE_CURVES = "profile_edit/{lensId}/{profileIndex}/isp/curves"
-    const val PROFILE_PRESENCE = "profile_edit/{lensId}/{profileIndex}/isp/presence"
-    const val PROFILE_SHARPNESS = "profile_edit/{lensId}/{profileIndex}/isp/sharpness"
+    const val PROFILE_ORIGINAL = "profile_edit/{lensId}/{profileIndex}/original"
     const val PROFILE_TRANSFER = "profile_edit/{lensId}/{profileIndex}/others/transfer"
-    const val PROFILE_OTHER_SETTINGS = "profile_edit/{lensId}/{profileIndex}/others/settings"
-    const val PROFILE_MULTI_FRAME = "profile_edit/{lensId}/{profileIndex}/raw/multi_frame"
     const val VENDOR_TAG_MANAGEMENT = "vendor_tag_management"
 
     const val LENS_ADVANCED_NOISE_CALIBRATION = "lens_detail/{lensId}/noise_model/advanced"
@@ -87,22 +73,8 @@ object Routes {
     fun lensRawStreamBinding(lensId: String) = "lens_detail/${encodeRouteArg(lensId)}/raw_stream_binding"
     fun profileList(lensId: String, count: Int) = "profile_list/${encodeRouteArg(lensId)}/$count"
     fun profileEdit(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index"
-    fun profileJpeg(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/jpeg"
-    fun profileSpectra(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/noise/spectra"
-    fun profileCaptureExposure(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/capture/exposure"
-    fun profileDenoise(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/denoise"
-    fun profileLightShadow(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/light_shadow"
-    fun profileAwb(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/awb"
-    fun profileColorManager(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/color_manager"
-    fun profileExposure(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/exposure"
-    fun profileTonalRange(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/tonal_range"
-    fun profileContrastLocalTone(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/contrast_local_tone"
-    fun profileCurves(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/curves"
-    fun profilePresence(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/presence"
-    fun profileSharpness(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/isp/sharpness"
+    fun profileOriginal(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/original"
     fun profileTransfer(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/others/transfer"
-    fun profileOtherSettings(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/others/settings"
-    fun profileMultiFrame(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/raw/multi_frame"
 }
 
 private fun profileEditRouteFor(profileId: String): String? {
@@ -736,207 +708,24 @@ fun AppNavigation() {
                             )
                         }
                     },
-                    onNavigateToJpegTuning = {
-                        navController.navigate(Routes.profileJpeg(lensId, index))
-                    },
-                    onNavigateToShotBias = {
-                        navController.navigate(Routes.profileCaptureExposure(lensId, index))
-                    },
-                    onNavigateToDenoise = {
-                        navController.navigate(Routes.profileDenoise(lensId, index))
-                    },
-                    onNavigateToLightShadow = {
-                        navController.navigate(Routes.profileLightShadow(lensId, index))
-                    },
-                    onNavigateToCurves = {
-                        navController.navigate(Routes.profileCurves(lensId, index))
-                    },
-                    onNavigateToAwb = {
-                        navController.navigate(Routes.profileAwb(lensId, index))
-                    },
-                    onNavigateToColorManager = {
-                        navController.navigate(Routes.profileColorManager(lensId, index))
-                    },
-                    onNavigateToSharpness = {
-                        navController.navigate(Routes.profileSharpness(lensId, index))
+                    onNavigateToOriginalSettings = {
+                        navController.navigate(Routes.profileOriginal(lensId, index))
                     },
                     onNavigateToProfileTransfer = {
                         navController.navigate(Routes.profileTransfer(lensId, index))
                     },
-                    onNavigateToOtherSettings = {
-                        navController.navigate(Routes.profileOtherSettings(lensId, index))
-                    },
-                    onNavigateToMultiFrame = {
-                        navController.navigate(Routes.profileMultiFrame(lensId, index))
-                    },
                     onNavigateBack = { navController.popBackStack() }
                 )
             }
 
             composable(
-                route = Routes.PROFILE_SPECTRA,
+                route = Routes.PROFILE_ORIGINAL,
                 arguments = listOf(
                     navArgument("lensId") { type = NavType.StringType },
                     navArgument("profileIndex") { type = NavType.IntType }
                 )
             ) { entry ->
-                ProfileDenoiseSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-
-            composable(
-                route = Routes.PROFILE_CAPTURE_EXPOSURE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileCaptureExposureSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_DENOISE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileDenoiseSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_LIGHT_SHADOW,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileLightShadowSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_AWB,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                val lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId"))
-                val profileIndex = entry.arguments?.getInt("profileIndex") ?: 1
-                AwbCalibrationSettingsScreen(
-                    profileId = "${lensId}_profile_$profileIndex",
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_COLOR_MANAGER,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfilePresenceSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_EXPOSURE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileExposureSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_TONAL_RANGE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileTonalRangeSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_CONTRAST_LOCAL_TONE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileContrastLocalToneSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_CURVES,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileCurveSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_PRESENCE,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfilePresenceSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_SHARPNESS,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileSharpnessSettingsScreen(
+                OriginalSettingsScreen(
                     lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
                     profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
                     onNavigateBack = { navController.popBackStack() }
@@ -952,48 +741,6 @@ fun AppNavigation() {
             ) { entry ->
                 ProfileImportExportScreen(
                     lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_OTHER_SETTINGS,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileOtherSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_MULTI_FRAME,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                ProfileMultiFrameSettingsScreen(
-                    lensId = Routes.parseRouteArg(entry.arguments?.getString("lensId")),
-                    profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
-                    onNavigateBack = { navController.popBackStack() }
-                )
-            }
-
-            composable(
-                route = Routes.PROFILE_JPEG,
-                arguments = listOf(
-                    navArgument("lensId") { type = NavType.StringType },
-                    navArgument("profileIndex") { type = NavType.IntType }
-                )
-            ) { entry ->
-                JpegTuningScreen(
-                    lensId = entry.arguments?.getString("lensId") ?: "0",
                     profileIndex = entry.arguments?.getInt("profileIndex") ?: 1,
                     onNavigateBack = { navController.popBackStack() }
                 )

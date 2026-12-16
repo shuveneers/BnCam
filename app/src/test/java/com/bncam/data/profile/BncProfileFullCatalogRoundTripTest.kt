@@ -1,7 +1,6 @@
 package com.bncam.data.profile
 
 import com.bncam.core.quality.LibpatcherProfileResolver
-import com.bncam.core.quality.ProfileCurveDefaults
 import com.bncam.data.settings.CaptureSettingKeys
 import com.bncam.data.settings.ProfileIspKeys
 import com.bncam.data.settings.ProfileSettingSpec
@@ -20,29 +19,25 @@ class BncProfileFullCatalogRoundTripTest {
     @Test
     fun `complete production profile catalog has portable defaults and no duplicate typed keys`() {
         val specs = completeSpecs()
-        assertTrue("Portable catalog unexpectedly small: ${specs.size}", specs.size >= 70)
+        assertEquals(30, specs.size)
         assertEquals(specs.size, specs.distinctBy { "${it.type}:${it.key}" }.size)
         assertTrue(specs.all { it.portableDefault != null })
 
         val exportedKeys = specs.map { it.key }.toSet()
-        val compatibilityOnlyIspKeys = setOf(ProfileIspKeys.SPECTRA_STRENGTH, ProfileIspKeys.LOCAL_TONE_BIAS)
         val expectedPortableIspKeys = ProfileIspKeys::class.java.declaredFields
             .filter { it.type == String::class.java }
             .mapNotNull { it.get(null) as? String }
-            .toSet() - compatibilityOnlyIspKeys
+            .toSet()
         assertTrue(
             "Missing Profile V3 ISP keys: ${expectedPortableIspKeys - exportedKeys}",
             exportedKeys.containsAll(expectedPortableIspKeys)
         )
-        assertFalse(ProfileIspKeys.SPECTRA_STRENGTH in exportedKeys)
+        assertFalse("spectra_profile_strength" in exportedKeys)
 
         val expectedPortableCaptureKeys = setOf(
-            CaptureSettingKeys.ALIGNMENT_METHOD,
-            CaptureSettingKeys.FUSION_METHOD,
             CaptureSettingKeys.FUSION_FRAMES_YUV,
             CaptureSettingKeys.FUSION_FRAMES_RAW10,
             CaptureSettingKeys.FUSION_FRAMES_RAW_SENSOR,
-            CaptureSettingKeys.EXPOSURE_STRATEGY,
             CaptureSettingKeys.SHOT_BIAS_EXPOSURE,
             CaptureSettingKeys.SHOT_BIAS_MAX_FRAME_EXPOSURE,
             CaptureSettingKeys.CAPTURE_EV_BIAS,
@@ -63,20 +58,11 @@ class BncProfileFullCatalogRoundTripTest {
             CaptureSettingKeys.PHONE_ASSISTANCE_SENSORS
         ).forEach { assertFalse("Non-profile setting leaked into .bnc: $it", it in exportedKeys) }
 
-        listOf("awb_mode", "awb_brand", "awb_preset", "awb_kelvin", "awb_model", "awb_tint")
-            .forEach { assertTrue("Missing AWB key $it", it in exportedKeys) }
-        val type = ProfileCurveDefaults.TYPE_TONE
-        assertTrue(ProfileCurveDefaults.presetKey(type) in exportedKeys)
-        repeat(ProfileCurveDefaults.nodeCount(type)) { index ->
-            assertTrue(ProfileCurveDefaults.pointKey(type, index) in exportedKeys)
-        }
-        assertTrue(ProfileCurveDefaults.presetKey(ProfileCurveDefaults.TYPE_GAMMA) in exportedKeys)
-        assertTrue(ProfileCurveDefaults.presetKey(ProfileCurveDefaults.TYPE_SECT) in exportedKeys)
-        listOf(ProfileCurveDefaults.TYPE_GAMMA, ProfileCurveDefaults.TYPE_SECT).forEach { curveType ->
-            repeat(ProfileCurveDefaults.nodeCount(curveType)) { index ->
-                assertTrue(ProfileCurveDefaults.pointKey(curveType, index) in exportedKeys)
-            }
-        }
+        val awbKeys = setOf("awb_mode", "awb_rg_coefficient", "awb_bg_coefficient",
+            "awb_green_split_mode", "awb_preset_id", "awb_preset_strength", "awb_manual_grgb_ratio",
+            "awb_imported_name", "awb_imported_format", "awb_custom_points", "awb_imported_grgb_ratio")
+        assertEquals(expectedPortableIspKeys + expectedPortableCaptureKeys + awbKeys, exportedKeys)
+        assertFalse(exportedKeys.any { it.startsWith("curve_") || it.startsWith("tone_") })
     }
 
     @Test
@@ -176,15 +162,9 @@ class BncProfileFullCatalogRoundTripTest {
         specs.forEachIndexed { index, spec ->
             when (spec.type) {
                 ProfileSettingValueType.FLOAT -> floats[spec.key] = when {
-                    spec.key == ProfileIspKeys.SPECTRA_DYNAMIC_ISO -> 0.55f
-                    spec.key == ProfileIspKeys.DETAIL_NR_LUMINANCE -> 0.45f
-                    spec.key == ProfileIspKeys.DETAIL_NR_LUMINANCE_DETAIL -> 0.60f
-                    spec.key == ProfileIspKeys.DETAIL_NR_LUMINANCE_CONTRAST -> 0.35f
-                    spec.key == ProfileIspKeys.DETAIL_NR_COLOR -> 0.50f
-                    spec.key == ProfileIspKeys.DETAIL_NR_COLOR_DETAIL -> 0.55f
-                    spec.key == ProfileIspKeys.DETAIL_NR_COLOR_SMOOTHNESS -> 0.65f
-                    spec.key.startsWith("curve_") && spec.key.contains("_point_") -> ((index % 8) + 1) / 10f
-                    spec.key == CaptureSettingKeys.MERGE_STRICTNESS -> 0.65f
+                    spec.key == ProfileIspKeys.DETAIL_SHARPENING_EDGE -> -0.75f
+                    spec.key == ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER -> 0.6f
+                    spec.key.startsWith("awb_") -> 1f
                     else -> if (index % 2 == 0) 0.35f else -0.25f
                 }
                 ProfileSettingValueType.INT -> ints[spec.key] = when (spec.key) {

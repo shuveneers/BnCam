@@ -49,7 +49,6 @@ import com.bncam.core.isp.raw10.DngWriter
 import com.bncam.core.isp.raw.Raw16RenderInput
 import com.bncam.core.isp.raw.DemosaicAfHints
 import com.bncam.core.isp.raw.SingleRaw16FrameBuilder
-import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.NoiseModelPublicationState
 import com.bncam.core.quality.NoiseModelTrace
 import com.bncam.core.quality.NoiseModelTraceFrame
@@ -1788,12 +1787,6 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("AWB Calibration", "GR/GB", calibration.awbGrGbRatio?.toString() ?: "not supplied")
                 shotLogger.recordPipelineEvent("AWB Calibration", "G_even/G_odd", calibration.awbGreenEvenOddRatio.toString())
                 shotLogger.recordPipelineEvent("AWB Calibration", "DNG Override", "false")
-            }
-            renderQualityConfig.commonPostRender?.debugPairs()?.forEach { (key, value) ->
-                shotLogger.recordPipelineEvent("Common Post-Render", key, value)
-            }
-            renderQualityConfig.outputEncode?.debugPairs()?.forEach { (key, value) ->
-                shotLogger.recordPipelineEvent("Output Encode", key, value)
             }
         }
         val rawJpegContractFailure = when {

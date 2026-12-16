@@ -32,30 +32,25 @@ class Phase7ProfileControlSemanticsContractTest {
     }
 
     @Test
-    fun sharpnessUiUsesV3MethodOwnershipAndExplicitRanges() {
+    fun sharpnessUiUsesIndependentControlsAndExplicitRanges() {
         val src = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        assertTrue(src.contains("title = \"Sharp choice\""))
-        listOf(
-            "ProfileIspKeys.DETAIL_SHARPENING_AMOUNT",
-            "ProfileIspKeys.DETAIL_SHARPENING_EDGE",
-            "ProfileIspKeys.DETAIL_SHARPENING_DETAIL",
-            "ProfileIspKeys.DETAIL_SHARPENING_MASKING"
-        ).forEach { key ->
-            val keyIndex = src.indexOf("key = $key")
-            assertTrue(keyIndex >= 0, "Missing V3 Normal Sharp control for $key")
-            val rangeStart = src.lastIndexOf("ProfileRangeSlider(", keyIndex)
-            val signedStart = src.lastIndexOf("ProfileSignedSlider(", keyIndex)
-            assertTrue(rangeStart > signedStart, "$key must use ProfileRangeSlider")
+        val sharpness = src.substringAfter("Sharpness & Detail").substringBefore("Verified Image Adjustments")
+        assertTrue(sharpness.substringBefore("ProfileRangeSlider(").contains("ProfileSignedSlider("))
+        assertTrue(sharpness.contains("key = ProfileIspKeys.DETAIL_SHARPENING_AMOUNT"))
+        for (suffix in listOf("EDGE", "DETAIL", "LEGIBILITY", "ANTI_ZIPPER")) {
+            val marker = "key = ProfileIspKeys.DETAIL_SHARPENING_$suffix"
+            val expected = if (suffix == "ANTI_ZIPPER") "0f..1f" else "-1f..1f"
+            assertTrue(sharpness.contains(marker))
+            assertTrue(sharpness.substringAfter(marker).substringBefore("formatter").contains("valueRange = $expected"))
         }
-        assertTrue(src.contains("Polysharp Radius Small (not connected)"))
-        assertTrue(src.contains("Polysharp Radius Medium (not connected)"))
-        assertTrue(src.contains("Polysharp Radius Large (not connected)"))
+        assertTrue(!src.contains("Polysharp"))
+        assertTrue(!src.contains("DETAIL_SHARPENING_MASKING"))
     }
 
     @Test
     fun neuralMasterAndAdaptiveResponseAreFixedBinaryRuntimeAuthorities() {
         val src = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        val block = src.substringAfter("fun ProfileDenoiseSettingsScreen").substringBefore("fun ProfileMultiFrameSettingsScreen")
+        val block = src.substringAfter("fun DenoiseSection").substringBefore("fun FusionSection")
         assertTrue(!block.contains("title = \"Strength\""))
         assertTrue(!block.contains("key = ProfileIspKeys.NEURAL_DENOISE_STRENGTH"))
         assertTrue(!block.contains("key = ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
@@ -67,12 +62,12 @@ class Phase7ProfileControlSemanticsContractTest {
     @Test
     fun profileHasOneNeuralDenoisePageAndNoNoiseModelIsoControls() {
         val src = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
+        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
         val lensNoiseModel = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/NoiseModelSettingsScreen.kt")
-        val neuralBlock = src.substringAfter("fun ProfileDenoiseSettingsScreen").substringBefore("fun ProfileMultiFrameSettingsScreen")
+        val neuralBlock = src.substringAfter("fun DenoiseSection").substringBefore("fun FusionSection")
 
         assertTrue(!src.contains("fun ProfileSpectraSettingsScreen"))
-        assertTrue(neuralBlock.contains("SettingsTopicScaffold(\"Neural Denoise\""))
+        assertTrue(neuralBlock.contains("title = \"Neural Denoise\""))
         assertTrue(neuralBlock.contains("title = \"Enabled\""))
         assertTrue(!neuralBlock.contains("title = \"Strength\""))
         assertTrue(neuralBlock.contains("title = \"Luma\""))
@@ -90,13 +85,13 @@ class Phase7ProfileControlSemanticsContractTest {
 
     @Test
     fun awbIsProfileOwnedPortableStateAndNotLensHardwareUi() {
-        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
+        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
         val lensUi = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/LensDetailScreen.kt")
         val awbUi = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/AwbCalibrationSettingsScreen.kt")
         val catalog = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
         val store = source("src/main/java/com/bncam/data/settings/ProfileAwbCalibrationSettingsStore.kt")
 
-        assertTrue(editor.contains("title = \"AWB\""))
+        assertTrue(editor.contains("ProfileAwbSection(profileId)"))
         assertTrue(!lensUi.contains("title = \"AWB\""))
         assertTrue(awbUi.contains("ProfileAwbCalibrationSettingsStore"))
         assertTrue(awbUi.contains("LensAwbCalibrationModes.AUTO"))

@@ -1861,15 +1861,9 @@ class BnCameraManager(private val context: Context) {
         sessionTransitionScope.launch {
             val repo = SettingsRepository(context)
             val loaded = CaptureExposurePreferences.fromPersisted(
-                priorityMode = repo.getProfileString(
-                    profileId, CaptureSettingKeys.EXPOSURE_PRIORITY_MODE, "Balanced"
-                ).first(),
-                shutterMultiplier = repo.getProfileFloat(
-                    profileId, CaptureSettingKeys.SHUTTER_PRIORITY_MULTIPLIER, 1.0f
-                ).first(),
-                isoMultiplier = repo.getProfileFloat(
-                    profileId, CaptureSettingKeys.ISO_PRIORITY_MULTIPLIER, 1.0f
-                ).first(),
+                priorityMode = null,
+                shutterMultiplier = 1f,
+                isoMultiplier = 1f,
                 captureEvBias = repo.getProfileFloat(
                     profileId, CaptureSettingKeys.CAPTURE_EV_BIAS, 0.0f
                 ).first(),
@@ -2766,27 +2760,14 @@ class BnCameraManager(private val context: Context) {
                         quality.cfaPattern, calibrationResult, quality.finalCalibration
                     ),
                     focusDetailPriority = calibrationResult?.let { rawPreviewFocusDetailPriority(it) } ?: 0f,
-                    profileToneExposure = quality.profileToneTuning.exposure,
-                    profileToneHighlights = quality.profileToneTuning.highlights,
-                    profileToneShadows = quality.profileToneTuning.shadows,
-                    profileToneWhites = quality.profileToneTuning.whites,
-                    profileToneBlacks = quality.profileToneTuning.blacks,
-                    profileToneContrast = quality.profileToneTuning.contrast,
-                    profileLocalToneBias = quality.profileToneTuning.localToneBias,
-                    profileSaturation = quality.profileColorTuning.saturation,
+                    profileSaturation = quality.profileColorTuning.nativeSaturation,
                     profileContrast = quality.profileColorTuning.contrast,
-                    profileVibrance = quality.profileColorTuning.vibrance,
-                    profilePop = quality.profileColorTuning.pop,
-                    profileColorRecovery = quality.profileColorTuning.colorRecovery,
                     // Capture sharpening remains separate from the RAW live view. RAW preview
                     // denoise has been removed; only a neutral focus-detail transport remains.
                     profileDetailAmount = 0f,
                     profileDetailRadius = 1f,
                     profileDetailDetail = 0.25f,
                     profileDetailMasking = 0f,
-                    toneCurve = quality.curves.toneNodes.toFloatArray(),
-                    gammaCurve = quality.curves.gammaNodes.toFloatArray(),
-                    sectionCurve = quality.curves.sectionNodes.toFloatArray(),
                     rotationDegrees = rawPreviewRotationDegrees(characteristics),
                     calibrationSensorId = calibrationCameraId,
                     staticBlackLevels = staticPreviewBlack,
@@ -2936,9 +2917,6 @@ class BnCameraManager(private val context: Context) {
             .coerceAtLeast(0L)
         // Bootstrap obeys the same ownership rule as steady-state preview.
         val exposureGain = 1.0f
-        fun linearCurve(size: Int) = FloatArray(size) { index ->
-            index.toFloat() / (size - 1).coerceAtLeast(1).toFloat()
-        }
         val bootstrapCfaPattern = characteristics.get(
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT
         ) ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
@@ -2961,25 +2939,12 @@ class BnCameraManager(private val context: Context) {
                 bootstrapCfaPattern, calibrationResult, null
             ),
             focusDetailPriority = calibrationResult?.let { rawPreviewFocusDetailPriority(it) } ?: 0f,
-            profileToneExposure = 0f,
-            profileToneHighlights = 0f,
-            profileToneShadows = 0f,
-            profileToneWhites = 0f,
-            profileToneBlacks = 0f,
-            profileToneContrast = 0f,
-            profileLocalToneBias = 0f,
             profileSaturation = 0f,
             profileContrast = 0f,
-            profileVibrance = 0f,
-            profilePop = 0f,
-            profileColorRecovery = 0f,
             profileDetailAmount = 0f,
             profileDetailRadius = 1f,
             profileDetailDetail = 0.25f,
             profileDetailMasking = 0f,
-            toneCurve = linearCurve(16),
-            gammaCurve = linearCurve(16),
-            sectionCurve = linearCurve(7),
             rotationDegrees = rawPreviewRotationDegrees(characteristics),
             calibrationSensorId = calibrationCameraId,
             staticBlackLevels = staticBlack?.let { floatArrayOf(

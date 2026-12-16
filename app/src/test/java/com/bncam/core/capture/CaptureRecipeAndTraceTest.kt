@@ -6,10 +6,8 @@ import com.bncam.core.output.CapturePublicationResult
 import com.bncam.core.output.CaptureWarning
 import com.bncam.core.output.CaptureWarningCode
 import com.bncam.core.output.StringCaptureArtifacts
-import com.bncam.core.quality.CurveRuntimeConfig
 import com.bncam.core.quality.DemosaicMode
 import com.bncam.core.quality.RenderQualityPreferencesSnapshot
-import com.bncam.core.quality.ResolvedIspSettings
 import com.bncam.core.tracing.CaptureTraceRecorder
 import com.bncam.core.tracing.CaptureTraceSection
 import com.bncam.data.settings.ResolvedLensHardwareSettings
@@ -58,16 +56,16 @@ class CaptureRecipeAndTraceTest {
         assertTrue(first.contains("\"requestedFrameCount\":40"))
         assertTrue(first.contains("\"effectiveFrameCount\":25"))
         assertTrue(first.contains("\"spectraProfile\""))
-        assertTrue(first.contains("\"spectraStrength\""))
+        assertTrue(first.contains("\"neuralMasterAuthority\""))
         assertTrue(first.contains("\"spectraLuma\""))
         assertTrue(first.contains("\"spectraChroma\""))
         assertTrue(first.contains("\"spectraDetailProtection\""))
         assertTrue(first.contains("\"spectraLowFrequency\""))
-        assertTrue(first.contains("\"noiseReductionProfile\""))
-        assertTrue(first.contains("\"luminance\""))
-        assertTrue(first.contains("\"luminanceDetail\""))
-        assertTrue(first.contains("\"colorSmoothness\""))
-        assertTrue(first.contains("\"resolvedSettings\""))
+        assertFalse(first.contains("\"noiseReductionProfile\""))
+        assertFalse(first.contains("CurveNodes"))
+        assertTrue(first.contains("\"nativeSaturation\""))
+        assertTrue(first.contains("\"detailProfile\""))
+        assertTrue(first.contains("\"antiZipper\""))
         assertTrue(first.contains("\"CUSTOM_CONFIGURED_REDACTED\""))
         assertFalse(first.contains("/private/camera/path"))
         assertFalse(first.contains("raw16Bytes"))
@@ -174,17 +172,8 @@ class CaptureRecipeAndTraceTest {
             profileId = "profile-1",
             frameSourceFormat = ImageFormat.RAW10,
             captureMode = CaptureStrategy.MULTI_FRAME_ZSL,
-            resolvedIspSettings = ResolvedIspSettings(
-                profileId = "profile-1",
-                captureMode = CaptureStrategy.MULTI_FRAME_ZSL,
-                frameSource = "RAW10",
-                routeName = "multi_raw10",
-                activeSettings = emptyList(),
-                hiddenSettings = emptyList()
-            ),
             jpegQuality = 98,
             demosaic = DemosaicMode.resolveForPhase4("Malvar 2004"),
-            curves = CurveRuntimeConfig.linear()
         )
         val lens = ResolvedLensHardwareSettings(
             lensId = "0",

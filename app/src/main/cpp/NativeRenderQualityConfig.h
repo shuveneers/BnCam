@@ -131,11 +131,6 @@ struct NativeRenderQualityConfig {
     float dynamicBlackLevels[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float dynamicWhiteLevel = 65535.0f;
 
-    // Legacy tone-shape ABI fields. Runtime-neutral: Log-LLF-Khronos + profile tone own tone shape.
-    std::vector<float> toneCurve;
-    std::vector<float> gammaCurve;
-    std::vector<float> sectionCurve;
-
     // White balance
     float wbRed = 1.0f;
     float wbGreenEven = 1.0f;
@@ -159,29 +154,9 @@ struct NativeRenderQualityConfig {
     float profileSpectraDetailProtection = 0.0f;
     float profileSpectraLowFrequency = 0.0f;
 
-    // Legacy Profile-NR ABI slots. They no longer own RAW or YUV pixels.
-    float profileNrLuminance = 0.0f;
-    float profileNrLuminanceDetail = 0.5f;
-    float profileNrLuminanceContrast = 0.0f;
-    float profileNrColor = 0.0f;
-    float profileNrColorDetail = 0.5f;
-    float profileNrColorSmoothness = 0.5f;
-
-    // Profile-owned render tone. These controls are ISP-only and never Camera2 authority.
-    float profileToneExposure = 0.0f;
-    float profileToneHighlights = 0.0f;
-    float profileToneShadows = 0.0f;
-    float profileToneWhites = 0.0f;
-    float profileToneBlacks = 0.0f;
-    float profileToneContrast = 0.0f;
-    float profileLocalToneBias = 0.0f;
-
-    // Presence / color controls.
+    // Profile saturation and transient viewfinder contrast.
     float profileColorSaturation = 0.0f;
     float profileColorContrast = 0.0f;
-    float profilePresenceVibrance = 0.0f;
-    float profilePresencePop = 0.0f;
-    float profileColorRecovery = 0.0f;
 
     // Profile sharpening authority.
     float profileDetailAmount = bncam::profile_defaults::kDetailAmount;

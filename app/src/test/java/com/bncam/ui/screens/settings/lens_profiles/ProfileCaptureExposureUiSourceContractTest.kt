@@ -11,13 +11,13 @@ class ProfileCaptureExposureUiSourceContractTest {
     private val navigation = File("src/main/java/com/bncam/ui/navigation/AppNavigation.kt").readText()
 
     @Test
-    fun shotBiasIsSeparateFromPostCaptureLightAndShadow() {
-        assertTrue(screen.contains("SettingsTopicScaffold(\"Shot Bias\""))
+    fun shotBiasIsPhysicalAcquisitionOnly() {
+        assertTrue(screen.contains("fun CaptureExposureSection("))
         assertTrue(screen.contains("title = \"Max exposure for a frame\""))
         assertTrue(screen.contains("Capture EV Bias"))
-        assertTrue(screen.contains("post-capture ISP Exposure"))
-        assertTrue(editor.contains("title = \"Shot Bias\""))
-        assertTrue(editor.contains("title = \"Light & Shadow\""))
+        assertTrue(screen.contains("physical sensor-exposure target"))
+        assertTrue(editor.contains("title = \"Original settings\""))
+        assertFalse(editor.contains("title = \"Light & Shadow\""))
         assertFalse(editor.contains("title = \"Exposure strategy\""))
     }
 
@@ -32,10 +32,10 @@ class ProfileCaptureExposureUiSourceContractTest {
     }
 
     @Test
-    fun existingRouteIsRetainedAndWiredFromProfileEditor() {
-        assertTrue(navigation.contains("PROFILE_CAPTURE_EXPOSURE"))
-        assertTrue(navigation.contains("profileCaptureExposure"))
-        assertTrue(navigation.contains("ProfileCaptureExposureSettingsScreen("))
-        assertTrue(navigation.contains("onNavigateToShotBias"))
+    fun singleOriginalRouteIsWiredFromProfileEditor() {
+        assertTrue(navigation.contains("PROFILE_ORIGINAL"))
+        assertTrue(navigation.contains("profileOriginal"))
+        assertTrue(navigation.contains("OriginalSettingsScreen("))
+        assertTrue(navigation.contains("onNavigateToOriginalSettings"))
     }
 }

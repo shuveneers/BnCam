@@ -70,7 +70,7 @@ class Phase2CContractsTest {
     }
 
     @Test
-    fun repositoryUsesIndependentCanonicalProfileKeysAndCopiesBothCounts() {
+    fun copyKeepsFusionCountIndependentFromAppDngCount() {
         val source =
             File(appDir, "src/main/java/com/bncam/data/settings/SettingsRepository.kt")
                 .readText()
@@ -78,17 +78,13 @@ class Phase2CContractsTest {
             source.indexOf("fun getProfileMultiFrameFusionFramesRaw10Flow"),
             source.indexOf("suspend fun setProfileMultiFrameFusionFramesRaw10")
         )
-        val dngRaw10Body = source.substring(
-            source.indexOf("fun getProfileMultiFrameDngMasterFramesRaw10Flow"),
-            source.indexOf("suspend fun setProfileMultiFrameDngMasterFramesRaw10")
-        )
-
         assertTrue(fusionRaw10Body.contains("CaptureSettingKeys.FUSION_FRAMES_RAW10"))
         assertFalse(fusionRaw10Body.contains("DNG_MASTER_FRAMES"))
-        assertTrue(dngRaw10Body.contains("CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10"))
-        assertFalse(dngRaw10Body.contains("FUSION_FRAMES_RAW10"))
-        assertTrue(source.contains("setProfileMultiFrameDngMasterFramesRaw10(toProfileId"))
-        assertTrue(source.contains("setProfileMultiFrameDngMasterFramesRawSensor(toProfileId"))
+        assertFalse(source.contains("getProfileMultiFrameDngMasterFrames"))
+        assertTrue(source.contains("ProfilePreferences.replace(preferences, to, values)"))
+        val recipe = File(appDir, "src/main/java/com/bncam/core/capture/CaptureRecipeFactory.kt").readText()
+        assertTrue(recipe.contains("getOutputModeSettingsFlow()"))
+        assertFalse(recipe.contains("CaptureSettingKeys.DNG_MASTER_FRAMES"))
     }
 
     @Test

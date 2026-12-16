@@ -32,6 +32,7 @@ class LightroomLegacyToneRawCaptureRemovalSourceContractTest {
         assertFalse(isp.contains("uiConfig.shadowLift"))
         assertFalse(isp.contains("uiConfig.toeExponent"))
         assertFalse(isp.contains("uiConfig.softBlackPointAnchor"))
-        assertTrue(isp.contains("applyProfileTonalRanges"))
+        assertFalse(isp.contains("applyProfileTonalRanges"))
+        assertTrue(isp.contains("profileToneAuthority=none"))
     }
 }

@@ -2,7 +2,6 @@ package com.bncam.core.quality
 
 import android.hardware.camera2.CaptureResult
 import com.bncam.core.capture.CaptureRecipe
-import com.bncam.core.capture.noiseReductionProfileMap
 import com.bncam.core.capture.spectraProfileMap
 import com.bncam.core.debug.CapturePerformanceTraceSnapshot
 import com.bncam.core.tracing.StableJson
@@ -159,7 +158,6 @@ object NoiseModelTrace {
     ): Map<String, Any?> {
         val render = recipe?.executionSettings?.renderPreferences
         val noise = render?.noiseTuning ?: ProfileNoiseTuning()
-        val nr = render?.noiseReductionTuning ?: ProfileNoiseReductionTuning()
         return linkedMapOf(
             "spectraMode" to (if (noise.spectraEnabled) "Auto" else "Off"),
             "dynamicIso" to dynamicIsoCoefficient.coerceIn(-1f, 1f),
@@ -168,14 +166,7 @@ object NoiseModelTrace {
             "profileSpectraChroma" to noise.spectraChroma,
             "profileSpectraDetailProtection" to noise.spectraDetailProtection,
             "profileSpectraLowFrequency" to noise.spectraLowFrequency,
-            "detailNrLuminance" to nr.luminance,
-            "detailNrLuminanceDetail" to nr.luminanceDetail,
-            "detailNrLuminanceContrast" to nr.luminanceContrast,
-            "detailNrColor" to nr.color,
-            "detailNrColorDetail" to nr.colorDetail,
-            "detailNrColorSmoothness" to nr.colorSmoothness,
             "allSpectraProfileFields" to render?.spectraProfileMap(),
-            "allNoiseReductionProfileFields" to render?.noiseReductionProfileMap(),
             "demosaicRequested" to render?.demosaic?.requestedMode?.displayName,
             "demosaicResolved" to render?.demosaic?.resolvedAlgorithm?.name
         )

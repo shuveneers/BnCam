@@ -6,164 +6,8 @@ import android.hardware.camera2.CaptureResult
 import com.bncam.core.engine.CaptureStrategy
 import com.bncam.data.settings.ResolvedLensHardwareSettings
 import com.bncam.data.settings.SettingsRepository
-import com.bncam.data.settings.ProfileIspKeys
-import com.bncam.data.settings.ProfileDetailDefaults
-import com.bncam.data.settings.ProfileDetailSettings
-import com.bncam.data.settings.ProfileNoiseReductionDefaults
-import com.bncam.data.settings.ProfileNoiseReductionSettings
-import com.bncam.data.settings.ProfilePlannedDefaults
-import com.bncam.data.settings.ProfileSharpnessMethods
 import kotlinx.coroutines.flow.first
 import java.util.Locale
-
-private const val DEFAULT_JPEG_QUALITY = 98
-
-
-object ProfileCurveDefaults {
-    const val TYPE_TONE = "Tone"
-    const val TYPE_GAMMA = "Gamma"
-    const val TYPE_SECT = "Sect"
-
-    const val PRESET_DEFAULT = "Default"
-    const val PRESET_MANUAL = "Manual"
-    private const val PRESET_LINEAR = "Linear" // legacy alias; hidden because Default is already linear.
-    const val PRESET_GENTLE_CONTRAST = "Gentle Contrast"
-    const val PRESET_SHADOW_LIFT = "Shadow Lift"
-    const val PRESET_HIGHLIGHT_ROLLOFF = "Highlight Roll-Off"
-    const val PRESET_MIDTONE_FOCUS = "Midtone Focus"
-    const val PRESET_SOFT_MATTE = "Soft Matte"
-
-    private const val MANUAL_RESPONSE_FACTOR = 0.45f
-    private const val PRESET_RESPONSE_FACTOR = 0.72f
-
-    private val legacyPresetAliases: Map<String, String> = mapOf(
-        "soft contrast" to PRESET_GENTLE_CONTRAST,
-        "deep shadows" to PRESET_SHADOW_LIFT,
-        "high dynamic" to PRESET_HIGHLIGHT_ROLLOFF,
-        "cinematic muted" to PRESET_SOFT_MATTE,
-        "faded film" to PRESET_SOFT_MATTE,
-        "punchy s-curve" to PRESET_MIDTONE_FOCUS,
-        "linear" to PRESET_DEFAULT
-    )
-
-    val presets: List<String> = listOf(
-        PRESET_DEFAULT,
-        PRESET_MANUAL,
-        PRESET_GENTLE_CONTRAST,
-        PRESET_SHADOW_LIFT,
-        PRESET_HIGHLIGHT_ROLLOFF,
-        PRESET_MIDTONE_FOCUS,
-        PRESET_SOFT_MATTE
-    )
-
-    fun nodeCount(type: String): Int = if (type == TYPE_SECT) 7 else 16
-
-    fun presetKey(type: String): String = when (type) {
-        TYPE_GAMMA -> "curve_gamma_preset"
-        TYPE_SECT -> "curve_sect_preset"
-        else -> "curve_tone_preset"
-    }
-
-    fun pointKey(type: String, index: Int): String = when (type) {
-        TYPE_GAMMA -> "curve_gamma_point_%02d".format(Locale.US, index)
-        TYPE_SECT -> "curve_sect_point_%02d".format(Locale.US, index)
-        else -> "curve_tone_point_%02d".format(Locale.US, index)
-    }
-
-    fun linearNodes(type: String): List<Float> {
-        val count = nodeCount(type).coerceAtLeast(2)
-        return List(count) { index -> index.toFloat() / (count - 1).toFloat() }
-    }
-
-    fun sanitizePreset(preset: String): String {
-        val normalized = preset.trim()
-        presets.firstOrNull { it.equals(normalized, ignoreCase = true) }?.let { return it }
-        return legacyPresetAliases[normalized.lowercase(Locale.US)] ?: PRESET_DEFAULT
-    }
-
-    fun clampNode(value: Float): Float = value.coerceIn(0.0f, 1.0f)
-
-    private fun dampAgainstLinear(type: String, nodes: List<Float>, factor: Float): List<Float> {
-        val linear = linearNodes(type)
-        return nodes.mapIndexed { index, raw ->
-            val base = linear[index]
-            val damped = base + (clampNode(raw) - base) * factor
-            when (index) {
-                0 -> 0.0f
-                nodes.lastIndex -> 1.0f
-                else -> clampNode(damped)
-            }
-        }
-    }
-
-    fun runtimeNodes(type: String, preset: String, nodes: List<Float>): List<Float> {
-        val safePreset = sanitizePreset(preset)
-        return when (safePreset) {
-            PRESET_DEFAULT -> linearNodes(type)
-            PRESET_MANUAL -> dampAgainstLinear(type, nodes, MANUAL_RESPONSE_FACTOR)
-            else -> dampAgainstLinear(type, nodes, PRESET_RESPONSE_FACTOR)
-        }
-    }
-
-    fun isRuntimeCurveActive(type: String, nodes: List<Float>): Boolean {
-        val linear = linearNodes(type)
-        return nodes.indices.any { index ->
-            kotlin.math.abs(clampNode(nodes[index]) - linear[index]) > 0.0015f
-        }
-    }
-
-    private fun toneGentleContrast(): List<Float> = listOf(0.000f, 0.052f, 0.108f, 0.168f, 0.232f, 0.301f, 0.375f, 0.454f, 0.538f, 0.623f, 0.706f, 0.784f, 0.857f, 0.924f, 0.971f, 1.000f)
-    private fun toneShadowLift(): List<Float> = listOf(0.000f, 0.084f, 0.158f, 0.225f, 0.288f, 0.349f, 0.410f, 0.472f, 0.538f, 0.607f, 0.676f, 0.745f, 0.813f, 0.879f, 0.942f, 1.000f)
-    private fun toneHighlightRolloff(): List<Float> = listOf(0.000f, 0.067f, 0.133f, 0.199f, 0.264f, 0.328f, 0.391f, 0.453f, 0.514f, 0.573f, 0.631f, 0.689f, 0.748f, 0.811f, 0.890f, 1.000f)
-    private fun toneMidtoneFocus(): List<Float> = listOf(0.000f, 0.058f, 0.118f, 0.182f, 0.250f, 0.322f, 0.398f, 0.477f, 0.558f, 0.639f, 0.717f, 0.791f, 0.859f, 0.919f, 0.967f, 1.000f)
-    private fun toneSoftMatte(): List<Float> = listOf(0.000f, 0.074f, 0.141f, 0.204f, 0.264f, 0.322f, 0.380f, 0.440f, 0.504f, 0.572f, 0.644f, 0.719f, 0.797f, 0.874f, 0.942f, 1.000f)
-
-    private fun gammaGentleContrast(): List<Float> = listOf(0.000f, 0.049f, 0.104f, 0.163f, 0.228f, 0.299f, 0.376f, 0.458f, 0.543f, 0.627f, 0.708f, 0.784f, 0.854f, 0.920f, 0.969f, 1.000f)
-    private fun gammaShadowLift(): List<Float> = listOf(0.000f, 0.090f, 0.166f, 0.231f, 0.291f, 0.349f, 0.407f, 0.467f, 0.531f, 0.599f, 0.670f, 0.741f, 0.811f, 0.879f, 0.942f, 1.000f)
-    private fun gammaHighlightRolloff(): List<Float> = listOf(0.000f, 0.068f, 0.135f, 0.201f, 0.265f, 0.327f, 0.388f, 0.447f, 0.505f, 0.562f, 0.618f, 0.675f, 0.735f, 0.803f, 0.888f, 1.000f)
-    private fun gammaMidtoneFocus(): List<Float> = listOf(0.000f, 0.056f, 0.115f, 0.178f, 0.245f, 0.317f, 0.394f, 0.476f, 0.562f, 0.646f, 0.723f, 0.793f, 0.855f, 0.914f, 0.964f, 1.000f)
-    private fun gammaSoftMatte(): List<Float> = listOf(0.000f, 0.078f, 0.146f, 0.208f, 0.266f, 0.322f, 0.378f, 0.436f, 0.499f, 0.567f, 0.640f, 0.716f, 0.795f, 0.873f, 0.941f, 1.000f)
-
-    private fun sectGentleContrast(): List<Float> = listOf(0.000f, 0.150f, 0.317f, 0.500f, 0.683f, 0.850f, 1.000f)
-    private fun sectShadowLift(): List<Float> = listOf(0.000f, 0.185f, 0.345f, 0.500f, 0.655f, 0.818f, 1.000f)
-    private fun sectHighlightRolloff(): List<Float> = listOf(0.000f, 0.167f, 0.333f, 0.500f, 0.652f, 0.792f, 1.000f)
-    private fun sectMidtoneFocus(): List<Float> = listOf(0.000f, 0.158f, 0.326f, 0.500f, 0.674f, 0.842f, 1.000f)
-    private fun sectSoftMatte(): List<Float> = listOf(0.000f, 0.176f, 0.338f, 0.500f, 0.662f, 0.824f, 1.000f)
-
-    fun pointsForPreset(type: String, preset: String): List<Float> {
-        val normalizedPreset = sanitizePreset(preset)
-        if (normalizedPreset == PRESET_DEFAULT || normalizedPreset == PRESET_MANUAL) {
-            return linearNodes(type)
-        }
-        val nodes = when (type) {
-            TYPE_GAMMA -> when (normalizedPreset) {
-                PRESET_GENTLE_CONTRAST -> gammaGentleContrast()
-                PRESET_SHADOW_LIFT -> gammaShadowLift()
-                PRESET_HIGHLIGHT_ROLLOFF -> gammaHighlightRolloff()
-                PRESET_MIDTONE_FOCUS -> gammaMidtoneFocus()
-                PRESET_SOFT_MATTE -> gammaSoftMatte()
-                else -> linearNodes(TYPE_GAMMA)
-            }
-            TYPE_SECT -> when (normalizedPreset) {
-                PRESET_GENTLE_CONTRAST -> sectGentleContrast()
-                PRESET_SHADOW_LIFT -> sectShadowLift()
-                PRESET_HIGHLIGHT_ROLLOFF -> sectHighlightRolloff()
-                PRESET_MIDTONE_FOCUS -> sectMidtoneFocus()
-                PRESET_SOFT_MATTE -> sectSoftMatte()
-                else -> linearNodes(TYPE_SECT)
-            }
-            else -> when (normalizedPreset) {
-                PRESET_GENTLE_CONTRAST -> toneGentleContrast()
-                PRESET_SHADOW_LIFT -> toneShadowLift()
-                PRESET_HIGHLIGHT_ROLLOFF -> toneHighlightRolloff()
-                PRESET_MIDTONE_FOCUS -> toneMidtoneFocus()
-                PRESET_SOFT_MATTE -> toneSoftMatte()
-                else -> linearNodes(TYPE_TONE)
-            }
-        }
-        return nodes.map { clampNode(it) }
-    }
-}
 
 data class WhiteBalanceGains(
     val red: Float,
@@ -234,38 +78,6 @@ data class PostProcessingQualityConfig(
     val jpegQuality: Int
 )
 
-data class CurveRuntimeConfig(
-    val tonePreset: String,
-    val toneNodes: List<Float>,
-    val gammaPreset: String,
-    val gammaNodes: List<Float>,
-    val sectionPreset: String,
-    val sectionNodes: List<Float>
-) {
-    val toneActive: Boolean = ProfileCurveDefaults.isRuntimeCurveActive(ProfileCurveDefaults.TYPE_TONE, toneNodes)
-    val gammaActive: Boolean = ProfileCurveDefaults.isRuntimeCurveActive(ProfileCurveDefaults.TYPE_GAMMA, gammaNodes)
-    val sectionActive: Boolean = ProfileCurveDefaults.isRuntimeCurveActive(ProfileCurveDefaults.TYPE_SECT, sectionNodes)
-    val anyActive: Boolean = toneActive || gammaActive || sectionActive
-
-    fun debugPairs(): List<Pair<String, String>> = listOf(
-        "Curve Runtime Active" to anyActive.toString(),
-        "Tone Curve" to "$tonePreset active=$toneActive nodes=${toneNodes.joinToString(prefix = "[", postfix = "]") { String.format(Locale.US, "%.3f", it) }}",
-        "Gamma Curve" to "$gammaPreset active=$gammaActive nodes=${gammaNodes.joinToString(prefix = "[", postfix = "]") { String.format(Locale.US, "%.3f", it) }}",
-        "Section Curve" to "$sectionPreset active=$sectionActive nodes=${sectionNodes.joinToString(prefix = "[", postfix = "]") { String.format(Locale.US, "%.3f", it) }}"
-    )
-
-    companion object {
-        fun linear(): CurveRuntimeConfig = CurveRuntimeConfig(
-            tonePreset = ProfileCurveDefaults.PRESET_DEFAULT,
-            toneNodes = ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_TONE),
-            gammaPreset = ProfileCurveDefaults.PRESET_DEFAULT,
-            gammaNodes = ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_GAMMA),
-            sectionPreset = ProfileCurveDefaults.PRESET_DEFAULT,
-            sectionNodes = ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_SECT)
-        )
-    }
-}
-
 data class ProfileNoiseTuning(
     val spectraEnabled: Boolean = false,
     val spectraLuma: Float = SpectraProfileDefaults.LUMA,
@@ -315,117 +127,46 @@ data class ProfileNoiseTuning(
     )
 }
 
-data class ProfileNoiseReductionTuning(
-    val luminance: Float = ProfileNoiseReductionDefaults.LUMINANCE,
-    val luminanceDetail: Float = ProfileNoiseReductionDefaults.LUMINANCE_DETAIL,
-    val luminanceContrast: Float = ProfileNoiseReductionDefaults.LUMINANCE_CONTRAST,
-    val color: Float = ProfileNoiseReductionDefaults.COLOR,
-    val colorDetail: Float = ProfileNoiseReductionDefaults.COLOR_DETAIL,
-    val colorSmoothness: Float = ProfileNoiseReductionDefaults.COLOR_SMOOTHNESS
-) {
-    fun sanitized(): ProfileNoiseReductionTuning {
-        val safe = ProfileNoiseReductionSettings(
-            luminance, luminanceDetail, luminanceContrast, color, colorDetail, colorSmoothness
-        ).sanitized()
-        return copy(
-            luminance = safe.luminance, luminanceDetail = safe.luminanceDetail,
-            luminanceContrast = safe.luminanceContrast, color = safe.color,
-            colorDetail = safe.colorDetail, colorSmoothness = safe.colorSmoothness
-        )
-    }
-
-    fun debugPairs(): List<Pair<String, String>> = listOf(
-        "Detail NR Luminance" to String.format(Locale.US, "%.0f", luminance * 100f),
-        "Detail NR Luminance Detail" to String.format(Locale.US, "%.0f", luminanceDetail * 100f),
-        "Detail NR Luminance Contrast" to String.format(Locale.US, "%.0f", luminanceContrast * 100f),
-        "Detail NR Color" to String.format(Locale.US, "%.0f", color * 100f),
-        "Detail NR Color Detail" to String.format(Locale.US, "%.0f", colorDetail * 100f),
-        "Detail NR Color Smoothness" to String.format(Locale.US, "%.0f", colorSmoothness * 100f)
-    )
-}
+private fun Float.signedControl() = takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
 
 data class ProfileColorTuning(
-    val vibrance: Float = 0f,
     val saturation: Float = 0f,
-    val pop: Float = 0f,
-    val colorRecovery: Float = 0f,
+    // Temporary viewfinder offset only. Never read from a profile.
     val contrast: Float = 0f
 ) {
-    fun sanitized(): ProfileColorTuning = copy(
-        vibrance = vibrance.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f,
-        saturation = saturation.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f,
-        pop = pop.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
-        colorRecovery = colorRecovery.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f,
-        contrast = contrast.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
-    )
+    fun sanitized() = copy(saturation = saturation.signedControl(), contrast = contrast.signedControl())
 
-    /**
-     * Existing JNI/Vulkan ABIs expose one Saturation float plus dedicated Vibrance/Contrast
-     * floats. When Pop or Color Recovery is active, encode Saturation + Pop + Recovery into an
-     * otherwise-invalid (< -1.5) exact-integer float carrier. 23 payload bits stay exactly
-     * representable in Float32. Plain Saturation is retained byte-for-byte when both new controls
-     * are neutral, so old profiles preserve their established response.
-     */
-    fun nativeSaturationCarrier(): Float {
-        val safe = sanitized()
-        if (safe.pop <= 1.0e-4f && kotlin.math.abs(safe.colorRecovery) <= 1.0e-4f) {
-            return safe.saturation
-        }
-        fun encodeSigned8(value: Float): Int = if (value >= 0f) {
-            128 + (value.coerceIn(0f, 1f) * 127f + 0.5f).toInt().coerceIn(0, 127)
-        } else {
-            128 - ((-value).coerceIn(0f, 1f) * 128f + 0.5f).toInt().coerceIn(0, 128)
-        }
-        val saturationCode = encodeSigned8(safe.saturation)
-        val popCode = (safe.pop * 127f + 0.5f).toInt().coerceIn(0, 127)
-        val recoveryCode = encodeSigned8(safe.colorRecovery)
-        val packed = saturationCode or (popCode shl 8) or (recoveryCode shl 15)
-        return -(packed + 2).toFloat()
-    }
+    // UI and .bnc keep signed values. Only the renderer consumes the recalibrated scale.
+    val nativeSaturation: Float get() = (saturation.signedControl() + 1f) * 0.5f
 
-    fun debugPairs(): List<Pair<String, String>> = listOf(
-        "Profile Color Saturation" to String.format(Locale.US, "%+.2f", saturation),
-        "Profile Color Vibrance" to String.format(Locale.US, "%+.2f", vibrance),
-        "Profile Color Pop" to String.format(Locale.US, "%.0f%%", pop * 100f),
-        "Profile Color Recovery" to String.format(Locale.US, "%+.2f", colorRecovery),
-        "Live Color Contrast Offset" to String.format(Locale.US, "%+.2f", contrast)
+    fun debugPairs() = listOf(
+        "Saturation (with live offset)" to saturation.toString(),
+        "Saturation (renderer)" to nativeSaturation.toString(),
+        "Live contrast offset" to contrast.toString()
     )
 }
 
 data class ProfileDetailTuning(
-    val method: String = ProfileSharpnessMethods.NORMAL,
-    val amount: Float = ProfileDetailDefaults.AMOUNT,
-    val edge: Float = ProfilePlannedDefaults.EDGE_SHARPNESS,
-    val antiZipper: Float = ProfilePlannedDefaults.ANTI_ZIPPER,
-    val legibility: Float = ProfilePlannedDefaults.LEGIBILITY,
-    val radius: Float = ProfileDetailDefaults.RADIUS,
-    val detail: Float = ProfileDetailDefaults.DETAIL,
-    val masking: Float = ProfileDetailDefaults.MASKING
+    val amount: Float = 0f,
+    val edge: Float = 0f,
+    val antiZipper: Float = 0f,
+    val legibility: Float = 0f,
+    val detail: Float = 0f
 ) {
-    fun sanitized(): ProfileDetailTuning {
-        val safe = ProfileDetailSettings(amount, radius, detail, masking).sanitized()
-        return copy(
-            method = ProfileSharpnessMethods.sanitize(method),
-            amount = safe.amount,
-            edge = edge.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: ProfilePlannedDefaults.EDGE_SHARPNESS,
-            antiZipper = antiZipper.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: ProfilePlannedDefaults.ANTI_ZIPPER,
-            legibility = legibility.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: ProfilePlannedDefaults.LEGIBILITY,
-            radius = safe.radius,
-            detail = safe.detail,
-            masking = safe.masking
-        )
-    }
+    fun sanitized() = copy(
+        amount = amount.signedControl(),
+        edge = edge.signedControl(),
+        antiZipper = antiZipper.signedControl().coerceAtLeast(0f),
+        legibility = legibility.signedControl(),
+        detail = detail.signedControl()
+    )
 
-
-    fun debugPairs(): List<Pair<String, String>> = listOf(
-        "Detail Sharpening Method" to method,
-        "Global Sharpness" to String.format(Locale.US, "%+.2f", amount.coerceIn(-1f, 1f)),
-        "Edge" to String.format(Locale.US, "%+.2f", edge.coerceIn(-1f, 1f)),
-        "Anti-zipper" to String.format(Locale.US, "%.2f", antiZipper.coerceIn(0f, 1f)),
-        "Legibility" to String.format(Locale.US, "%+.2f", legibility.coerceIn(-1f, 1f)),
-        "Detail Sharpening Radius" to String.format(Locale.US, "%.2f", radius),
-        "Detail" to String.format(Locale.US, "%+.2f", detail.coerceIn(-1f, 1f)),
-        "Detail Sharpening Masking" to String.format(Locale.US, "%.0f", masking.coerceIn(0f, 1f) * 100f)
+    fun debugPairs() = listOf(
+        "JPEG global sharpness" to amount.toString(),
+        "JPEG edge" to edge.toString(),
+        "JPEG anti-zipper" to antiZipper.toString(),
+        "JPEG legibility" to legibility.toString(),
+        "JPEG detail" to detail.toString()
     )
 }
 
@@ -433,14 +174,11 @@ data class RenderQualityPreferencesSnapshot(
     val profileId: String,
     val frameSourceFormat: Int,
     val captureMode: CaptureStrategy,
-    val resolvedIspSettings: ResolvedIspSettings,
     val jpegQuality: Int,
     val demosaic: DemosaicSelection,
-    val curves: CurveRuntimeConfig,
     val noiseTuning: ProfileNoiseTuning = ProfileNoiseTuning(),
-    val noiseReductionTuning: ProfileNoiseReductionTuning = ProfileNoiseReductionTuning(),
-    val toneTuning: ProfileToneTuning = ProfileToneTuning(),
     val colorTuning: ProfileColorTuning = ProfileColorTuning(),
+    val profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings = com.bncam.data.settings.LensAwbCalibrationSettings(),
     val liveViewfinderTuning: ViewfinderLiveTuningSnapshot = ViewfinderLiveTuningSnapshot(),
     val detailTuning: ProfileDetailTuning = ProfileDetailTuning(),
     val ultraHdrGainmapEnabled: Boolean = false
@@ -464,13 +202,7 @@ data class RenderQualityConfig(
     val colorCorrectionMatrix: ColorCorrectionMatrix,
     val post: PostProcessingQualityConfig,
     val demosaic: DemosaicSelection = DemosaicMode.resolveForPhase4(null),
-    val resolvedIspSettings: ResolvedIspSettings? = null,
-    val commonPostRender: CommonPostRenderResult? = null,
-    val outputEncode: OutputEncodeResult? = null,
-    val curves: CurveRuntimeConfig = CurveRuntimeConfig.linear(),
     val profileNoiseTuning: ProfileNoiseTuning = ProfileNoiseTuning(),
-    val profileNoiseReductionTuning: ProfileNoiseReductionTuning = ProfileNoiseReductionTuning(),
-    val profileToneTuning: ProfileToneTuning = ProfileToneTuning(),
     val profileColorTuning: ProfileColorTuning = ProfileColorTuning(),
     val profileDetailTuning: ProfileDetailTuning = ProfileDetailTuning(),
     val lensHardwareSettings: ResolvedLensHardwareSettings? = null,
@@ -506,23 +238,10 @@ data class RenderQualityConfig(
         "Lens Hardware Fingerprint" to (lensHardwareSettings?.fingerprint() ?: "none"),
         "JPEG Quality" to post.jpegQuality.toString(),
         "Ultra HDR Gainmap Requested" to ultraHdrGainmapEnabled.toString()
-    ) + demosaic.debugPairs + curves.debugPairs() + profileNoiseTuning.debugPairs() + profileNoiseReductionTuning.debugPairs() + profileToneTuning.debugPairs() + profileColorTuning.debugPairs() + profileDetailTuning.debugPairs() + (finalCalibration?.debugPairs() ?: listOf("Sensor Calibration Summary" to "not resolved")) + commonPostRenderDebugPairs() + outputEncodeDebugPairs()
 
-    private fun commonPostRenderDebugPairs(): List<Pair<String, String>> {
-        val result = commonPostRender ?: return listOf(
-            "Common Post-Render Applied" to "false",
-            "Common Post-Render Scope" to "not resolved"
-        )
-        return result.debugPairs()
-    }
-
-    private fun outputEncodeDebugPairs(): List<Pair<String, String>> {
-        val result = outputEncode ?: return listOf(
-            "JPEG Encode Settings Applied" to "false",
-            "Output Encode Scope" to "not resolved"
-        )
-        return result.debugPairs()
-    }
+    ) + (if (isRawPipeline) demosaic.debugPairs + profileNoiseTuning.debugPairs() else emptyList()) +
+        profileColorTuning.debugPairs() + profileDetailTuning.debugPairs() +
+        (finalCalibration?.debugPairs() ?: listOf("Sensor Calibration Summary" to "not resolved"))
 
     companion object {
         suspend fun snapshotPreferences(
@@ -531,123 +250,15 @@ data class RenderQualityConfig(
             frameSourceFormat: Int,
             captureMode: CaptureStrategy
         ): RenderQualityPreferencesSnapshot {
-            val resolvedIspSettings = LibpatcherProfileResolver.resolve(
-                repo = repo,
-                profileId = profileId,
-                captureMode = captureMode,
-                frameSourceFormat = frameSourceFormat
-            )
-            val jpegQuality = readJpegQuality(repo, profileId)
-            val demosaic = DemosaicMode.resolveForPhase4(
-                repo.getProfileString(
-                    profileId,
-                    DemosaicMode.PROFILE_KEY,
-                    DemosaicMode.DEFAULT.displayName
-                ).first()
-            )
-            val tonePreset = loadCurvePreset(repo, profileId, ProfileCurveDefaults.TYPE_TONE)
-            val gammaPreset = loadCurvePreset(repo, profileId, ProfileCurveDefaults.TYPE_GAMMA)
-            val sectionPreset = loadCurvePreset(repo, profileId, ProfileCurveDefaults.TYPE_SECT)
-            val noiseTuning = ProfileNoiseTuning(
-                spectraEnabled = readProfileIntOrFallback(repo, profileId, ProfileIspKeys.SPECTRA_ENABLED, 0) == 1,
-                spectraLuma = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.SPECTRA_LUMA, SpectraProfileDefaults.LUMA, -1f..1f),
-                spectraChroma = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.SPECTRA_CHROMA, SpectraProfileDefaults.CHROMA, -1f..1f),
-                spectraDetailProtection = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.SPECTRA_DETAIL, SpectraProfileDefaults.DETAIL_PROTECTION, -1f..1f),
-                spectraLowFrequency = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.SPECTRA_LOW_FREQUENCY, SpectraProfileDefaults.LOW_FREQUENCY, -1f..1f)
-            ).sanitized()
-
-            // Retained only as an ABI/data-shape shell. Legacy Detail-NR profile values no longer
-            // enter RenderQualityConfig, so there is no second profile denoise pixel-owner.
-            val noiseReductionTuning = ProfileNoiseReductionTuning().sanitized()
-
-            val toneTuning = ProfileToneTuning(
-                exposure = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_EXPOSURE, 0f, -1f..1f),
-                highlights = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_HIGHLIGHTS, 0f, -1f..1f),
-                shadows = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_SHADOWS, 0f, -1f..1f),
-                whites = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_WHITES, 0f, -1f..1f),
-                blacks = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_BLACKS, 0f, -1f..1f),
-                contrast = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.TONE_CONTRAST, 0f, -1f..1f),
-                // Profile V3 has no hidden local-tone authority. Old persisted values are
-                // deliberately ignored so a removed control cannot continue changing output.
-                localToneBias = 0f
-            ).sanitized()
-            val baseColorTuning = ProfileColorTuning(
-                // Historical owners keep their original meaning. New Pop/Recovery keys default
-                // neutral; ambiguous values written by the DELTA 0208 aliases are never copied.
-                vibrance = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.PRESENCE_VIBRANCE, 0f, -1f..1f),
-                saturation = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.PRESENCE_SATURATION, 0f, -1f..1f),
-                pop = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.PRESENCE_POP, 0f, 0f..1f),
-                colorRecovery = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.PRESENCE_COLOR_RECOVERY, 0f, -1f..1f),
-                // Profile tonal contrast is owned by ProfileToneTuning/GTM. Keep this RGB lane
-                // neutral; ViewfinderLiveTuning may still apply a temporary live override.
-                contrast = 0f
-            ).sanitized()
-            val liveViewfinderTuning = ViewfinderLiveTuning.snapshot()
-            val colorTuning = liveViewfinderTuning.applyColor(baseColorTuning)
-            val sharpeningMethod = ProfileSharpnessMethods.sanitize(
-                repo.getProfileString(
-                    profileId,
-                    ProfileIspKeys.DETAIL_SHARPENING_METHOD,
-                    ProfileSharpnessMethods.NORMAL
-                ).first()
-            )
-            val normalDetailTuning = ProfileDetailTuning(
-                method = sharpeningMethod,
-                amount = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_AMOUNT, ProfileDetailDefaults.AMOUNT, -1f..1f),
-                edge = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_EDGE, ProfilePlannedDefaults.EDGE_SHARPNESS, -1f..1f),
-                antiZipper = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER, ProfilePlannedDefaults.ANTI_ZIPPER, 0f..1f),
-                legibility = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_LEGIBILITY, ProfilePlannedDefaults.LEGIBILITY, -1f..1f),
-                radius = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_RADIUS, ProfileDetailDefaults.RADIUS, 0f..ProfileDetailDefaults.MAX_RADIUS),
-                detail = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_DETAIL, ProfileDetailDefaults.DETAIL, -1f..1f),
-                masking = readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.DETAIL_SHARPENING_MASKING, ProfileDetailDefaults.MASKING, 0f..1f)
-            ).sanitized()
-            // Polysharp owns sharpening exclusively when selected. Its pixel backend is deliberately
-            // not connected yet, so Normal Sharpness is neutralized rather than silently stacking.
-            val detailTuning = if (sharpeningMethod == ProfileSharpnessMethods.POLYSHARP) {
-                normalDetailTuning.copy(amount = 0f, edge = 0f, antiZipper = 0f, legibility = 0f, radius = 0f, detail = 0f, masking = 0f)
-            } else {
-                normalDetailTuning
-            }
-            // Lightroom-style GTM/LTM is the sole profile tone authority. Legacy native
-            // Shadow Lift / Toe Exponent / Soft Black controls have been removed end-to-end.
-            return RenderQualityPreferencesSnapshot(
+            val (settings, awb) = repo.readRenderSnapshot(profileId)
+            return LibpatcherProfileResolver.resolve(
+                settings = settings,
                 profileId = profileId,
                 frameSourceFormat = frameSourceFormat,
                 captureMode = captureMode,
-                resolvedIspSettings = resolvedIspSettings,
-                jpegQuality = jpegQuality,
-                demosaic = demosaic,
-                curves = CurveRuntimeConfig(
-                    tonePreset = tonePreset,
-                    toneNodes = loadCurveNodes(
-                        repo,
-                        profileId,
-                        ProfileCurveDefaults.TYPE_TONE,
-                        tonePreset
-                    ),
-                    gammaPreset = gammaPreset,
-                    gammaNodes = loadCurveNodes(
-                        repo,
-                        profileId,
-                        ProfileCurveDefaults.TYPE_GAMMA,
-                        gammaPreset
-                    ),
-                    sectionPreset = sectionPreset,
-                    sectionNodes = loadCurveNodes(
-                        repo,
-                        profileId,
-                        ProfileCurveDefaults.TYPE_SECT,
-                        sectionPreset
-                    )
-                ),
-                noiseTuning = noiseTuning,
-                noiseReductionTuning = noiseReductionTuning,
-                toneTuning = toneTuning,
-                colorTuning = colorTuning,
-                liveViewfinderTuning = liveViewfinderTuning,
-                detailTuning = detailTuning,
+                live = ViewfinderLiveTuning.snapshot(),
                 ultraHdrGainmapEnabled = repo.ultraHdrGainmapEnabledFlow.first()
-            )
+            ).copy(profileAwb = awb)
         }
 
         suspend fun load(
@@ -662,6 +273,12 @@ data class RenderQualityConfig(
             preferenceSnapshot: RenderQualityPreferencesSnapshot? = null,
             stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null
         ): RenderQualityConfig {
+            val capturedPreferences = preferenceSnapshot
+                ?: snapshotPreferences(repo, profileId, frameSourceFormat, captureMode)
+            require(capturedPreferences.profileId == profileId)
+            require(capturedPreferences.frameSourceFormat == frameSourceFormat)
+            require(capturedPreferences.captureMode == captureMode)
+
             val frameSourceLabel = formatLabel(frameSourceFormat)
 
             // Resolve one deterministic physical sensor authority before entering the central
@@ -681,8 +298,9 @@ data class RenderQualityConfig(
                 characteristics = calibrationInput.characteristics,
                 sensorMetadata = calibrationInput.sensorMetadata,
                 lensSettings = lensHardwareSettings,
-                liveWhiteBalanceKelvin = preferenceSnapshot?.liveViewfinderTuning?.whiteBalanceKelvin,
-                profileNoiseTuning = preferenceSnapshot?.noiseTuning,
+                liveWhiteBalanceKelvin = capturedPreferences.liveViewfinderTuning.whiteBalanceKelvin,
+                profileNoiseTuning = capturedPreferences.noiseTuning,
+                profileAwb = capturedPreferences.profileAwb,
                 stableAutoWhiteBalance = stableAutoWhiteBalance
             )
 
@@ -720,30 +338,11 @@ data class RenderQualityConfig(
                 source = finalCal.effectiveWbSource
             )
 
-            val capturedPreferences = preferenceSnapshot
-                ?: snapshotPreferences(repo, profileId, frameSourceFormat, captureMode)
-            require(capturedPreferences.profileId == profileId)
-            require(capturedPreferences.frameSourceFormat == frameSourceFormat)
-            require(capturedPreferences.captureMode == captureMode)
-            val resolvedIspSettings = capturedPreferences.resolvedIspSettings
-
             val basePost = PostProcessingQualityConfig(
                 jpegQuality = capturedPreferences.jpegQuality
             )
             val demosaic = capturedPreferences.demosaic
 
-            val postBeforeCommon = basePost
-            val commonPostRender = LibpatcherPostRenderEngine.applyCommonPostRender(
-                base = postBeforeCommon,
-                resolved = resolvedIspSettings
-            )
-
-            val outputEncode = LibpatcherOutputEncodeEngine.applyOutputEncode(
-                base = commonPostRender.post,
-                resolved = resolvedIspSettings
-            )
-
-            val curves = capturedPreferences.curves
 
             return RenderQualityConfig(
                 profileId = profileId,
@@ -761,15 +360,9 @@ data class RenderQualityConfig(
                 rawLevelNote = rawLevelNote,
                 whiteBalanceGains = wbGains,
                 colorCorrectionMatrix = colorMatrix,
-                post = outputEncode.post,
+                post = basePost,
                 demosaic = demosaic,
-                resolvedIspSettings = resolvedIspSettings,
-                commonPostRender = commonPostRender,
-                outputEncode = outputEncode,
-                curves = curves,
                 profileNoiseTuning = capturedPreferences.noiseTuning,
-                profileNoiseReductionTuning = capturedPreferences.noiseReductionTuning,
-                profileToneTuning = capturedPreferences.toneTuning,
                 profileColorTuning = capturedPreferences.colorTuning,
                 profileDetailTuning = capturedPreferences.detailTuning,
                 lensHardwareSettings = lensHardwareSettings,
@@ -777,102 +370,6 @@ data class RenderQualityConfig(
                 ultraHdrGainmapEnabled = capturedPreferences.ultraHdrGainmapEnabled
             )
         }
-
-
-
-        private suspend fun readProfileFloatCompat(
-            repo: SettingsRepository,
-            profileId: String,
-            key: String,
-            defaultValue: Float,
-            vararg legacyKeys: String
-        ): Float {
-            if (DefaultIspProfile.isDisabledProfileId(profileId)) return defaultValue
-            if (repo.hasProfileOverride(profileId, key)) {
-                return repo.getProfileFloat(profileId, key, defaultValue).first()
-            }
-            for (legacyKey in legacyKeys) {
-                if (repo.hasProfileOverride(profileId, legacyKey)) {
-                    return repo.getProfileFloat(profileId, legacyKey, defaultValue).first()
-                }
-            }
-            return defaultValue
-        }
-
-        private suspend fun readProfileIntOrFallback(
-            repo: SettingsRepository,
-            profileId: String,
-            key: String,
-            fallback: Int
-        ): Int {
-            return if (!DefaultIspProfile.isDisabledProfileId(profileId) && repo.hasProfileOverride(profileId, key)) {
-                repo.getProfileInt(profileId, key, fallback).first()
-            } else fallback
-        }
-
-        private suspend fun readProfileFloatOrFallback(
-            repo: SettingsRepository,
-            profileId: String,
-            key: String,
-            fallback: Float,
-            range: ClosedFloatingPointRange<Float>
-        ): Float {
-            val value = if (!DefaultIspProfile.isDisabledProfileId(profileId) && repo.hasProfileOverride(profileId, key)) {
-                repo.getProfileFloat(profileId, key, fallback).first()
-            } else fallback
-            return value.takeIf { it.isFinite() }?.coerceIn(range.start, range.endInclusive)
-                ?: fallback.coerceIn(range.start, range.endInclusive)
-        }
-
-        private suspend fun readJpegQuality(
-            repo: SettingsRepository,
-            profileId: String
-        ): Int {
-            if (DefaultIspProfile.isDisabledProfileId(profileId)) return DEFAULT_JPEG_QUALITY
-            return if (repo.hasProfileOverride(profileId, "post_jpeg_quality")) {
-                repo.getProfileInt(profileId, "post_jpeg_quality", DEFAULT_JPEG_QUALITY).first().coerceIn(80, 100)
-            } else {
-                DEFAULT_JPEG_QUALITY
-            }
-        }
-
-        private suspend fun loadCurvePreset(
-            repo: SettingsRepository,
-            profileId: String,
-            type: String
-        ): String {
-            val key = ProfileCurveDefaults.presetKey(type)
-            if (DefaultIspProfile.isDisabledProfileId(profileId) || !repo.hasProfileOverride(profileId, key)) {
-                return DefaultIspProfile.curvePreset(type)
-            }
-            return ProfileCurveDefaults.sanitizePreset(repo.getProfileString(profileId, key, DefaultIspProfile.curvePreset(type)).first())
-        }
-
-        private suspend fun loadCurveNodes(
-            repo: SettingsRepository,
-            profileId: String,
-            type: String,
-            preset: String
-        ): List<Float> {
-            val safePreset = ProfileCurveDefaults.sanitizePreset(preset)
-            if (DefaultIspProfile.isDisabledProfileId(profileId)) {
-                return DefaultIspProfile.curveNodes(type)
-            }
-            if (safePreset != ProfileCurveDefaults.PRESET_MANUAL) {
-                return ProfileCurveDefaults.runtimeNodes(type, safePreset, ProfileCurveDefaults.pointsForPreset(type, safePreset))
-            }
-            val manualNodes = List(ProfileCurveDefaults.nodeCount(type)) { index ->
-                val key = ProfileCurveDefaults.pointKey(type, index)
-                val defaultValue = DefaultIspProfile.curveNodes(type)[index]
-                if (repo.hasProfileOverride(profileId, key)) {
-                    ProfileCurveDefaults.clampNode(repo.getProfileFloat(profileId, key, defaultValue).first())
-                } else {
-                    defaultValue
-                }
-            }
-            return ProfileCurveDefaults.runtimeNodes(type, safePreset, manualNodes)
-        }
-
         // RAW color metadata resolution is intentionally owned by SensorCalibrationResolver.
         // Do not add a parallel resolver here; RenderQualityConfig only maps the central result.
 

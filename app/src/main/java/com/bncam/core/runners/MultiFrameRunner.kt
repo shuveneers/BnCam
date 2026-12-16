@@ -35,7 +35,6 @@ import com.bncam.core.isp.raw10.DngWriter
 import com.bncam.core.isp.raw.DemosaicAfHints
 import com.bncam.core.isp.raw.MasterRawFrame
 import com.bncam.core.isp.raw.RawMasterBuilder
-import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.NoiseModelPublicationState
 import com.bncam.core.quality.NoiseModelTrace
 import com.bncam.core.quality.NoiseModelTraceFrame
@@ -797,21 +796,11 @@ class MultiFrameRunner(
             shotLogger.recordPipelineEvent("AWB Calibration", "G_even/G_odd", finalCalibration.awbGreenEvenOddRatio.toString())
             shotLogger.recordPipelineEvent("AWB Calibration", "DNG Override", "false")
 
-            capturedSettings.renderPreferences.resolvedIspSettings
-                .debugPairs().forEach { (key, value) ->
-                shotLogger.recordPipelineEvent("Resolved ISP Settings", key, value)
-            }
         }
 
         if (enableShotLogger) {
             renderQualityConfig.debugPairs().forEach { (key, value) ->
                 shotLogger.recordPipelineEvent("Quality Config", key, value)
-            }
-            renderQualityConfig.commonPostRender?.debugPairs()?.forEach { (key, value) ->
-                shotLogger.recordPipelineEvent("Common Post-Render", key, value)
-            }
-            renderQualityConfig.outputEncode?.debugPairs()?.forEach { (key, value) ->
-                shotLogger.recordPipelineEvent("Output Encode", key, value)
             }
             if (renderQualityConfig.isRawPipeline && !renderQualityConfig.cfaSupportedForRawJpeg) {
                 shotLogger.recordWarning(

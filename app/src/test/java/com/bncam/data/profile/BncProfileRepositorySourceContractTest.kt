@@ -32,12 +32,12 @@ class BncProfileRepositorySourceContractTest {
     fun `bnc import validates before one atomic datastore transaction and preserves target hardware`() {
         val repo = File(appDir(), "src/main/java/com/bncam/data/settings/SettingsRepository.kt").readText()
         val importStart = repo.indexOf("suspend fun importProfileBnc(")
-        val sanitizerStart = repo.indexOf("private fun sanitizeImportedPortableSnapshot")
+        val sanitizerStart = repo.indexOf("private suspend fun readProfileName")
         val block = repo.substring(importStart, sanitizerStart)
 
         assertTrue(block.indexOf("BncProfileCodec.decode") < block.indexOf("context.dataStore.edit"))
         assertTrue(block.contains("BncProfileCompatibility.resolveFrameSource"))
-        assertTrue(block.contains("preferences.remove(overrideSetKey(targetProfileId))"))
+        assertTrue(block.contains("ProfilePreferences.replace(preferences, targetProfileId, sanitizedSnapshot)"))
         assertTrue(block.contains("profile_portable_uuid") || repo.contains("portableProfileUuidKey"))
         assertTrue(block.contains("profile_name_\$targetProfileId"))
         assertTrue(block.contains("profile_mode_\$targetProfileId"))

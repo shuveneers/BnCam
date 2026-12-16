@@ -15,71 +15,34 @@ class ProfileSettingsArchitectureSourceContractTest {
         val app = appDir()
         val screen = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/NoiseModelSettingsScreen.kt").readText()
         val resolver = File(app, "src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt").readText()
-        assertTrue(screen.contains("Sensor Noise Model"))
-        assertTrue(screen.contains("Manual noise model"))
+        assertTrue(screen.contains("Physical noise model"))
+        assertTrue(screen.contains("ManualNoiseModelCard("))
         assertFalse(resolver.contains("lens_noise_a"))
         assertFalse(resolver.contains("lens_noise_b"))
     }
 
     @Test
-    fun profileV3OverviewUsesTheRequestedOwnershipOrder() {
-        val app = appDir()
-        val editorSource = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt").readText()
-        val editor = editorSource.substringAfter("private fun LibpatcherProfileOverview(")
-
-        val ordered = listOf(
-            "title = profileName",
-            "title = \"Multi-frame processing\"",
-            "title = \"RAW Processing\"",
-            "title = \"ISP Tuning\"",
-            "SettingsCard(title = \"Others\""
-        )
-        var previous = -1
-        ordered.forEach { marker ->
-            val index = editor.indexOf(marker)
-            assertTrue("Missing or unordered V3 marker: $marker", index > previous)
-            previous = index
-        }
-        assertTrue(editor.contains("title = \"Profile title\""))
-        assertTrue(editor.contains("title = \"Capture mode\""))
-        assertTrue(editor.contains("title = \"Buffer Type / Pipeline\""))
-        assertTrue(editor.contains("title = \"Shot Bias\""))
-        assertTrue(editor.contains("title = \"Demosaic\""))
-        assertTrue(editor.contains("title = \"Neural Denoise\""))
-        assertFalse(editor.contains("title = \"SPECTRA\""))
-        assertTrue(editor.contains("title = \"Light & Shadow\""))
-        assertTrue(editor.contains("title = \"Curves\""))
-        assertTrue(editor.contains("title = \"Color Manager\""))
-        assertTrue(editor.contains("title = \"Sharpness\""))
-        assertFalse(editor.contains("title = \"Exposure strategy\""))
-        assertFalse(editor.contains("title = \"Tonal Range\""))
-        assertFalse(editor.contains("title = \"Presence\""))
+    fun profileOverviewKeepsManagementAndOneTuningDestination() {
+        val dir = File(appDir(), "src/main/java/com/bncam/ui/screens/settings/lens_profiles")
+        val editor = File(dir, "ProfileEditScreen.kt").readText()
+        val titles = listOf("Profile title", "Capture mode", "Buffer Type / Pipeline", "Original settings", "Profile export/import")
+        val positions = titles.map { editor.indexOf("title = \"$it\"") }
+        assertTrue(positions.all { it >= 0 } && positions == positions.sorted())
+        val page = File(dir, "ProfileTuningSubScreens.kt").readText().substringBefore("fun ProfileImportExportScreen")
+        assertTrue(page.contains("SettingsTopicScaffold(\"Original settings\""))
+        assertTrue(page.split("SettingsTopicScaffold(").size == 2)
+        listOf("CaptureExposureSection(", "FusionSection(", "RAW Processing", "DenoiseSection(",
+            "ProfileAwbSection(", "Sharpness & Detail", "Verified Image Adjustments", "JpegSection(")
+            .forEach { assertTrue(it, page.contains(it)) }
     }
 
     @Test
-    fun v3SubsectionsHaveRoutesAndCurvesHaveThreeTabsAndDirectManipulation() {
-        val app = appDir()
-        val nav = File(app, "src/main/java/com/bncam/ui/navigation/AppNavigation.kt").readText()
-        val subScreens = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt").readText()
-        val editor = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt").readText()
-
-        listOf(
-            "PROFILE_SPECTRA", "PROFILE_DENOISE", "PROFILE_LIGHT_SHADOW", "PROFILE_CURVES",
-            "PROFILE_COLOR_MANAGER", "PROFILE_SHARPNESS", "PROFILE_TRANSFER", "PROFILE_OTHER_SETTINGS",
-            "PROFILE_MULTI_FRAME"
-        ).forEach { assertTrue("missing $it", nav.contains(it)) }
-        assertFalse(subScreens.contains("fun ProfileSpectraSettingsScreen"))
-        assertTrue(subScreens.contains("fun ProfileDenoiseSettingsScreen"))
-        assertTrue(subScreens.contains("fun ProfileCurveSettingsScreen"))
-        assertTrue(subScreens.contains("fun ProfileSharpnessSettingsScreen"))
-        assertTrue(subScreens.contains("fun ProfileMultiFrameSettingsScreen"))
-        assertTrue(editor.contains("ProfileCurveGridPreview"))
-        assertTrue(editor.contains("PersistedDecimalField"))
-        assertTrue(editor.contains("detectDragGestures"))
-        assertTrue(editor.contains("change.consume()"))
-        assertTrue(subScreens.contains("ProfileCurveDefaults.TYPE_TONE to \"tone\""))
-        assertTrue(subScreens.contains("ProfileCurveDefaults.TYPE_GAMMA to \"gamma\""))
-        assertTrue(subScreens.contains("ProfileCurveDefaults.TYPE_SECT to \"sect\""))
+    fun obsoleteRoutesAreAbsent() {
+        val nav = File(appDir(), "src/main/java/com/bncam/ui/navigation/AppNavigation.kt").readText()
+        assertTrue(nav.contains("route = Routes.PROFILE_ORIGINAL"))
+        for (route in listOf("CURVES","SHARPNESS","DENOISE","AWB","PRESENCE","LIGHT_SHADOW","CAPTURE_EXPOSURE")) {
+            assertFalse(nav.contains("PROFILE_$route"))
+        }
     }
 
     @Test
@@ -90,12 +53,12 @@ class ProfileSettingsArchitectureSourceContractTest {
         val resolver = File(app, "src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt").readText()
         val ui = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt").readText()
 
-        assertTrue(keys.contains("SPECTRA_STRENGTH")) // legacy decode key only
+        assertFalse(keys.contains("SPECTRA_STRENGTH"))
         assertFalse(resolver.contains("ProfileIspKeys.SPECTRA_STRENGTH"))
         assertTrue(config.contains("MASTER_AUTHORITY"))
         assertTrue(config.contains("get() = if (spectraEnabled) SpectraProfileDefaults.MASTER_AUTHORITY else 0f"))
-        val neuralBlock = ui.substringAfter("fun ProfileDenoiseSettingsScreen").substringBefore("fun ProfileMultiFrameSettingsScreen")
-        assertTrue(neuralBlock.contains("SettingsTopicScaffold(\"Neural Denoise\""))
+        val neuralBlock = ui.substringAfter("fun DenoiseSection").substringBefore("fun FusionSection")
+        assertTrue(neuralBlock.contains("title = \"Neural Denoise\""))
         assertFalse(neuralBlock.contains("key = ProfileIspKeys.NEURAL_DENOISE_STRENGTH"))
         assertFalse(neuralBlock.contains("title = \"Strength\""))
         assertFalse(neuralBlock.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
@@ -111,22 +74,19 @@ class ProfileSettingsArchitectureSourceContractTest {
     }
 
     @Test
-    fun profileExportExcludesAwbButKeepsMultiFrameCurvesAndProfileOwnedTuning() {
+    fun profileExportKeepsAwbAndFusionButExcludesHardwareAndCurves() {
         val app = appDir()
         val resolver = File(app, "src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt").readText()
         val repo = File(app, "src/main/java/com/bncam/data/settings/SettingsRepository.kt").readText()
         val editor = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt").readText()
         val subScreens = File(app, "src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt").readText()
 
-        assertFalse(resolver.contains("awb_mode"))
-        assertFalse(resolver.contains("awb_reference_intensity"))
-        assertFalse(editor.contains("title = \"AWB\""))
-        assertFalse(repo.contains("getProfileAwb"))
-        assertTrue(resolver.contains("CaptureSettingKeys.ALIGNMENT_METHOD"))
+        assertTrue(resolver.contains("ProfileAwbSettingKeys.portableSpecs()"))
+        assertTrue(subScreens.contains("ProfileAwbSection(profileId)"))
+        assertFalse(editor.contains("onNavigateToAwb"))
+        assertFalse(resolver.contains("CaptureSettingKeys.ALIGNMENT_METHOD"))
         assertTrue(resolver.contains("CaptureSettingKeys.FUSION_FRAMES_RAW10"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_TONE"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_GAMMA"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_SECT"))
+        assertFalse(resolver.contains("ProfileCurveDefaults"))
         assertFalse(resolver.contains("CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10"))
         assertFalse(resolver.contains("CaptureSettingKeys.DNG_MASTER_FRAMES_RAW_SENSOR"))
         assertTrue(repo.contains("readPortableEffectiveProfileSnapshot"))

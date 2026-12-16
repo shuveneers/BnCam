@@ -20,6 +20,7 @@ import com.bncam.ui.screens.capture.ViewfinderStream
 import com.bncam.core.capture.FrameCapacityPolicy
 import com.bncam.core.capture.FrameOrigin
 import com.bncam.core.capture.OutputPolicy
+import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.DefaultIspProfile
 import com.bncam.data.profile.BncFrameSourceResolution
 import com.bncam.data.profile.BncProfileCodec
@@ -825,15 +826,13 @@ class SettingsRepository(private val context: Context) {
 
     fun getProfileFloat(profileId: String, settingKey: String, default: Float): Flow<Float> {
         return context.dataStore.data.map { preferences ->
+            val spec = LibpatcherProfileResolver.byKey[settingKey]
+            if (spec != null && spec in LibpatcherProfileResolver.renderSpecs) {
+                return@map ProfilePreferences.read(preferences, profileId, listOf(spec), false)
+                    .floatValues[settingKey] ?: default
+            }
             val key = floatPreferencesKey("${profileId}_${settingKey}")
             preferences[key] ?: default
-        }
-    }
-
-    suspend fun setProfileFloat(profileId: String, settingKey: String, value: Float) {
-        context.dataStore.edit { preferences ->
-            val key = floatPreferencesKey("${profileId}_${settingKey}")
-            preferences[key] = value
         }
     }
 
@@ -850,8 +849,6 @@ class SettingsRepository(private val context: Context) {
         profileId: String,
         floatValues: Map<String, Float> = emptyMap(),
         intValues: Map<String, Int> = emptyMap(),
-        booleanValues: Map<String, Boolean> = emptyMap(),
-        stringValues: Map<String, String> = emptyMap()
     ) {
         context.dataStore.edit { preferences ->
             floatValues.forEach { (settingKey, value) ->
@@ -862,19 +859,16 @@ class SettingsRepository(private val context: Context) {
                 preferences[intPreferencesKey("${profileId}_${settingKey}")] = value
                 markOverrideLocked(preferences, profileId, settingKey)
             }
-            booleanValues.forEach { (settingKey, value) ->
-                preferences[booleanPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
-            stringValues.forEach { (settingKey, value) ->
-                preferences[stringPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
         }
     }
 
     fun getProfileInt(profileId: String, settingKey: String, default: Int): Flow<Int> {
         return context.dataStore.data.map { preferences ->
+            val spec = LibpatcherProfileResolver.byKey[settingKey]
+            if (spec != null && spec in LibpatcherProfileResolver.renderSpecs) {
+                return@map ProfilePreferences.read(preferences, profileId, listOf(spec), false)
+                    .intValues[settingKey] ?: default
+            }
             val key = intPreferencesKey("${profileId}_${settingKey}")
             preferences[key] ?: default
         }
@@ -892,13 +886,6 @@ class SettingsRepository(private val context: Context) {
             val key = intPreferencesKey("${profileId}_${settingKey}")
             preferences[key] = value
             markOverrideLocked(preferences, profileId, settingKey)
-        }
-    }
-
-    fun getProfileBoolean(profileId: String, settingKey: String, default: Boolean): Flow<Boolean> {
-        return context.dataStore.data.map { preferences ->
-            val key = booleanPreferencesKey("${profileId}_${settingKey}")
-            preferences[key] ?: default
         }
     }
 
@@ -968,46 +955,8 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun setProfileBoolean(profileId: String, settingKey: String, value: Boolean) {
-        context.dataStore.edit { preferences ->
-            val key = booleanPreferencesKey("${profileId}_${settingKey}")
-            preferences[key] = value
-        }
-    }
-
-    suspend fun setProfileBooleanOverride(profileId: String, settingKey: String, value: Boolean) {
-        context.dataStore.edit { preferences ->
-            val key = booleanPreferencesKey("${profileId}_${settingKey}")
-            preferences[key] = value
-            markOverrideLocked(preferences, profileId, settingKey)
-        }
-    }
-
     fun isProfileOverrideFlow(profileId: String, settingKey: String): Flow<Boolean> {
         return context.dataStore.data.map { preferences -> settingKey in readOverrideSet(preferences, profileId) }
-    }
-
-    suspend fun hasProfileOverride(profileId: String, settingKey: String): Boolean {
-        if (DefaultIspProfile.isDisabledProfileId(profileId)) return false
-        val preferences = context.dataStore.data.first()
-        return settingKey in readOverrideSet(preferences, profileId)
-    }
-
-    suspend fun getProfileOverrideKeys(profileId: String): Set<String> {
-        if (DefaultIspProfile.isDisabledProfileId(profileId)) return emptySet()
-        return readOverrideSet(context.dataStore.data.first(), profileId)
-    }
-
-    suspend fun clearProfileOverrideValue(profileId: String, settingKey: String, type: ProfileSettingValueType) {
-        context.dataStore.edit { preferences ->
-            when (type) {
-                ProfileSettingValueType.FLOAT -> preferences.remove(floatPreferencesKey("${profileId}_${settingKey}"))
-                ProfileSettingValueType.INT -> preferences.remove(intPreferencesKey("${profileId}_${settingKey}"))
-                ProfileSettingValueType.BOOLEAN -> preferences.remove(booleanPreferencesKey("${profileId}_${settingKey}"))
-                ProfileSettingValueType.STRING -> preferences.remove(stringPreferencesKey("${profileId}_${settingKey}"))
-            }
-            clearOverrideLocked(preferences, profileId, settingKey)
-        }
     }
 
     /** Atomically clears a group of values and their override flags. */
@@ -1028,22 +977,34 @@ class SettingsRepository(private val context: Context) {
     private fun overrideSetKey(profileId: String) = stringSetPreferencesKey("${profileId}_libpatcher_override_keys")
 
     private fun readOverrideSet(preferences: Preferences, profileId: String): Set<String> {
-        return preferences[overrideSetKey(profileId)] ?: emptySet()
+        return preferences[overrideSetKey(profileId)].orEmpty().intersect(LibpatcherProfileResolver.byKey.keys)
     }
 
     private fun markOverrideLocked(preferences: MutablePreferences, profileId: String, settingKey: String) {
         if (DefaultIspProfile.isDisabledProfileId(profileId)) return
         val key = overrideSetKey(profileId)
-        val updated = (preferences[key] ?: emptySet()).toMutableSet()
+        val updated = readOverrideSet(preferences, profileId).toMutableSet()
         updated += settingKey
         preferences[key] = updated
     }
 
     private fun clearOverrideLocked(preferences: MutablePreferences, profileId: String, settingKey: String) {
         val key = overrideSetKey(profileId)
-        val updated = (preferences[key] ?: emptySet()).toMutableSet()
+        val updated = readOverrideSet(preferences, profileId).toMutableSet()
         updated.remove(settingKey)
         if (updated.isEmpty()) preferences.remove(key) else preferences[key] = updated
+    }
+
+    internal suspend fun readRenderSnapshot(profileId: String): Pair<ProfileSettingsSnapshot, LensAwbCalibrationSettings> {
+        val awb = ProfileAwbCalibrationSettingsStore(context)
+        var prefs = context.dataStore.data.first()
+        if (!DefaultIspProfile.isDisabledProfileId(profileId) && awb.readSnapshot(prefs, profileId) == null) {
+            awb.ensureInitialized(profileId)
+            prefs = context.dataStore.data.first()
+        }
+        val values = ProfilePreferences.read(prefs, profileId, LibpatcherProfileResolver.renderSpecs, false)
+        val calibration = if (DefaultIspProfile.isDisabledProfileId(profileId)) null else awb.readSnapshot(prefs, profileId)
+        return values to (calibration ?: LensAwbCalibrationSettings())
     }
 
     suspend fun readProfileSettingsSnapshot(
@@ -1051,82 +1012,16 @@ class SettingsRepository(private val context: Context) {
         specs: List<ProfileSettingSpec>,
         onlyKeys: Set<String>? = null,
         includePortableDefaults: Boolean = false
-    ): ProfileSettingsSnapshot {
-        val preferences = context.dataStore.data.first()
-        val floats = linkedMapOf<String, Float>()
-        val ints = linkedMapOf<String, Int>()
-        val booleans = linkedMapOf<String, Boolean>()
-        val strings = linkedMapOf<String, String>()
+    ): ProfileSettingsSnapshot = ProfilePreferences.read(
+        context.dataStore.data.first(), profileId, specs.filter { onlyKeys == null || it.key in onlyKeys },
+        includePortableDefaults
+    )
 
-        specs.distinctBy { it.type.name + ":" + it.key }
-            .filter { onlyKeys == null || it.key in onlyKeys }
-            .forEach { spec ->
-                when (spec.type) {
-                    ProfileSettingValueType.FLOAT -> {
-                        val key = floatPreferencesKey("${profileId}_${spec.key}")
-                        val stored = preferences[key]
-                        when {
-                            stored != null -> floats[spec.key] = stored
-                            includePortableDefaults -> spec.portableDefault?.toFloatOrNull()?.let { floats[spec.key] = it }
-                        }
-                    }
-                    ProfileSettingValueType.INT -> {
-                        val key = intPreferencesKey("${profileId}_${spec.key}")
-                        val stored = preferences[key]
-                        when {
-                            stored != null -> ints[spec.key] = stored
-                            includePortableDefaults -> spec.portableDefault?.toIntOrNull()?.let { ints[spec.key] = it }
-                        }
-                    }
-                    ProfileSettingValueType.BOOLEAN -> {
-                        val key = booleanPreferencesKey("${profileId}_${spec.key}")
-                        val stored = preferences[key]
-                        when {
-                            stored != null -> booleans[spec.key] = stored
-                            includePortableDefaults -> spec.portableDefault?.toBooleanStrictOrNull()?.let { booleans[spec.key] = it }
-                        }
-                    }
-                    ProfileSettingValueType.STRING -> {
-                        val key = stringPreferencesKey("${profileId}_${spec.key}")
-                        val stored = preferences[key]
-                        when {
-                            stored != null -> strings[spec.key] = stored
-                            includePortableDefaults -> spec.portableDefault?.let { strings[spec.key] = it }
-                        }
-                    }
-                }
-            }
-
-        return ProfileSettingsSnapshot(
-            floatValues = floats,
-            intValues = ints,
-            booleanValues = booleans,
-            stringValues = strings
-        )
-    }
-
-    suspend fun writeProfileSettingsSnapshot(
-        profileId: String,
-        snapshot: ProfileSettingsSnapshot
-    ) {
+    suspend fun resetOriginalSettings(profileId: String) {
         context.dataStore.edit { preferences ->
-            snapshot.floatValues.forEach { (settingKey, value) ->
-                preferences[floatPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
-            snapshot.intValues.forEach { (settingKey, value) ->
-                preferences[intPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
-            snapshot.booleanValues.forEach { (settingKey, value) ->
-                preferences[booleanPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
-            snapshot.stringValues.forEach { (settingKey, value) ->
-                preferences[stringPreferencesKey("${profileId}_${settingKey}")] = value
-                markOverrideLocked(preferences, profileId, settingKey)
-            }
+            ProfilePreferences.replace(preferences, profileId, ProfileSettingsSnapshot())
         }
+        ProfileAwbCalibrationSettingsStore(context).get(profileId)
     }
 
     suspend fun clearProfileSettings(
@@ -1173,12 +1068,13 @@ class SettingsRepository(private val context: Context) {
         specs: List<ProfileSettingSpec>,
         sourceFrameSources: Set<String> = emptySet()
     ): BncProfileExportResult {
-        val safeSpecs = specs.distinctBy { it.type.name + ":" + it.key }
+        val safeSpecs = ProfilePreferences.contract(specs)
         val missingPortableDefaults = safeSpecs.filter { it.portableDefault == null }.map { it.key }
         require(missingPortableDefaults.isEmpty()) {
             "Complete .bnc export has no portable default for: ${missingPortableDefaults.joinToString()}"
         }
 
+        ProfileAwbCalibrationSettingsStore(context).ensureInitialized(profileId)
         val uuid = getOrCreatePortableProfileUuid(profileId)
         val storedName = readProfileName(profileId).trim()
         val effectiveName = storedName.ifBlank { defaultProfileName.trim().ifBlank { "Profile" } }
@@ -1235,9 +1131,9 @@ class SettingsRepository(private val context: Context) {
         specs: List<ProfileSettingSpec>,
         targetCapabilities: BncTargetCapabilities = BncTargetCapabilities.UNKNOWN
     ): BncProfileImportResult {
-        val safeSpecs = specs.distinctBy { it.type.name + ":" + it.key }
+        val safeSpecs = ProfilePreferences.contract(specs)
         val decoded = BncProfileCodec.decode(raw, safeSpecs)
-        val sanitizedSnapshot = sanitizeImportedPortableSnapshot(decoded.document.settings)
+        val sanitizedSnapshot = ProfilePreferences.sanitize(decoded.document.settings)
         val frameResolution = BncProfileCompatibility.resolveFrameSource(
             requested = decoded.document.preferredFrameSource,
             target = targetCapabilities
@@ -1259,38 +1155,14 @@ class SettingsRepository(private val context: Context) {
         // Decode, migrate and validate completely before entering this single DataStore transaction.
         // This prevents corrupt/unsupported files from leaving a partially imported profile behind.
         context.dataStore.edit { preferences ->
-            safeSpecs.forEach { spec ->
-                when (spec.type) {
-                    ProfileSettingValueType.FLOAT -> preferences.remove(floatPreferencesKey("${targetProfileId}_${spec.key}"))
-                    ProfileSettingValueType.INT -> preferences.remove(intPreferencesKey("${targetProfileId}_${spec.key}"))
-                    ProfileSettingValueType.BOOLEAN -> preferences.remove(booleanPreferencesKey("${targetProfileId}_${spec.key}"))
-                    ProfileSettingValueType.STRING -> preferences.remove(stringPreferencesKey("${targetProfileId}_${spec.key}"))
-                }
-            }
-            preferences.remove(overrideSetKey(targetProfileId))
-
+            ProfilePreferences.replace(preferences, targetProfileId, sanitizedSnapshot)
             preferences[stringPreferencesKey("profile_name_$targetProfileId")] = decoded.document.profileName
             preferences[stringPreferencesKey("profile_mode_$targetProfileId")] = safeMode.name
             preferences[stringPreferencesKey("profile_frame_source_$targetProfileId")] = frameResolution.effective
             preferences[portableProfileUuidKey(targetProfileId)] = decoded.document.profileUuid
 
-            sanitizedSnapshot.floatValues.forEach { (key, value) ->
-                preferences[floatPreferencesKey("${targetProfileId}_${key}")] = value
-                markOverrideLocked(preferences, targetProfileId, key)
-            }
-            sanitizedSnapshot.intValues.forEach { (key, value) ->
-                preferences[intPreferencesKey("${targetProfileId}_${key}")] = value
-                markOverrideLocked(preferences, targetProfileId, key)
-            }
-            sanitizedSnapshot.booleanValues.forEach { (key, value) ->
-                preferences[booleanPreferencesKey("${targetProfileId}_${key}")] = value
-                markOverrideLocked(preferences, targetProfileId, key)
-            }
-            sanitizedSnapshot.stringValues.forEach { (key, value) ->
-                preferences[stringPreferencesKey("${targetProfileId}_${key}")] = value
-                markOverrideLocked(preferences, targetProfileId, key)
-            }
         }
+        ProfileAwbCalibrationSettingsStore(context).get(targetProfileId)
 
         return BncProfileImportResult(
             profileUuid = decoded.document.profileUuid,
@@ -1302,59 +1174,6 @@ class SettingsRepository(private val context: Context) {
             ignoredUnknownSettingKeys = decoded.ignoredUnknownSettingKeys,
             fallbackSettingKeys = decoded.fallbackSettingKeys,
             warnings = decoded.warnings + extraWarnings
-        )
-    }
-
-    private fun sanitizeImportedPortableSnapshot(snapshot: ProfileSettingsSnapshot): ProfileSettingsSnapshot {
-        val safeFloats = snapshot.floatValues.mapValues { (key, value) ->
-            val finite = value.takeIf { it.isFinite() } ?: 0f
-            when {
-                key.startsWith("curve_") && key.contains("_point_") -> finite.coerceIn(0f, 1f)
-                key == ProfileIspKeys.PRESENCE_POP -> finite.coerceIn(0f, 1f)
-                key == ProfileIspKeys.SPECTRA_DYNAMIC_ISO -> finite.coerceIn(0f, 1f)
-                key == ProfileIspKeys.DETAIL_NR_LUMINANCE ||
-                    key == ProfileIspKeys.DETAIL_NR_LUMINANCE_DETAIL ||
-                    key == ProfileIspKeys.DETAIL_NR_LUMINANCE_CONTRAST ||
-                    key == ProfileIspKeys.DETAIL_NR_COLOR ||
-                    key == ProfileIspKeys.DETAIL_NR_COLOR_DETAIL ||
-                    key == ProfileIspKeys.DETAIL_NR_COLOR_SMOOTHNESS ||
-                    key == ProfileIspKeys.PRESENCE_COLOR_FRINGE_SUPPRESSION ||
-                    key == ProfileIspKeys.DETAIL_SHARPENING_EDGE ||
-                    key == ProfileIspKeys.POLYSHARP_MAX_DETAIL -> finite.coerceIn(0f, 1f)
-                key == ProfileIspKeys.POLYSHARP_GAIN ||
-                    key == ProfileIspKeys.POLYSHARP_MACRO_GAIN ||
-                    key == ProfileIspKeys.POLYSHARP_MICRO_GAIN -> finite.coerceIn(0f, 2f)
-                key == ProfileIspKeys.POLYSHARP_RADIUS_SMALL -> finite.coerceIn(0f, 2f)
-                key == ProfileIspKeys.POLYSHARP_RADIUS_MEDIUM -> finite.coerceIn(0f, 4f)
-                key == ProfileIspKeys.POLYSHARP_RADIUS_LARGE -> finite.coerceIn(0f, 8f)
-                key == CaptureSettingKeys.MERGE_STRICTNESS -> finite.coerceIn(0f, 1f)
-                key == CaptureSettingKeys.SHUTTER_PRIORITY_MULTIPLIER ||
-                    key == CaptureSettingKeys.ISO_PRIORITY_MULTIPLIER -> finite.coerceIn(0.25f, 4.0f)
-                key == CaptureSettingKeys.CAPTURE_EV_BIAS -> finite.coerceIn(-2.0f, 2.0f)
-                else -> finite.coerceIn(-1f, 1f)
-            }
-        }
-        val safeInts = snapshot.intValues.mapValues { (key, value) ->
-            when (key) {
-                CaptureSettingKeys.JPEG_QUALITY, "post_jpeg_quality" -> value.coerceIn(80, 100)
-                "awb_kelvin" -> value.coerceIn(2000, 10000)
-                ProfileIspKeys.SPECTRA_ENABLED -> value.coerceIn(0, 1)
-                CaptureSettingKeys.FUSION_FRAMES_YUV -> value.coerceIn(2, FrameCapacityPolicy.maximumProcessingFrames(FrameOrigin.YUV))
-                CaptureSettingKeys.FUSION_FRAMES_RAW10 -> value.coerceIn(2, FrameCapacityPolicy.maximumProcessingFrames(FrameOrigin.RAW10))
-                CaptureSettingKeys.FUSION_FRAMES_RAW_SENSOR -> value.coerceIn(2, FrameCapacityPolicy.maximumProcessingFrames(FrameOrigin.RAW_SENSOR))
-                CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10 -> value.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW10))
-                CaptureSettingKeys.DNG_MASTER_FRAMES_RAW_SENSOR -> value.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW_SENSOR))
-                CaptureSettingKeys.BASE_CANDIDATES, CaptureSettingKeys.SELECTION_REQUESTED_FRAMES -> value.coerceIn(1, FrameCapacityPolicy.YUV_WARM_BUFFER_TARGET)
-                CaptureSettingKeys.MERGE_MAX_SHIFT -> value.coerceIn(1, 4096)
-                else -> value
-            }
-        }
-        val safeStrings = snapshot.stringValues.mapValues { (_, value) -> value.take(256) }
-        return ProfileSettingsSnapshot(
-            floatValues = safeFloats,
-            intValues = safeInts,
-            booleanValues = snapshot.booleanValues,
-            stringValues = safeStrings
         )
     }
 
@@ -1956,28 +1775,6 @@ class SettingsRepository(private val context: Context) {
     // ==========================================
     // 10. MULTI-FRAME SETTINGS PER PROFILE (Phase 5A.1)
     // ==========================================
-    fun getProfileMultiFrameAlignmentMethodFlow(profileId: String): Flow<String> =
-        getProfileString(profileId, "multiframe_alignment_method", "Auto")
-
-    suspend fun setProfileMultiFrameAlignmentMethod(profileId: String, method: String) =
-        setProfileString(
-            profileId,
-            CaptureSettingKeys.ALIGNMENT_METHOD,
-            com.bncam.core.capture.MultiFrameAlignmentRegistry.canonicalSelectableId(method)
-                ?: com.bncam.core.capture.MultiFrameAlignmentRegistry.AUTO.id
-        )
-
-    fun getProfileMultiFrameFusionMethodFlow(profileId: String): Flow<String> =
-        getProfileString(profileId, "multiframe_fusion_method", "Auto")
-
-    suspend fun setProfileMultiFrameFusionMethod(profileId: String, method: String) =
-        setProfileString(
-            profileId,
-            CaptureSettingKeys.FUSION_METHOD,
-            com.bncam.core.capture.MultiFrameFusionRegistry.canonicalSelectableId(method)
-                ?: com.bncam.core.capture.MultiFrameFusionRegistry.AUTO.id
-        )
-
     // --- Multi-Frame Unified Fusion Frame Count (Phase 5F) ---
     fun getProfileMultiFrameFusionFramesYuvFlow(profileId: String): Flow<Int> =
         getProfileInt(profileId, CaptureSettingKeys.FUSION_FRAMES_YUV, -1).map { val1 ->
@@ -2030,65 +1827,6 @@ class SettingsRepository(private val context: Context) {
         )
 
     // Backward-compatibility aliases for legacy getters & setters
-    fun getProfileMultiFrameJpegFusionFramesYuvFlow(profileId: String): Flow<Int> = getProfileMultiFrameFusionFramesYuvFlow(profileId)
-    suspend fun setProfileMultiFrameJpegFusionFramesYuv(profileId: String, count: Int) = setProfileMultiFrameFusionFramesYuv(profileId, count)
-
-    fun getProfileMultiFrameJpegFusionFramesRaw10Flow(profileId: String): Flow<Int> = getProfileMultiFrameFusionFramesRaw10Flow(profileId)
-    suspend fun setProfileMultiFrameJpegFusionFramesRaw10(profileId: String, count: Int) = setProfileMultiFrameFusionFramesRaw10(profileId, count)
-
-    fun getProfileMultiFrameJpegFusionFramesRawSensorFlow(profileId: String): Flow<Int> = getProfileMultiFrameFusionFramesRawSensorFlow(profileId)
-    suspend fun setProfileMultiFrameJpegFusionFramesRawSensor(profileId: String, count: Int) = setProfileMultiFrameFusionFramesRawSensor(profileId, count)
-
-    fun getProfileMultiFrameDngMasterFramesRaw10Flow(profileId: String): Flow<Int> =
-        getProfileInt(profileId, CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10, 1).map {
-            it.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW10))
-        }
-
-    suspend fun setProfileMultiFrameDngMasterFramesRaw10(profileId: String, count: Int) =
-        setProfileInt(
-            profileId,
-            CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10,
-            count.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW10))
-        )
-
-    fun getProfileMultiFrameDngMasterFramesRawSensorFlow(profileId: String): Flow<Int> =
-        getProfileInt(profileId, CaptureSettingKeys.DNG_MASTER_FRAMES_RAW_SENSOR, 1).map {
-            it.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW_SENSOR))
-        }
-
-    suspend fun setProfileMultiFrameDngMasterFramesRawSensor(profileId: String, count: Int) =
-        setProfileInt(
-            profileId,
-            CaptureSettingKeys.DNG_MASTER_FRAMES_RAW_SENSOR,
-            count.coerceIn(1, FrameCapacityPolicy.maximumDngMasterFrames(FrameOrigin.RAW_SENSOR))
-        )
-
-    fun getProfileMultiFrameExposureStrategyFlow(profileId: String): Flow<String> =
-        getProfileString(profileId, "multiframe_exposure_strategy", "ETTR")
-
-    suspend fun setProfileMultiFrameExposureStrategy(profileId: String, strategy: String) =
-        setProfileString(profileId, "multiframe_exposure_strategy", if (strategy.equals("ETTR", ignoreCase = true)) "ETTR" else "Standard")
-
-    suspend fun copyProfileMultiFrameSettings(fromProfileId: String, toProfileId: String) {
-        val align = getProfileString(fromProfileId, "multiframe_alignment_method", "Auto").first()
-        val fusion = getProfileString(fromProfileId, "multiframe_fusion_method", "Auto").first()
-        val yuvFusion = getProfileMultiFrameFusionFramesYuvFlow(fromProfileId).first()
-        val raw10Fusion = getProfileMultiFrameFusionFramesRaw10Flow(fromProfileId).first()
-        val rawSensorFusion = getProfileMultiFrameFusionFramesRawSensorFlow(fromProfileId).first()
-        val raw10DngMaster = getProfileMultiFrameDngMasterFramesRaw10Flow(fromProfileId).first()
-        val rawSensorDngMaster =
-            getProfileMultiFrameDngMasterFramesRawSensorFlow(fromProfileId).first()
-        val exposure = getProfileString(fromProfileId, "multiframe_exposure_strategy", "ETTR").first()
-
-        setProfileString(toProfileId, "multiframe_alignment_method", align)
-        setProfileString(toProfileId, "multiframe_fusion_method", fusion)
-        setProfileMultiFrameFusionFramesYuv(toProfileId, yuvFusion)
-        setProfileMultiFrameFusionFramesRaw10(toProfileId, raw10Fusion)
-        setProfileMultiFrameFusionFramesRawSensor(toProfileId, rawSensorFusion)
-        setProfileMultiFrameDngMasterFramesRaw10(toProfileId, raw10DngMaster)
-        setProfileMultiFrameDngMasterFramesRawSensor(toProfileId, rawSensorDngMaster)
-        setProfileString(toProfileId, "multiframe_exposure_strategy", exposure)
-    }
     suspend fun readLensHardwareSettingsSnapshot(lensId: String): ResolvedLensHardwareSettings {
         val noiseSettings = getLensNoiseModelSettingsFlow(lensId).first()
         val blackSettings = getLensBlackLevelSettingsFlow(lensId).first()
@@ -2209,6 +1947,17 @@ class SettingsRepository(private val context: Context) {
         updateProfileConfig(p.copy(name = newName, revision = p.revision + 1L))
     }
 
+    private suspend fun copyOriginalSettings(from: String, to: String) {
+        ProfileAwbCalibrationSettingsStore(context).ensureInitialized(from)
+        context.dataStore.edit { preferences ->
+            val values = ProfilePreferences.read(preferences, from, LibpatcherProfileResolver.allProfileSettingSpecs(), true)
+            ProfilePreferences.replace(preferences, to, values)
+            for (prefix in listOf("profile_mode_", "profile_frame_source_")) {
+                preferences[stringPreferencesKey(prefix + from)]?.let { preferences[stringPreferencesKey(prefix + to)] = it }
+            }
+        }
+    }
+
     suspend fun duplicateProfile(profileId: String, newName: String): com.bncam.data.profile.IspProfileConfig {
         val original = getProfileByIdFlow(profileId).first() ?: com.bncam.data.profile.IspProfileConfig.createDefault("0")
         val dup = original.copy(
@@ -2219,6 +1968,7 @@ class SettingsRepository(private val context: Context) {
             lastModifiedMs = System.currentTimeMillis()
         )
         updateProfileConfig(dup)
+        copyOriginalSettings(profileId, dup.id)
         return dup
     }
 
@@ -2233,6 +1983,7 @@ class SettingsRepository(private val context: Context) {
             lastModifiedMs = System.currentTimeMillis()
         )
         updateProfileConfig(copy)
+        copyOriginalSettings(profileId, copy.id)
         return copy
     }
 
@@ -2306,6 +2057,26 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    private suspend fun effectiveRenderParameters(profileId: String, origin: FrameOrigin, mode: String): Map<String, Float> {
+        val values = readProfileSettingsSnapshot(profileId, LibpatcherProfileResolver.renderSpecs)
+        val profile = LibpatcherProfileResolver.resolve(
+            values, profileId, when (origin) {
+                FrameOrigin.RAW10 -> android.graphics.ImageFormat.RAW10
+                FrameOrigin.RAW_SENSOR -> android.graphics.ImageFormat.RAW_SENSOR
+                FrameOrigin.YUV -> android.graphics.ImageFormat.YUV_420_888
+            }, CaptureStrategy.valueOf(mode),
+            com.bncam.core.quality.ViewfinderLiveTuning.snapshot(), false
+        )
+        return mapOf(
+            ProfileIspKeys.PRESENCE_SATURATION to profile.colorTuning.nativeSaturation,
+            ProfileIspKeys.DETAIL_SHARPENING_AMOUNT to profile.detailTuning.amount,
+            ProfileIspKeys.DETAIL_SHARPENING_EDGE to profile.detailTuning.edge,
+            ProfileIspKeys.DETAIL_SHARPENING_DETAIL to profile.detailTuning.detail,
+            ProfileIspKeys.DETAIL_SHARPENING_LEGIBILITY to profile.detailTuning.legibility,
+            ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER to profile.detailTuning.antiZipper
+        )
+    }
+
     suspend fun createEffectiveShutterSnapshot(
         cameraId: String,
         physicalCameraId: String?,
@@ -2356,7 +2127,6 @@ class SettingsRepository(private val context: Context) {
             CaptureSettingKeys.FUSION_FRAMES_YUV to listOf(com.bncam.data.profile.SettingImpact.JPEG_FRAME_SELECTION),
             CaptureSettingKeys.FUSION_FRAMES_RAW10 to listOf(com.bncam.data.profile.SettingImpact.JPEG_FRAME_SELECTION),
             CaptureSettingKeys.FUSION_FRAMES_RAW_SENSOR to listOf(com.bncam.data.profile.SettingImpact.JPEG_FRAME_SELECTION),
-            CaptureSettingKeys.BASE_BIAS to listOf(com.bncam.data.profile.SettingImpact.JPEG_FRAME_SELECTION),
             "outputDng.dngFusion" to if (appOutputSettings.dngSourcePolicy == com.bncam.data.settings.DngSourcePolicy.FUSED_RAW) {
                 listOf(com.bncam.data.profile.SettingImpact.MASTER_DNG_FRAME_SELECTION, com.bncam.data.profile.SettingImpact.MASTER_DNG_PIXELS)
             } else listOf(com.bncam.data.profile.SettingImpact.DNG_METADATA)
@@ -2383,19 +2153,8 @@ class SettingsRepository(private val context: Context) {
             effectiveDngMasterFrameCount = effectiveDngFrames,
             dngFrameCountResolutionReason = dngReason,
             settingImpactMap = impactMap,
-            effectiveVulkanParameters = mapOf(
-                ProfileIspKeys.TONE_EXPOSURE to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_EXPOSURE, 0f).first(),
-                ProfileIspKeys.TONE_HIGHLIGHTS to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_HIGHLIGHTS, 0f).first(),
-                ProfileIspKeys.TONE_SHADOWS to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_SHADOWS, 0f).first(),
-                ProfileIspKeys.TONE_WHITES to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_WHITES, 0f).first(),
-                ProfileIspKeys.TONE_BLACKS to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_BLACKS, 0f).first(),
-                ProfileIspKeys.TONE_CONTRAST to getProfileFloat(activeProfile.id, ProfileIspKeys.TONE_CONTRAST, 0f).first(),
-                ProfileIspKeys.PRESENCE_VIBRANCE to getProfileFloat(activeProfile.id, ProfileIspKeys.PRESENCE_VIBRANCE, 0f).first(),
-                ProfileIspKeys.PRESENCE_SATURATION to getProfileFloat(activeProfile.id, ProfileIspKeys.PRESENCE_SATURATION, 0f).first(),
-                ProfileIspKeys.PRESENCE_POP to getProfileFloat(activeProfile.id, ProfileIspKeys.PRESENCE_POP, 0f).first(),
-                ProfileIspKeys.PRESENCE_COLOR_RECOVERY to getProfileFloat(activeProfile.id, ProfileIspKeys.PRESENCE_COLOR_RECOVERY, 0f).first(),
-                CaptureSettingKeys.JPEG_QUALITY to getProfileInt(activeProfile.id, CaptureSettingKeys.JPEG_QUALITY, 98).first().coerceIn(80, 100).toFloat()
-            )
+            effectiveVulkanParameters = if (outputPolicy == com.bncam.core.capture.OutputPolicy.RAW_ONLY) emptyMap()
+                else effectiveRenderParameters(activeProfile.id, frameOrigin, captureMode)
         )
     }
 

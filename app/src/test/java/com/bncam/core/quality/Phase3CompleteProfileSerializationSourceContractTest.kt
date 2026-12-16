@@ -21,29 +21,14 @@ class Phase3CompleteProfileSerializationSourceContractTest {
         assertTrue(repo.contains("missingPortableDefaults"))
         assertTrue(repo.contains("hardwareCalibrationIncluded"))
 
-        // Eyecatcher/noise module.
-        assertTrue(resolver.contains("add(i(ProfileIspKeys.SPECTRA_ENABLED, 0))"))
-        assertTrue(resolver.contains("ProfileSettingSpec(ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE, ProfileSettingValueType.FLOAT, SpectraProfileDefaults.ADAPTIVE_RESPONSE.toString())"))
-        val runtimeSpecs = resolver.substringAfter("fun runtimeProfileSettingSpecs").substringBefore("private fun legacyNoiseCompatibilitySpecs")
-        assertFalse(runtimeSpecs.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.SPECTRA_CHROMA, SpectraProfileDefaults.CHROMA))"))
-
-        // Presence and the four Lightroom-style Detail sharpening authorities.
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.PRESENCE_SATURATION))"))
-        assertFalse(resolver.contains("ProfileIspKeys.COLOR_CONTRAST"))
-        assertFalse(resolver.contains("ProfileIspKeys.COLOR_HUE_SHIFT"))
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.DETAIL_SHARPENING_AMOUNT, ProfileDetailDefaults.AMOUNT))"))
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.DETAIL_SHARPENING_RADIUS, ProfileDetailDefaults.RADIUS))"))
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.DETAIL_SHARPENING_DETAIL, ProfileDetailDefaults.DETAIL))"))
-        assertTrue(resolver.contains("add(f(ProfileIspKeys.DETAIL_SHARPENING_MASKING, ProfileDetailDefaults.MASKING))"))
-        assertFalse(resolver.contains("ProfileIspKeys.SHARPNESS_GLOBAL"))
-
-        // Tone/Gamma/Sect presets and every point are generated from the same complete spec list.
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_TONE"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_GAMMA"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.TYPE_SECT"))
-        assertTrue(resolver.contains("ProfileCurveDefaults.pointKey(type, index)"))
-        assertTrue(resolver.contains("DefaultIspProfile.curveNodes(type)"))
+        val specs = LibpatcherProfileResolver.allProfileSettingSpecs()
+        assertTrue(specs.size == 30 && specs.all { it.portableDefault != null })
+        assertTrue(specs.map { it.key }.distinct().size == specs.size)
+        assertTrue(resolver.contains("renderSpecs + captureSpecs + ProfileAwbSettingKeys.portableSpecs()"))
+        assertTrue(repo.contains("ProfilePreferences.contract(specs)"))
+        assertFalse(resolver.contains("ProfileCurveDefaults"))
+        assertFalse(resolver.contains("legacyNoiseCompatibilitySpecs"))
+        assertFalse(resolver.contains("plannedProfileSettingSpecs"))
     }
 
     @Test

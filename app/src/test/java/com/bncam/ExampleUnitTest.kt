@@ -1,6 +1,5 @@
 package com.bncam
 
-import com.bncam.core.quality.LibpatcherSettingsCatalog
 import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.runners.HeuristicCandidate
 import com.bncam.core.runners.FrameSelectionEngine
@@ -16,9 +15,11 @@ class ExampleUnitTest {
 
     @Test
     fun catalogSectionsExposeOnlyWiredRawDemosaicAndJpegOutput() {
-        val refs = LibpatcherSettingsCatalog.allControlRefs()
-        assertEquals(2, refs.size)
-        assertEquals(setOf("demosaic_mode", "post_jpeg_quality"), refs.map { it.key }.toSet())
+        val refs = LibpatcherProfileResolver.renderSpecs
+        assertEquals(13, refs.size)
+        assertEquals(setOf("demosaic_mode", "post_jpeg_quality"), refs.map { it.key }.filterNot {
+            it.startsWith("detail_") || it.startsWith("spectra_") || it == "presence_saturation"
+        }.toSet())
     }
 
     @Test
@@ -28,15 +29,15 @@ class ExampleUnitTest {
         assertTrue(keys.containsAll(setOf(
             "demosaic_mode",
             "post_jpeg_quality",
-            "curve_tone_preset",
+            "presence_saturation",
         )))
         assertFalse(keys.contains("noise_chroma_suppress"))
         assertFalse(keys.contains("poly_sharp_small"))
         assertFalse(keys.contains("isp_shadow_lift"))
         assertFalse(keys.contains("isp_toe_exponent"))
         assertFalse(keys.contains("isp_soft_black_anchor"))
-        assertTrue(keys.contains("curve_gamma_preset"))
-        assertTrue(keys.contains("curve_sect_preset"))
+        assertFalse(keys.contains("curve_gamma_preset"))
+        assertFalse(keys.contains("curve_sect_preset"))
     }
 
     @Test

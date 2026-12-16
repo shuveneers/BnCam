@@ -184,12 +184,6 @@ class CaptureRecipe private constructor(
                     executionSettings.renderPreferences.demosaic.requestedMode.displayName,
                 "demosaicResolved" to
                     executionSettings.renderPreferences.demosaic.resolvedAlgorithm.name,
-                "toneCurvePreset" to executionSettings.renderPreferences.curves.tonePreset,
-                "toneCurveNodes" to executionSettings.renderPreferences.curves.toneNodes,
-                "gammaCurvePreset" to executionSettings.renderPreferences.curves.gammaPreset,
-                "gammaCurveNodes" to executionSettings.renderPreferences.curves.gammaNodes,
-                "sectionCurvePreset" to executionSettings.renderPreferences.curves.sectionPreset,
-                "sectionCurveNodes" to executionSettings.renderPreferences.curves.sectionNodes,
                 "spectraProfile" to executionSettings.renderPreferences.spectraProfileMap(),
                 "colorProfile" to executionSettings.renderPreferences.colorProfileMap(),
                 "liveViewfinderTuning" to linkedMapOf(
@@ -198,19 +192,8 @@ class CaptureRecipe private constructor(
                     "contrastOffset" to executionSettings.renderPreferences.liveViewfinderTuning.contrastOffset,
                     "revision" to executionSettings.renderPreferences.liveViewfinderTuning.revision
                 ),
-                "resolvedSettings" to
-                    executionSettings.renderPreferences.resolvedIspSettings.activeSettings
-                        .sortedBy { it.key }
-                        .map {
-                        linkedMapOf(
-                            "key" to it.key,
-                            "runtimeScope" to it.runtimeScope.name,
-                            "active" to it.active,
-                            "value" to it.value.asDebugString(),
-                            "rawValue" to it.value.toString(),
-                            "mappedRuntimeValue" to it.mappedRuntimeValue
-                        )
-                    }
+                "awbFingerprint" to executionSettings.renderPreferences.profileAwb.fingerprint(),
+                "detailProfile" to executionSettings.renderPreferences.detailProfileMap()
             ),
             "cameraRequestSettings" to linkedMapOf(
                 "cameraSoundEnabled" to executionSettings.cameraSoundEnabled,
@@ -418,20 +401,10 @@ private fun CaptureExecutionSettings.frozenCopy(): CaptureExecutionSettings {
         manualBlackLevels = lensHardwareSettings.manualBlackLevels.toList(),
         manualColorMatrix = lensHardwareSettings.manualColorMatrix.toList()
     )
-    val frozenRender = renderPreferences.copy(
-        resolvedIspSettings = renderPreferences.resolvedIspSettings.copy(
-            activeSettings = renderPreferences.resolvedIspSettings.activeSettings.toList(),
-            hiddenSettings = renderPreferences.resolvedIspSettings.hiddenSettings.toList()
-        ),
-        curves = renderPreferences.curves.copy(
-            toneNodes = renderPreferences.curves.toneNodes.toList(),
-            gammaNodes = renderPreferences.curves.gammaNodes.toList(),
-            sectionNodes = renderPreferences.curves.sectionNodes.toList()
-        )
-    )
+    // Render preferences contain immutable scalar values only.
     return copy(
         lensHardwareSettings = frozenLens,
-        renderPreferences = frozenRender
+        renderPreferences = renderPreferences
     )
 }
 
@@ -444,19 +417,18 @@ internal fun RenderQualityPreferencesSnapshot.spectraProfileMap(): Map<String, A
     "spectraLowFrequency" to noiseTuning.spectraLowFrequency
 )
 
-internal fun RenderQualityPreferencesSnapshot.noiseReductionProfileMap(): Map<String, Any> = linkedMapOf(
-    "luminance" to noiseReductionTuning.luminance,
-    "luminanceDetail" to noiseReductionTuning.luminanceDetail,
-    "luminanceContrast" to noiseReductionTuning.luminanceContrast,
-    "color" to noiseReductionTuning.color,
-    "colorDetail" to noiseReductionTuning.colorDetail,
-    "colorSmoothness" to noiseReductionTuning.colorSmoothness
+internal fun RenderQualityPreferencesSnapshot.detailProfileMap(): Map<String, Float> = linkedMapOf(
+    "amount" to detailTuning.amount,
+    "edge" to detailTuning.edge,
+    "antiZipper" to detailTuning.antiZipper,
+    "legibility" to detailTuning.legibility,
+    "detail" to detailTuning.detail
 )
 
 internal fun RenderQualityPreferencesSnapshot.colorProfileMap(): Map<String, Any> = linkedMapOf(
-    "vibrance" to colorTuning.vibrance,
+    "nativeSaturation" to colorTuning.nativeSaturation,
     "saturation" to colorTuning.saturation,
-    "contrast" to colorTuning.contrast
+    "liveContrast" to colorTuning.contrast
 )
 
 /** Deterministic payload used by CaptureRecipeFactory for profile-version identity. */
@@ -467,34 +439,10 @@ internal fun RenderQualityPreferencesSnapshot.profileVersionMap(): Map<String, A
     "jpegQuality" to jpegQuality,
     "demosaicRequested" to demosaic.requestedMode.displayName,
     "demosaicResolved" to demosaic.resolvedAlgorithm.name,
-    "demosaicFallback" to demosaic.fallbackOccurred,
-    "curves" to linkedMapOf(
-        "tonePreset" to curves.tonePreset,
-        "toneNodes" to curves.toneNodes,
-        "gammaPreset" to curves.gammaPreset,
-        "gammaNodes" to curves.gammaNodes,
-        "sectionPreset" to curves.sectionPreset,
-        "sectionNodes" to curves.sectionNodes
-    ),
+    "awbFingerprint" to profileAwb.fingerprint(),
+    "detailProfile" to detailProfileMap(),
     "spectraProfile" to spectraProfileMap(),
-    "noiseReductionProfile" to noiseReductionProfileMap(),
     "colorProfile" to colorProfileMap(),
-    "resolvedIspSettings" to resolvedIspSettings.activeSettings
-        .sortedBy { it.key }
-        .map { setting ->
-            linkedMapOf(
-                "key" to setting.key,
-                "runtimeScope" to setting.runtimeScope.name,
-                "active" to setting.active,
-                "visible" to setting.visible,
-                "source" to setting.source,
-                "value" to setting.value.asDebugString(),
-                "rawValue" to setting.value.toString(),
-                "actualTechnicalValue" to setting.actualTechnicalValue,
-                "mappedRuntimeValue" to setting.mappedRuntimeValue,
-                "appliedStage" to setting.appliedStage
-            )
-        }
 )
 
 private fun stablePrivateValueHash(value: String): String {

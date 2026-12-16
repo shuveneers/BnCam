@@ -8,18 +8,18 @@ enum class DemosaicMode(
     val available: Boolean
 ) {
     // Stable bridge IDs preserve existing profiles; legacy text values are parsed below.
-    // BnC Neural remains selectable, with its current native Malvar fallback reported explicitly.
+    // Keep the old ID readable. The unavailable backend always resolved to Malvar.
     AUTO_HYBRID(0, "Auto Hybrid", true),
     MALVAR(1, "Malvar", true),
     AMAZE(2, "AMaZE", true),
-    BNC_NEURAL(3, "BnC Neural", true);
+    BNC_NEURAL(3, "BnC Neural", false);
 
     companion object {
         const val PROFILE_KEY = "demosaic_mode"
 
         // Missing/new profiles use automatic routing. AMaZE remains the classical quality baseline.
         val DEFAULT: DemosaicMode = AUTO_HYBRID
-        val USER_ORDER: List<DemosaicMode> = listOf(MALVAR, AMAZE, BNC_NEURAL, AUTO_HYBRID)
+        val USER_ORDER: List<DemosaicMode> = listOf(MALVAR, AMAZE, AUTO_HYBRID)
 
         /**
          * Parses both the new product names and all legacy persisted values.
@@ -45,6 +45,12 @@ enum class DemosaicMode(
                 "NEURAL_JDD", "NEURAL JDD", "NEURALJDD", "NEURAL BN" -> BNC_NEURAL
                 else -> null
             }
+        }
+
+        fun forProfile(value: String?): DemosaicMode = when (val mode = fromPersisted(value)) {
+            BNC_NEURAL -> MALVAR
+            null -> DEFAULT
+            else -> mode
         }
 
         fun resolveForPhase4(value: String?): DemosaicSelection {

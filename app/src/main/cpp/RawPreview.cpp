@@ -1,5 +1,4 @@
 #include "RawPreview.h"
-#include "ProfileToneRenderPolicy.h"
 #include "PhysicalAwbEstimator.h"
 #include "RawCameraColorCharacterizationOwnership.h"
 #include "RawCameraColorProfileRegistry.h"
@@ -114,17 +113,6 @@ std::uint16_t readRawSensor(const LockedRawBuffer& raw, std::uint32_t x, std::ui
 }
 
 #endif
-
-float evalCurve(const std::vector<float>& curve, float value) {
-    if (curve.size() <= 1u) return std::clamp(value, 0.0f, 1.0f);
-    const float position = std::clamp(value, 0.0f, 1.0f) * static_cast<float>(curve.size() - 1u);
-    const int first = std::clamp(static_cast<int>(std::floor(position)), 0,
-                                 static_cast<int>(curve.size()) - 1);
-    const int second = std::min(first + 1, static_cast<int>(curve.size()) - 1);
-    const float fraction = position - static_cast<float>(first);
-    return std::clamp(curve[static_cast<std::size_t>(first)] * (1.0f - fraction) +
-                      curve[static_cast<std::size_t>(second)] * fraction, 0.0f, 1.0f);
-}
 
 #if defined(BNCAM_ENABLE_RAW_PREVIEW_CPU_REFERENCE)
 const std::array<std::uint8_t, 4096>& previewSrgb8Lut() {
@@ -250,26 +238,10 @@ PreviewExposureResult resolvePreviewExposure(
 
 #endif
 
-std::array<float, 4096> buildCaptureToneLut(const NativeRenderQualityConfig& quality) {
-    constexpr int lutSize = 4096;
-    std::array<float, lutSize> toneLut{};
-    // Scene-adaptive + user black anchoring is now resolved in the Vulkan GTM pass. Keeping a
-    // second fixed 0.010 anchor in this LUT crushed RAW-preview shadows and double-applied the
-    // profile control. This LUT owns the remaining user tone/curve operations only.
-    const float blackAnchor = 0.0f;
-    const auto profileTonePlan = bncam::tone::resolveProfileToneRenderPlan({
-            quality.profileToneExposure, quality.profileToneHighlights, quality.profileToneShadows,
-            quality.profileToneWhites, quality.profileToneBlacks, quality.profileToneContrast,
-            quality.profileLocalToneBias});
-    for (int index = 0; index < lutSize; ++index) {
-        const float input = static_cast<float>(index) / static_cast<float>(lutSize - 1);
-        const float anchored = std::max(0.0f, (input - blackAnchor) / (1.0f - blackAnchor));
-        float curved = bncam::tone::applyProfileTonalRanges(anchored, profileTonePlan);
-        curved = evalCurve(quality.toneCurve, curved);
-        curved = evalCurve(quality.sectionCurve, curved);
-        curved = evalCurve(quality.gammaCurve, curved);
-        toneLut[static_cast<std::size_t>(index)] = curved;
-    }
+// Fixed descriptor layout, identity LUT. No profile-owned display curve.
+std::array<float, 4096> identityPreviewLut() {
+    std::array<float, 4096> toneLut{};
+    for (int i = 0; i < 4096; ++i) toneLut[i] = static_cast<float>(i) / 4095.0f;
     return toneLut;
 }
 
@@ -282,12 +254,10 @@ void toneAndPackPreview(
         RawPreviewResult& result
 ) {
     constexpr int lutSize = 4096;
-    const auto toneLut = buildCaptureToneLut(quality);
+    static const auto toneLut = identityPreviewLut();
     const bool profileColorActive =
             std::abs(quality.profileColorSaturation) >= 1.0e-4f ||
-            std::abs(quality.profileColorContrast) >= 1.0e-4f ||
-            std::abs(quality.profilePresenceVibrance) >= 1.0e-4f ||
-            std::abs(quality.profileColorRecovery) >= 1.0e-4f;
+            std::abs(quality.profileColorContrast) >= 1.0e-4f;
     std::atomic<int> rgbMinimum{255};
     std::atomic<int> rgbMaximum{0};
     std::atomic<std::uint64_t> rgbSum{0u};
@@ -457,7 +427,7 @@ RawPreviewResult renderRawPreviewRgba(
     // copy; RAW10 unpack/RAW_SENSOR normalization, exposure analysis, demosaic, colour, tone and
     // RGBA production still remain in the Vulkan command chain. Heavy CPU development is confined
     // to the explicit compile-time reference branch below.
-    const auto toneLut = buildCaptureToneLut(parameters.quality);
+    static const auto toneLut = identityPreviewLut();
     bncam::vulkan::RawPreviewGpuRequest previewRequest{};
     previewRequest.inputHardwareBuffer = buffer;
     previewRequest.rawData = nullptr;
@@ -560,16 +530,6 @@ RawPreviewResult renderRawPreviewRgba(
     }
     previewRequest.profileSaturation = parameters.quality.profileColorSaturation;
     previewRequest.profileContrast = parameters.quality.profileColorContrast;
-    previewRequest.profileVibrance = parameters.quality.profilePresenceVibrance;
-    previewRequest.profilePop = parameters.quality.profilePresencePop;
-    previewRequest.profileColorRecovery = parameters.quality.profileColorRecovery;
-    previewRequest.profileToneExposure = parameters.quality.profileToneExposure;
-    previewRequest.profileToneHighlights = parameters.quality.profileToneHighlights;
-    previewRequest.profileToneShadows = parameters.quality.profileToneShadows;
-    previewRequest.profileToneWhites = parameters.quality.profileToneWhites;
-    previewRequest.profileToneBlacks = parameters.quality.profileToneBlacks;
-    previewRequest.profileToneContrast = parameters.quality.profileToneContrast;
-    previewRequest.profileLocalToneBias = parameters.quality.profileLocalToneBias;
     previewRequest.profileDetailAmount = parameters.quality.profileDetailAmount;
     previewRequest.profileDetailRadius = parameters.quality.profileDetailRadius;
     previewRequest.profileDetailDetail = parameters.quality.profileDetailDetail;

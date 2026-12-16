@@ -3,6 +3,7 @@ package com.bncam.core.quality
 import android.hardware.camera2.CameraCharacteristics
 import com.bncam.data.settings.LensAwbCalibrationModes
 import com.bncam.data.settings.LensAwbCalibrationSettings
+import com.bncam.data.settings.LensAwbGreenSplitModes
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -95,4 +96,28 @@ class AwbPresetStrengthTest {
         assertEquals(0.0f, result.calibrationAuthority, 1.0e-6f)
     }
 
+
+    @Test
+    fun trimsAndGreenSplitHaveDistinctEffectsOnFourChannelGains() {
+        val base = floatArrayOf(2f, 1f, 1f, 1.5f)
+        val trims = LensAwbCalibrationSettings(
+            mode = LensAwbCalibrationModes.BNCAM_PRESET, presetId = 6, presetStrength = 0f,
+            rgCoefficient = 1.25f, bgCoefficient = 0.75f
+        )
+        val mixed = trims.copy(importedGrGbRatio = 1.25f, manualGrGbRatio = 0.8f)
+        val manual = mixed.copy(greenSplitMode = LensAwbGreenSplitModes.MANUAL)
+        assertEquals(1.25f, mixed.effectiveCustomGrGbRatioOrNull())
+        assertEquals(0.8f, manual.effectiveCustomGrGbRatioOrNull())
+        for (cfa in listOf(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB,
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR)) {
+            val result = checkNotNull(AwbCalibrationEngine.applyToCamera2Prior(
+                base, calibration.copy(grGbRatio = manual.manualGrGbRatio), manual, cfa
+            )).gains
+            assertEquals(1.6f, result[0], 1e-6f)
+            assertEquals(2f, result[3], 1e-6f)
+            val split = if (cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB) 0.8f else 1.25f
+            assertEquals(split, result[1] / result[2], 1e-6f)
+            assertEquals(1f, result[1] * result[2], 1e-6f)
+        }
+    }
 }

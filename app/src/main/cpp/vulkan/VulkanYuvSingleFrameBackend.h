@@ -38,7 +38,6 @@ struct YuvSingleFrameIspRequest {
     float wbBlue = 1.0f;
     float saturation = 0.0f;
     float contrast = 0.0f;
-    float vibrance = 0.0f;
     // Profile-owned output detail is true identity by default. FASE 11/12 RAW detail
     // ownership must never leak an old hidden sharpening default into the YUV route.
     float profileDetailAmount = 0.0f;

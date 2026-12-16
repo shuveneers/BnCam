@@ -8,8 +8,6 @@ import android.media.Image
 import android.util.Log
 import com.bncam.core.quality.NeutralYuvToneMapper
 import android.hardware.camera2.CameraCharacteristics
-import com.bncam.core.quality.ProfileCurveDefaults
-import com.bncam.core.quality.ProfileColorTuning
 import com.bncam.core.quality.RenderQualityConfig
 import com.bncam.core.quality.FocusConfidenceState
 import com.bncam.core.quality.FinalSensorCalibration
@@ -144,23 +142,12 @@ object ImageUtils {
         captureExposureTimeNs: Long,
         physicalGreenNoiseSo: FloatArray,
         focusDetailPriority: Float,
-        profileToneExposure: Float,
-        profileToneHighlights: Float,
-        profileToneShadows: Float,
-        profileToneWhites: Float,
-        profileToneBlacks: Float,
-        profileToneContrast: Float,
-        profileLocalToneBias: Float,
         profileSaturation: Float,
         profileContrast: Float,
-        profileVibrance: Float,
         profileDetailAmount: Float,
         profileDetailRadius: Float,
         profileDetailDetail: Float,
         profileDetailMasking: Float,
-        toneCurve: FloatArray,
-        gammaCurve: FloatArray,
-        sectionCurve: FloatArray,
         rotationDegrees: Int,
         sourceWidth: Int,
         sourceHeight: Int,
@@ -176,8 +163,6 @@ object ImageUtils {
         frameSlotIndex: Int,
         maxWidth: Int,
         maxHeight: Int,
-        profilePop: Float = 0f,
-        profileColorRecovery: Float = 0f,
         sensorTimestampNs: Long = 0L,
         pipelineGeneration: Int = 0,
         lensShadingMap: FloatArray? = null,
@@ -187,20 +172,6 @@ object ImageUtils {
     ): IntArray? {
         if (!nativeEngineAvailable || retainedHardwareBuffer == 0L || !outputRgba.isDirect) {
             return null
-        }
-        val profileSaturationCarrier = if (
-            profileSaturation.isFinite() && profileSaturation <= -1.5f
-        ) {
-            // Already encoded by an upstream caller; never clamp/re-encode a valid carrier.
-            profileSaturation
-        } else {
-            ProfileColorTuning(
-                vibrance = profileVibrance,
-                saturation = profileSaturation,
-                contrast = profileContrast,
-                pop = profilePop,
-                colorRecovery = profileColorRecovery
-            ).nativeSaturationCarrier()
         }
         return try {
             renderRawPreviewNative(
@@ -218,23 +189,12 @@ object ImageUtils {
                 captureExposureTimeNs,
                 physicalGreenNoiseSo,
                 focusDetailPriority,
-                profileToneExposure,
-                profileToneHighlights,
-                profileToneShadows,
-                profileToneWhites,
-                profileToneBlacks,
-                profileToneContrast,
-                profileLocalToneBias,
-                profileSaturationCarrier,
+                profileSaturation,
                 profileContrast,
-                profileVibrance,
                 profileDetailAmount,
                 profileDetailRadius,
                 profileDetailDetail,
                 profileDetailMasking,
-                toneCurve,
-                gammaCurve,
-                sectionCurve,
                 rotationDegrees,
                 sourceWidth,
                 sourceHeight,
@@ -453,30 +413,15 @@ object ImageUtils {
                 profileYuvWbRed = yuvAwbCompensation[0],
                 profileYuvWbGreen = yuvAwbCompensation[1],
                 profileYuvWbBlue = yuvAwbCompensation[2],
-                profileColorSaturation = qualityConfig?.profileColorTuning?.nativeSaturationCarrier() ?: 0.0f,
+                profileColorSaturation = qualityConfig?.profileColorTuning?.nativeSaturation ?: 0.0f,
                 profileColorContrast = qualityConfig?.profileColorTuning?.contrast ?: 0.0f,
-                profilePresenceVibrance = qualityConfig?.profileColorTuning?.vibrance ?: 0.0f,
                 profileDetailAmount = qualityConfig?.profileDetailTuning?.amount ?: com.bncam.data.settings.ProfileDetailDefaults.AMOUNT,
                 // Phase 4 transport compatibility: the retired Radius JNI slot carries signed Legibility.
-                profileDetailRadius = qualityConfig?.profileDetailTuning?.legibility ?: com.bncam.data.settings.ProfilePlannedDefaults.LEGIBILITY,
+                profileDetailRadius = qualityConfig?.profileDetailTuning?.legibility ?: com.bncam.data.settings.ProfileDetailDefaults.LEGIBILITY,
                 profileDetailDetail = qualityConfig?.profileDetailTuning?.detail ?: com.bncam.data.settings.ProfileDetailDefaults.DETAIL,
                 // Phase 2 transport compatibility: native profileDetailMasking is an ABI slot only.
-                // It carries standalone Edge authority; the Sharp Mask setting remains disconnected.
+                // It carries the signed Edge and Anti-zipper pair.
                 profileDetailMasking = qualityConfig?.profileDetailTuning?.let { packEdgeAntiZipper(it.edge, it.antiZipper) } ?: 0f,
-                // Phase 6: retired Profile-NR controls no longer own YUV pixels. Keep the
-                // legacy JNI tuple at its exact neutral values so it cannot become a second owner.
-                profileNrLuminance = 0.0f,
-                profileNrLuminanceDetail = 0.5f,
-                profileNrLuminanceContrast = 0.0f,
-                profileNrColor = 0.0f,
-                profileNrColorDetail = 0.5f,
-                profileNrColorSmoothness = 0.5f,
-                toneCurve = qualityConfig?.curves?.toneNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_TONE).toFloatArray(),
-                gammaCurve = qualityConfig?.curves?.gammaNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_GAMMA).toFloatArray(),
-                sectionCurve = qualityConfig?.curves?.sectionNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_SECT).toFloatArray(),
                 exposureScaleToAnchor = exposureScaleToAnchor,
                 computationalHdr = computationalHdr,
                 ultraHdrGainmapEnabled = qualityConfig?.ultraHdrGainmapEnabled == true,
@@ -675,7 +620,6 @@ object ImageUtils {
         }
 
         val lensShadingMap = captureResult.toNativeLensShadingMap()
-        val curves = qualityConfig?.curves
         val routeLabel = if (masterFrame.frameCount == 1) {
             "JPEG_WORKING_LINEAR_RAW_FROM_${masterFrame.source.name}_SINGLE"
         } else {
@@ -812,16 +756,8 @@ object ImageUtils {
                 profileSpectraChroma = qualityConfig?.profileNoiseTuning?.spectraChroma ?: 0.0f,
                 profileSpectraDetailProtection = qualityConfig?.profileNoiseTuning?.spectraDetailProtection ?: 0.0f,
                 profileSpectraLowFrequency = qualityConfig?.profileNoiseTuning?.spectraLowFrequency ?: 0.0f,
-                profileToneExposure = qualityConfig?.profileToneTuning?.exposure ?: 0.0f,
-                profileToneHighlights = qualityConfig?.profileToneTuning?.highlights ?: 0.0f,
-                profileToneShadows = qualityConfig?.profileToneTuning?.shadows ?: 0.0f,
-                profileToneWhites = qualityConfig?.profileToneTuning?.whites ?: 0.0f,
-                profileToneBlacks = qualityConfig?.profileToneTuning?.blacks ?: 0.0f,
-                profileToneContrast = qualityConfig?.profileToneTuning?.contrast ?: 0.0f,
-                profileLocalToneBias = qualityConfig?.profileToneTuning?.localToneBias ?: 0.0f,
-                profileColorSaturation = qualityConfig?.profileColorTuning?.nativeSaturationCarrier() ?: 0.0f,
+                profileColorSaturation = qualityConfig?.profileColorTuning?.nativeSaturation ?: 0.0f,
                 profileColorContrast = qualityConfig?.profileColorTuning?.contrast ?: 0.0f,
-                profilePresenceVibrance = qualityConfig?.profileColorTuning?.vibrance ?: 0.0f,
                 profileDetailAmount = profileDetailTuning.amount,
                 // Phase 4 transport compatibility: the retired Radius JNI slot carries signed Legibility.
                 profileDetailRadius = profileDetailTuning.legibility,
@@ -835,12 +771,6 @@ object ImageUtils {
                 lensShadingFromMetadata = lensShadingMap.fromMetadata,
                 ultraHdrGainmapEnabled = qualityConfig?.ultraHdrGainmapEnabled == true,
                 jpegQuality = post?.jpegQuality ?: 98,
-                toneCurve = curves?.toneNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_TONE).toFloatArray(),
-                gammaCurve = curves?.gammaNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_GAMMA).toFloatArray(),
-                sectionCurve = curves?.sectionNodes?.toFloatArray()
-                    ?: ProfileCurveDefaults.linearNodes(ProfileCurveDefaults.TYPE_SECT).toFloatArray(),
                 activeArray = masterFrame.characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
                     intArrayOf(it.left, it.top, it.right, it.bottom)
                 },
@@ -1372,20 +1302,10 @@ object ImageUtils {
         profileYuvWbBlue: Float,
         profileColorSaturation: Float,
         profileColorContrast: Float,
-        profilePresenceVibrance: Float,
         profileDetailAmount: Float,
         profileDetailRadius: Float,
         profileDetailDetail: Float,
         profileDetailMasking: Float,
-        profileNrLuminance: Float,
-        profileNrLuminanceDetail: Float,
-        profileNrLuminanceContrast: Float,
-        profileNrColor: Float,
-        profileNrColorDetail: Float,
-        profileNrColorSmoothness: Float,
-        toneCurve: FloatArray,
-        gammaCurve: FloatArray,
-        sectionCurve: FloatArray,
         exposureScaleToAnchor: FloatArray,
         computationalHdr: Boolean,
         ultraHdrGainmapEnabled: Boolean,
@@ -1608,16 +1528,8 @@ object ImageUtils {
         profileSpectraChroma: Float,
         profileSpectraDetailProtection: Float,
         profileSpectraLowFrequency: Float,
-        profileToneExposure: Float,
-        profileToneHighlights: Float,
-        profileToneShadows: Float,
-        profileToneWhites: Float,
-        profileToneBlacks: Float,
-        profileToneContrast: Float,
-        profileLocalToneBias: Float,
         profileColorSaturation: Float,
         profileColorContrast: Float,
-        profilePresenceVibrance: Float,
         profileDetailAmount: Float,
         profileDetailRadius: Float,
         profileDetailDetail: Float,
@@ -1629,9 +1541,6 @@ object ImageUtils {
         lensShadingFromMetadata: Boolean,
         ultraHdrGainmapEnabled: Boolean,
         jpegQuality: Int,
-        toneCurve: FloatArray,
-        gammaCurve: FloatArray,
-        sectionCurve: FloatArray,
         activeArray: IntArray?,
         cropRegion: IntArray?,
         preCorrectionArray: IntArray?,
@@ -1775,23 +1684,12 @@ object ImageUtils {
         captureExposureTimeNs: Long,
         physicalGreenNoiseSo: FloatArray,
         focusDetailPriority: Float,
-        profileToneExposure: Float,
-        profileToneHighlights: Float,
-        profileToneShadows: Float,
-        profileToneWhites: Float,
-        profileToneBlacks: Float,
-        profileToneContrast: Float,
-        profileLocalToneBias: Float,
         profileSaturation: Float,
         profileContrast: Float,
-        profileVibrance: Float,
         profileDetailAmount: Float,
         profileDetailRadius: Float,
         profileDetailDetail: Float,
         profileDetailMasking: Float,
-        toneCurve: FloatArray,
-        gammaCurve: FloatArray,
-        sectionCurve: FloatArray,
         rotationDegrees: Int,
         sourceWidth: Int,
         sourceHeight: Int,

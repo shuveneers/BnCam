@@ -1,5 +1,6 @@
 package com.bncam.data.profile
 
+import com.bncam.data.settings.ProfilePreferences
 import com.bncam.data.settings.ProfileSettingSpec
 import com.bncam.data.settings.ProfileSettingValueType
 import com.bncam.data.settings.ProfileSettingsSnapshot
@@ -46,7 +47,7 @@ class BncProfileFormatException(message: String) : IllegalArgumentException(mess
 object BncProfileCodec {
     const val FORMAT_IDENTIFIER = "BNCAM_PROFILE"
     const val CURRENT_SCHEMA_VERSION = 2
-    const val SETTINGS_SCHEMA_VERSION = 1
+    const val SETTINGS_SCHEMA_VERSION = 2
     const val FILE_EXTENSION = ".bnc"
     const val MIME_TYPE = "application/x-bncam-profile"
 
@@ -153,9 +154,9 @@ object BncProfileCodec {
         specs: List<ProfileSettingSpec>
     ): BncProfileDecodeResult {
         val settingsSchemaVersion = root.int("settingsSchemaVersion") ?: 1
-        if (settingsSchemaVersion != SETTINGS_SCHEMA_VERSION) {
+        if (settingsSchemaVersion !in 1..SETTINGS_SCHEMA_VERSION) {
             throw BncProfileFormatException(
-                "Unsupported profile settings schema $settingsSchemaVersion; supported version is $SETTINGS_SCHEMA_VERSION."
+                "Unsupported profile settings schema $settingsSchemaVersion; supported range is 1..$SETTINGS_SCHEMA_VERSION."
             )
         }
         val profile = root.obj("profile")
@@ -195,7 +196,7 @@ object BncProfileCodec {
                 )
             ),
             sourceSchemaVersion = CURRENT_SCHEMA_VERSION,
-            migrated = false,
+            migrated = settingsSchemaVersion < SETTINGS_SCHEMA_VERSION,
             ignoredUnknownSettingKeys = decoded.unknownKeys,
             fallbackSettingKeys = decoded.fallbackKeys,
             warnings = decoded.warnings
@@ -270,9 +271,16 @@ object BncProfileCodec {
         val fallback = linkedSetOf<String>()
         val warnings = mutableListOf<String>()
 
+        val integerSettings = objectMap.obj("intValues").orEmpty().toMutableMap()
+        for ((key, alias) in ProfilePreferences.legacyCounts) {
+            if (key in specByKey && alias in integerSettings) {
+                val previous = integerSettings.remove(alias)
+                if (key !in integerSettings) integerSettings[key] = previous
+            }
+        }
         val typeObjects = mapOf(
             ProfileSettingValueType.FLOAT to objectMap.obj("floatValues").orEmpty(),
-            ProfileSettingValueType.INT to objectMap.obj("intValues").orEmpty(),
+            ProfileSettingValueType.INT to integerSettings,
             ProfileSettingValueType.BOOLEAN to objectMap.obj("booleanValues").orEmpty(),
             ProfileSettingValueType.STRING to objectMap.obj("stringValues").orEmpty()
         )

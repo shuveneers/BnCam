@@ -1,45 +1,43 @@
 package com.bncam.core.quality
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import android.graphics.ImageFormat
+import com.bncam.core.engine.CaptureStrategy
+import com.bncam.data.settings.*
+import org.junit.Assert.*
 import org.junit.Test
 
 class ProfileToneTuningTest {
-    @Test
-    fun `neutral tone profile is render neutral`() {
-        val tone = ProfileToneTuning()
-        assertEquals(0f, tone.exposureEv, 0f)
-        assertEquals(0f, tone.highlights, 0f)
-        assertEquals(0f, tone.shadows, 0f)
-        assertEquals(0f, tone.localToneBias, 0f)
+    private fun resolve(values: Map<String, Float>, source: Int, mode: CaptureStrategy) =
+        LibpatcherProfileResolver.resolve(
+            ProfileSettingsSnapshot(floatValues = values), "1_profile_1", source, mode,
+            ViewfinderLiveTuningSnapshot(), false
+        )
+
+    @Test fun retiredToneAndPresenceCannotChangeAnyCaptureRoute() {
+        val values = listOf("tone_exposure", "tone_highlights", "tone_shadows", "tone_whites", "tone_blacks",
+            "tone_contrast", "tone_local_tone_bias", "tone_gamma_contrast", "tone_dehaze", "tone_clarity",
+            "presence_pop", "presence_vibrance", "presence_color_recovery", "presence_color_fringe_suppression",
+            "detail_sharpening_masking", "detail_sharpening_radius", "polysharp_gain", "detail_nr_color")
+            .associateWith { 1f }
+        for (source in listOf(ImageFormat.RAW10, ImageFormat.RAW_SENSOR, ImageFormat.YUV_420_888)) {
+            for (mode in CaptureStrategy.entries) {
+                assertEquals(resolve(emptyMap(), source, mode), resolve(values, source, mode))
+            }
+        }
     }
 
-    @Test
-    fun `profile exposure is bounded render ev not camera acquisition`() {
-        assertEquals(2f, ProfileToneTuning(exposure = 1f).exposureEv, 0f)
-        assertEquals(-2f, ProfileToneTuning(exposure = -1f).exposureEv, 0f)
-        assertTrue(ProfileToneTuning(exposure = 0.5f).debugPairs().any {
-            it.first == "Profile Tone Authority" && it.second.contains("never Camera2 shutter/ISO")
-        })
+    @Test fun saturationIsRecalibratedOnceAfterLiveAdjustment() {
+        for ((ui, native) in listOf(-1f to 0f, 0f to 0.5f, 0.2f to 0.6f, 1f to 1f, Float.NaN to 0.5f)) {
+            val color = resolve(mapOf("presence_saturation" to ui), ImageFormat.RAW10, CaptureStrategy.SINGLE_FRAME_ZSL).colorTuning
+            assertEquals(native, color.nativeSaturation, 0f)
+            assertEquals(native, color.sanitized().nativeSaturation, 0f)
+        }
+        assertEquals(0.6f, ViewfinderLiveTuningSnapshot(saturationOffset = 0.2f)
+            .applyColor(ProfileColorTuning()).nativeSaturation, 0f)
     }
 
-    @Test
-    fun `tone controls sanitize invalid and out of range values`() {
-        val safe = ProfileToneTuning(
-            exposure = Float.NaN,
-            highlights = 2f,
-            shadows = -2f,
-            whites = Float.POSITIVE_INFINITY,
-            blacks = -0.25f,
-            contrast = 0.4f,
-            localToneBias = 3f
-        ).sanitized()
-        assertEquals(0f, safe.exposure, 0f)
-        assertEquals(1f, safe.highlights, 0f)
-        assertEquals(-1f, safe.shadows, 0f)
-        assertEquals(0f, safe.whites, 0f)
-        assertEquals(-0.25f, safe.blacks, 0f)
-        assertEquals(0.4f, safe.contrast, 0f)
-        assertEquals(1f, safe.localToneBias, 0f)
+    @Test fun signedDetailAndUnsignedRepairHaveDistinctLimits() {
+        val detail = ProfileDetailTuning(Float.NaN, -2f, -1f, Float.POSITIVE_INFINITY, 2f)
+        assertEquals(ProfileDetailTuning(edge = -1f, detail = 1f), detail.sanitized())
     }
 }

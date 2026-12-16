@@ -23,14 +23,12 @@ class SpectraNaturalDefaultsSourceContractTest {
             assertTrue(render.contains("SpectraProfileDefaults.$suffix"))
             assertTrue(tuningUi.contains("SpectraProfileDefaults.$suffix"))
         }
-        val runtime = resolver.substringAfter("fun runtimeProfileSettingSpecs").substringBefore("private fun legacyNoiseCompatibilitySpecs")
-        val legacy = resolver.substringAfter("private fun legacyNoiseCompatibilitySpecs").substringBefore("private fun plannedProfileSettingSpecs")
-        assertFalse(runtime.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
-        assertTrue(legacy.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
-        assertFalse(tuningUi.substringAfter("fun ProfileDenoiseSettingsScreen").substringBefore("fun ProfileMultiFrameSettingsScreen").contains("Adaptive Response"))
+        assertFalse(resolver.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
+        assertFalse(tuningUi.substringAfter("fun DenoiseSection").substringBefore("fun FusionSection").contains("Adaptive Response"))
         assertFalse(render.contains("ProfileIspKeys.SPECTRA_DYNAMIC_ISO"))
         assertTrue(resolver.contains("ProfileIspKeys.SPECTRA_CHROMA, SpectraProfileDefaults.CHROMA"))
         assertTrue(resolver.contains("ProfileIspKeys.SPECTRA_LOW_FREQUENCY, SpectraProfileDefaults.LOW_FREQUENCY"))
-        assertTrue(profileUi.contains("Off · \$neuralCharacter latent"))
+        assertTrue(tuningUi.contains("value = if (neuralEnabled) \"On\" else \"Off\""))
+        assertTrue(profileUi.contains("onNavigateToOriginalSettings"))
     }
 }

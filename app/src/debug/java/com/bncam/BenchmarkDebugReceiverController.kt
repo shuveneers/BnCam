@@ -92,11 +92,11 @@ object BenchmarkDebugReceiverController {
                                     repository.setProfileFrameSource(activeProfileId, it)
                                 }
                                 if (intent.hasExtra("spectra")) {
-                                    repository.setProfileInt(activeProfileId, ProfileIspKeys.SPECTRA_ENABLED,
+                                    repository.setProfileIntOverride(activeProfileId, ProfileIspKeys.SPECTRA_ENABLED,
                                         if (intent.getBooleanExtra("spectra", false)) 1 else 0)
                                 }
                                 demosaic?.takeIf { it.isNotBlank() }?.let {
-                                    repository.setProfileString(
+                                    repository.setProfileStringOverride(
                                         activeProfileId,
                                         DemosaicMode.PROFILE_KEY,
                                         it
@@ -134,18 +134,10 @@ object BenchmarkDebugReceiverController {
                                     }
                                 }
                                 dngMasterFrames?.let { count ->
-                                    when (format?.uppercase()) {
-                                        "RAW10" ->
-                                            repository.setProfileMultiFrameDngMasterFramesRaw10(
-                                                activeProfileId,
-                                                count
-                                            )
-                                        "RAW_SENSOR" ->
-                                            repository.setProfileMultiFrameDngMasterFramesRawSensor(
-                                                activeProfileId,
-                                                count
-                                            )
-                                    }
+                                    val output = repository.getOutputModeSettingsFlow().first()
+                                    repository.setOutputModeSettings(output.copy(
+                                        rawPlusJpeg = output.rawPlusJpeg.copy(dngMasterFrameCount = count.coerceAtLeast(1))
+                                    ))
                                 }
                                 shotLogger?.let { repository.setEnableShotLogger(it) }
                             }

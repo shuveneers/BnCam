@@ -16,7 +16,7 @@ class CaptureSettingsSchemaTest {
         val demosaicOptions = CaptureSettingsSchema.definition(CaptureSettingKeys.DEMOSAIC_METHOD)
             ?.validRangeOrOptions.orEmpty()
         assertTrue(demosaicOptions.contains("Malvar"))
-        assertTrue(demosaicOptions.contains("BnC Neural"))
+        assertFalse(demosaicOptions.contains("BnC Neural"))
         assertTrue(demosaicOptions.contains("AMaZE"))
         assertTrue(demosaicOptions.contains("Auto Hybrid"))
         assertFalse(demosaicOptions.contains("Bilinear"))

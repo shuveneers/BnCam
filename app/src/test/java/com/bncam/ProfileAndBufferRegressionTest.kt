@@ -35,8 +35,8 @@ class ProfileAndBufferRegressionTest {
     @Test
     fun `profile list and viewfinder use the unchanged editor route identity`() {
         assertEquals("profile_edit/camera0/7", Routes.profileEdit("camera0", 7))
-        assertEquals("profile_edit/camera0/7/isp/awb", Routes.profileAwb("camera0", 7))
-        assertTrue(Routes.profileAwb("camera0", 7).startsWith("profile_edit/"))
-        assertFalse(Routes.profileAwb("camera0", 7).startsWith("lens_detail/"))
+        assertEquals("profile_edit/camera0/7/original", Routes.profileOriginal("camera0", 7))
+        assertTrue(Routes.profileOriginal("camera0", 7).startsWith("profile_edit/"))
+        assertFalse(Routes.profileOriginal("camera0", 7).startsWith("lens_detail/"))
     }
 }

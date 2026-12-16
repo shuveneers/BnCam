@@ -382,7 +382,8 @@ object SensorCalibrationResolver {
         lensSettings: ResolvedLensHardwareSettings?,
         liveWhiteBalanceKelvin: Int? = null,
         profileNoiseTuning: ProfileNoiseTuning? = null,
-        stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null
+        stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null,
+        profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings? = null
     ): FinalSensorCalibration {
         val resolvedPhysicalCameraId = physicalCameraId
         val base = buildBaseCalibration(
@@ -398,6 +399,7 @@ object SensorCalibrationResolver {
             liveWhiteBalanceKelvin,
             profileNoiseTuning,
             stableAutoWhiteBalance,
+            profileAwb,
             characteristics
         )
             .also(LensCalibrationTelemetry::record)
@@ -662,6 +664,7 @@ object SensorCalibrationResolver {
         liveWhiteBalanceKelvin: Int?,
         profileNoiseTuning: ProfileNoiseTuning? = null,
         stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null,
+        profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings?,
         characteristics: CameraCharacteristics
     ): FinalSensorCalibration {
         val warnings = mutableListOf<String>()
@@ -749,7 +752,7 @@ object SensorCalibrationResolver {
             )
         }
         if (override.awbMode != "System") {
-            warnings.add("Retired legacy Lens Hardware AWB override ignored; Lens ID AWB Calibration is the sole persistent AWB owner")
+            warnings.add("Retired legacy Lens Hardware AWB override ignored; profile AWB is the persistent calibration owner")
         }
 
         val systemAwbRequested = liveManualWhiteBalance == null
@@ -764,7 +767,8 @@ object SensorCalibrationResolver {
         // while this resolver normally selected base.baseWbGains first; that made extreme lens
         // calibration values a complete no-op in captured JPEGs.
         val lensAwbRuntime = if (systemAwbRequested && exactFrameCamera2Wb) {
-            LensAwbCalibrationRuntimeRegistry.resolve(base.lensId)
+            profileAwb?.let { com.bncam.data.settings.LensAwbCalibrationRuntimeResolution(it, true) }
+                ?: LensAwbCalibrationRuntimeRegistry.resolve(base.lensId)
         } else {
             null
         }

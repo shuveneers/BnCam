@@ -19,12 +19,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -51,10 +51,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
-fun AwbCalibrationSettingsScreen(
-    profileId: String,
-    onNavigateBack: () -> Unit
-) {
+fun ProfileAwbSection(profileId: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember(context) { ProfileAwbCalibrationSettingsStore(context) }
@@ -114,129 +111,118 @@ fun AwbCalibrationSettingsScreen(
         }
     }
 
-    SettingsTopicScaffold("AWB", onNavigateBack) {
+    SettingsCard(
+        title = "AWB profile response",
+        description = "Profile-owned white-balance response. Auto remains scene-adaptive; presets and trims deliberately shape the developed preview/JPEG colour response."
+    ) {
+        ChoiceSettingRow(
+            title = "Calibration source",
+            description = "Auto follows the active scene. BnCam Preset changes the developed illuminant response. Custom Import uses a user-supplied RG/BG response.",
+            value = settings.mode,
+            options = listOf(
+                LensAwbCalibrationModes.AUTO,
+                LensAwbCalibrationModes.BNCAM_PRESET,
+                LensAwbCalibrationModes.CUSTOM_IMPORT
+            ),
+            onSelected = { binding.update(settings.copy(mode = it)) }
+        )
+
+        SettingSliderRow(
+            title = "R/G trim",
+            description = "Signed profile trim. 0.00 is neutral; -1.00..0.00 maps to 0.25..1.00 and 0.00..+1.00 maps to 1.00..5.00 internally.",
+            value = AwbCoefficientUiMapping.toSigned(settings.rgCoefficient),
+            valueRange = -1.00f..1.00f,
+            valueFormatter = { String.format(Locale.US, "%.2f", it) },
+            onValueChange = {
+                binding.update(settings.copy(rgCoefficient = AwbCoefficientUiMapping.fromSigned(it)))
+            }
+        )
+        SettingSliderRow(
+            title = "B/G trim",
+            description = "Signed profile trim. 0.00 is neutral; -1.00..0.00 maps to 0.25..1.00 and 0.00..+1.00 maps to 1.00..5.00 internally.",
+            value = AwbCoefficientUiMapping.toSigned(settings.bgCoefficient),
+            valueRange = -1.00f..1.00f,
+            valueFormatter = { String.format(Locale.US, "%.2f", it) },
+            onValueChange = {
+                binding.update(settings.copy(bgCoefficient = AwbCoefficientUiMapping.fromSigned(it)))
+            }
+        )
+    }
+
+    if (settings.mode == LensAwbCalibrationModes.BNCAM_PRESET) {
+        val selected = BnCamAwbPresetCatalog.byId(settings.presetId) ?: BnCamAwbPresetCatalog.all.first()
         SettingsCard(
-            title = "AWB profile response",
-            description = "Profile-owned white-balance response. Auto remains scene-adaptive; presets and trims deliberately shape the developed preview/JPEG colour response."
+            title = "BnCam AWB preset",
+            description = "Profile tone presets relative to exact-frame Camera2 AWB. Strength 0.00 returns to the Auto baseline; 1.00 applies the full restrained preset tone."
         ) {
-            ChoiceSettingRow(
-                title = "Calibration source",
-                description = "Auto follows the active scene. BnCam Preset changes the developed illuminant response. Custom Import uses a user-supplied RG/BG response.",
-                value = settings.mode,
-                options = listOf(
-                    LensAwbCalibrationModes.AUTO,
-                    LensAwbCalibrationModes.BNCAM_PRESET,
-                    LensAwbCalibrationModes.CUSTOM_IMPORT
-                ),
-                onSelected = { binding.update(settings.copy(mode = it)) }
-            )
-
-            SettingSliderRow(
-                title = "R/G trim",
-                description = "Signed profile trim. 0.00 is neutral; -1.00..0.00 maps to 0.25..1.00 and 0.00..+1.00 maps to 1.00..5.00 internally.",
-                value = AwbCoefficientUiMapping.toSigned(settings.rgCoefficient),
-                valueRange = -1.00f..1.00f,
-                valueFormatter = { String.format(Locale.US, "%.2f", it) },
-                onValueChange = {
-                    binding.update(settings.copy(rgCoefficient = AwbCoefficientUiMapping.fromSigned(it)))
-                }
+            SettingValueRow(
+                title = "AWB preset",
+                description = selected.description,
+                value = selected.name,
+                onClick = { showPresetPicker = true }
             )
             SettingSliderRow(
-                title = "B/G trim",
-                description = "Signed profile trim. 0.00 is neutral; -1.00..0.00 maps to 0.25..1.00 and 0.00..+1.00 maps to 1.00..5.00 internally.",
-                value = AwbCoefficientUiMapping.toSigned(settings.bgCoefficient),
-                valueRange = -1.00f..1.00f,
+                title = "Preset strength",
+                description = "0.00 = exact-frame Auto/Camera2 white-balance baseline. 1.00 = full preset tone. Manual R/G and B/G trims remain independent.",
+                value = settings.presetStrength,
+                valueRange = 0.00f..1.00f,
                 valueFormatter = { String.format(Locale.US, "%.2f", it) },
-                onValueChange = {
-                    binding.update(settings.copy(bgCoefficient = AwbCoefficientUiMapping.fromSigned(it)))
-                }
+                onValueChange = { binding.update(settings.copy(presetStrength = it)) }
             )
         }
+    }
 
-        if (settings.mode == LensAwbCalibrationModes.BNCAM_PRESET) {
-            val selected = BnCamAwbPresetCatalog.byId(settings.presetId) ?: BnCamAwbPresetCatalog.all.first()
-            SettingsCard(
-                title = "BnCam AWB preset",
-                description = "Profile tone presets relative to exact-frame Camera2 AWB. Strength 0.00 returns to the Auto baseline; 1.00 applies the full restrained preset tone."
-            ) {
-                SettingValueRow(
-                    title = "AWB preset",
-                    description = selected.description,
-                    value = selected.name,
-                    onClick = { showPresetPicker = true }
-                )
-                SettingSliderRow(
-                    title = "Preset strength",
-                    description = "0.00 = exact-frame Auto/Camera2 white-balance baseline. 1.00 = full preset tone. Manual R/G and B/G trims remain independent.",
-                    value = settings.presetStrength,
-                    valueRange = 0.00f..1.00f,
-                    valueFormatter = { String.format(Locale.US, "%.2f", it) },
-                    onValueChange = { binding.update(settings.copy(presetStrength = it)) }
-                )
-            }
-        }
-
-        if (settings.mode == LensAwbCalibrationModes.CUSTOM_IMPORT) {
-            SettingsCard(
-                title = "Custom calibration",
-                description = "Import a text calibration containing paired RG/BG points and, optionally, a Gr/Gb value."
-            ) {
-                SettingValueRow(
-                    title = "Imported calibration",
-                    description = "At least two paired RG/BG points are required.",
-                    value = if (settings.customPoints.size >= 2) {
-                        "${settings.importedName.ifBlank { "Imported" }} · ${settings.customPoints.size} pts"
-                    } else "Not configured",
-                    onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) }
-                )
-                Button(
-                    onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C))
-                ) {
-                    Text("Import AWB calibration", color = AccentPistachio, fontWeight = FontWeight.Medium)
-                }
-            }
-        }
-
+    if (settings.mode == LensAwbCalibrationModes.CUSTOM_IMPORT) {
         SettingsCard(
-            title = "G1/G2 sensor calibration",
-            description = "Technical Bayer green-site response stored with this profile. This is not a green/magenta creative tint control."
+            title = "Custom calibration",
+            description = "Import a text calibration containing paired RG/BG points and, optionally, a Gr/Gb value."
         ) {
-            ChoiceSettingRow(
-                title = "G1/G2 authority",
-                description = "Auto preserves exact-frame green balance. Manual applies the requested sensor-site ratio before demosaic.",
-                value = settings.greenSplitMode,
-                options = listOf(LensAwbGreenSplitModes.AUTO, LensAwbGreenSplitModes.MANUAL),
-                onSelected = { binding.update(settings.copy(greenSplitMode = it)) }
+            SettingValueRow(
+                title = "Imported calibration",
+                description = "At least two paired RG/BG points are required.",
+                value = if (settings.customPoints.size >= 2) {
+                    "${settings.importedName.ifBlank { "Imported" }} · ${settings.customPoints.size} pts"
+                } else "Not configured",
+                onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) }
             )
-            if (settings.greenSplitMode == LensAwbGreenSplitModes.MANUAL) {
-                SettingSliderRow(
-                    title = "Gr / Gb ratio",
-                    description = "Sensor calibration ratio. 1.0000 is neutral; CFA mapping happens at runtime.",
-                    value = settings.manualGrGbRatio,
-                    valueRange = 0.80f..1.20f,
-                    valueFormatter = { String.format(Locale.US, "%.4f", it) },
-                    onValueChange = { binding.update(settings.copy(manualGrGbRatio = it)) }
-                )
-            } else {
-                SettingValueRow(
-                    title = "Green-site source",
-                    description = "Auto uses exact-frame Camera2 green gains unless an imported calibration provides a valid ratio.",
-                    value = settings.importedGrGbRatio?.let { String.format(Locale.US, "%.4f", it) } ?: "Frame metadata",
-                    onClick = {}
-                )
+            Button(
+                onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C))
+            ) {
+                Text("Import AWB calibration", color = AccentPistachio, fontWeight = FontWeight.Medium)
             }
         }
+    }
 
-        Button(
-            onClick = { binding.update(LensAwbCalibrationSettings()) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            shape = RoundedCornerShape(28.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8B1A1A))
-        ) {
-            Text("Reset profile AWB", color = Color.White, fontWeight = FontWeight.Bold)
+    SettingsCard(
+        title = "G1/G2 sensor calibration",
+        description = "Technical Bayer green-site response stored with this profile. This is not a green/magenta creative tint control."
+    ) {
+        ChoiceSettingRow(
+            title = "G1/G2 authority",
+            description = "Auto preserves exact-frame green balance. Manual applies the requested sensor-site ratio before demosaic.",
+            value = settings.greenSplitMode,
+            options = listOf(LensAwbGreenSplitModes.AUTO, LensAwbGreenSplitModes.MANUAL),
+            onSelected = { binding.update(settings.copy(greenSplitMode = it)) }
+        )
+        if (settings.greenSplitMode == LensAwbGreenSplitModes.MANUAL) {
+            SettingSliderRow(
+                title = "Gr / Gb ratio",
+                description = "Sensor calibration ratio. 1.0000 is neutral; CFA mapping happens at runtime.",
+                value = settings.manualGrGbRatio,
+                valueRange = 0.80f..1.20f,
+                valueFormatter = { String.format(Locale.US, "%.4f", it) },
+                onValueChange = { binding.update(settings.copy(manualGrGbRatio = it)) }
+            )
+        } else {
+            SettingValueRow(
+                title = "Green-site source",
+                description = "Auto uses exact-frame Camera2 green gains unless an imported calibration provides a valid ratio.",
+                value = settings.importedGrGbRatio?.let { String.format(Locale.US, "%.4f", it) } ?: "Frame metadata",
+                onClick = {}
+            )
         }
     }
 

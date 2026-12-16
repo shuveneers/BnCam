@@ -16,7 +16,8 @@ class AdaptiveRawToneSourceContractTest {
         // RAW/Spectra OFF is a distinct render lane. Camera2 acquisition, not a hidden
         // FLLF sceneKey, owns the exposure. A deliberate profile exposure is downstream.
         assertTrue(isp.contains("const bool neutralDefaultRaw = meta.singleShotRaw && meta.calibration.spectraProcessingMode == 0;"))
-        assertTrue(isp.contains("const float exposureGain = profileExposureGain * postRawGain;"))
+        assertTrue(isp.contains("const float exposureGain = postRawGain;"))
+        assertFalse(isp.contains("profileExposureGain"))
         assertTrue(isp.contains("request.fllfEnabled = fllfPlan.enabled;"))
         assertTrue(isp.contains("request.rawJpegBaseVibrance = neutralDefaultRaw ? -1.0f : 1.0f;"))
 

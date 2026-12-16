@@ -85,18 +85,6 @@ struct RawPreviewGpuRequest {
     float hueSatWeightSecond = 0.0f;
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
-    float profileVibrance = 0.0f;
-    // DELTA 0209A: explicit CPU-side Color Management request lanes. These do not extend
-    // the fixed 128-byte Vulkan push-constant ABI; the backend may pack them at the GPU boundary.
-    float profilePop = 0.0f;
-    float profileColorRecovery = 0.0f;
-    float profileToneExposure = 0.0f;
-    float profileToneHighlights = 0.0f;
-    float profileToneShadows = 0.0f;
-    float profileToneWhites = 0.0f;
-    float profileToneBlacks = 0.0f;
-    float profileToneContrast = 0.0f;
-    float profileLocalToneBias = 0.0f;
     float profileDetailAmount = 0.40f;
     float profileDetailRadius = 1.00f;
     float profileDetailDetail = 0.25f;

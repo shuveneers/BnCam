@@ -146,7 +146,7 @@ struct alignas(16) PushConstants {
                  0.0f, 0.0f, 1.0f};
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
-    float profileVibrance = 0.0f;
+    float reservedColor = 0.0f;
 };
 static_assert(sizeof(PushConstants) == 128u, "RAW preview push constant layout mismatch");
 constexpr std::uint64_t PREVIEW_AWB_STATS_START_WORD = 572u;
@@ -1500,20 +1500,6 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     vkCmdUpdateBuffer(slot.commandBuffer, slot.deviceStatistics.buffer,
                       static_cast<VkDeviceSize>(256u * sizeof(std::uint32_t)),
                       sizeof(seededExposureBits), &seededExposureBits);
-    const float profileToneSeeds[7] = {
-            std::clamp(request.profileToneExposure, -1.0f, 1.0f),
-            std::clamp(request.profileToneHighlights, -1.0f, 1.0f),
-            std::clamp(request.profileToneShadows, -1.0f, 1.0f),
-            std::clamp(request.profileToneWhites, -1.0f, 1.0f),
-            std::clamp(request.profileToneBlacks, -1.0f, 1.0f),
-            std::clamp(request.profileToneContrast, -1.0f, 1.0f),
-            std::clamp(request.profileLocalToneBias, -1.0f, 1.0f)};
-    std::uint32_t profileToneBits[7]{};
-    static_assert(sizeof(profileToneBits) == sizeof(profileToneSeeds));
-    std::memcpy(profileToneBits, profileToneSeeds, sizeof(profileToneSeeds));
-    vkCmdUpdateBuffer(slot.commandBuffer, slot.deviceStatistics.buffer,
-                      static_cast<VkDeviceSize>(552u * sizeof(std::uint32_t)),
-                      sizeof(profileToneBits), profileToneBits);
     const float profileDetailSeeds[4] = {
             std::clamp(request.profileDetailAmount, 0.0f, 1.0f),
             std::clamp(request.profileDetailRadius, 0.50f, 3.00f),
@@ -1689,7 +1675,6 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     std::copy(request.colorMatrix.begin(), request.colorMatrix.end(), push.ccm);
     push.profileSaturation = request.profileSaturation;
     push.profileContrast = request.profileContrast;
-    push.profileVibrance = request.profileVibrance;
     vkCmdPushConstants(slot.commandBuffer, activePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                        0u, sizeof(push), &push);
     constexpr std::uint32_t histogramStride = 8u;
@@ -1962,9 +1947,7 @@ RawPreviewGpuResult VulkanRawPreviewBackend::collectCompletedLocked(
         lastCompletedGeneration_ = request.pipelineGeneration;
         lastCompletedTimestampNs_ = request.sensorTimestampNs;
     }
-    const float profileExposureMultiplier = std::exp2(
-            2.0f * std::clamp(request.profileToneExposure, -1.0f, 1.0f));
-    result.exposureGain = std::clamp(automaticExposureGain * profileExposureMultiplier, 0.025f, 32.0f);
+    result.exposureGain = std::clamp(automaticExposureGain, 0.025f, 32.0f);
     result.sceneMidtone = std::isfinite(sceneMidtone) ? sceneMidtone : 0.0f;
     auto readFloatStat = [&](std::size_t index, float fallback) {
         float value = fallback;

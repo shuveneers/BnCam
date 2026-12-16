@@ -45,11 +45,7 @@ object CaptureRecipeFactory {
             request.captureStrategy == CaptureStrategy.HDR_ENHANCED ->
                 hdrEnhancedFrameSetting.toIntOrNull()?.takeIf { it > 0 } ?: 15
             request.computationalHdrRouteEnabled -> 3
-            captureMode == CaptureMode.SINGLE -> repository.getProfileInt(
-                request.profileId,
-                CaptureSettingKeys.BASE_CANDIDATES,
-                3
-            ).first()
+            captureMode == CaptureMode.SINGLE -> 3
             request.requestedFrameCountOverride != null ->
                 request.requestedFrameCountOverride.coerceAtLeast(1)
             else -> requestedMultiFrameCount(repository, request.profileId, request.frameOrigin)
@@ -95,10 +91,8 @@ object CaptureRecipeFactory {
         val profileName =
             repository.getProfileNameFlow(request.profileId, request.profileDefaultName).first()
         val phoneSensors = repository.phoneAssistanceSensorsFlow.first()
-        val requestedAlignment =
-            repository.getProfileMultiFrameAlignmentMethodFlow(request.profileId).first()
-        val requestedFusion =
-            repository.getProfileMultiFrameFusionMethodFlow(request.profileId).first()
+        val requestedAlignment = MultiFrameAlignmentRegistry.AUTO.id
+        val requestedFusion = MultiFrameFusionRegistry.AUTO.id
         val alignment = if (captureMode == CaptureMode.MULTI) {
             MultiFrameAlignmentRegistry.resolve(requestedAlignment, request.frameOrigin)
         } else {
@@ -154,18 +148,11 @@ object CaptureRecipeFactory {
                 demosaicSelection.resolveReason
             }
         )
-        val exposureStrategy =
-            repository.getProfileMultiFrameExposureStrategyFlow(request.profileId).first()
+        val exposureStrategy = "Auto" // Acquisition owns exposure. No separate fusion EV preference.
         val captureExposurePreferences = CaptureExposurePreferences.fromPersisted(
-            priorityMode = repository.getProfileString(
-                request.profileId, CaptureSettingKeys.EXPOSURE_PRIORITY_MODE, "Balanced"
-            ).first(),
-            shutterMultiplier = repository.getProfileFloat(
-                request.profileId, CaptureSettingKeys.SHUTTER_PRIORITY_MULTIPLIER, 1.0f
-            ).first(),
-            isoMultiplier = repository.getProfileFloat(
-                request.profileId, CaptureSettingKeys.ISO_PRIORITY_MULTIPLIER, 1.0f
-            ).first(),
+            priorityMode = null,
+            shutterMultiplier = 1f,
+            isoMultiplier = 1f,
             captureEvBias = repository.getProfileFloat(
                 request.profileId, CaptureSettingKeys.CAPTURE_EV_BIAS, 0.0f
             ).first(),
@@ -211,89 +198,25 @@ object CaptureRecipeFactory {
                 exifExtraData = repository.exifExtraDataFlow.first()
             ),
             selection = CaptureSelectionSettings(
-                basePosition = repository.getProfileString(
-                    request.profileId,
-                    CaptureSettingKeys.BASE_POSITION,
-                    "Auto"
-                ).first(),
+                basePosition = "Auto",
                 baseCandidateCount = requestedFrameCount,
-                baseIncludeInMerge = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.BASE_INCLUDE_IN_MERGE,
-                    true
-                ).first(),
-                baseBias = repository.getProfileString(
-                    request.profileId,
-                    CaptureSettingKeys.BASE_BIAS,
-                    if (captureMode == CaptureMode.SINGLE) "Overall Best Score" else "Auto"
-                ).first(),
-                baseTemporalBias = repository.getProfileFloat(
-                    request.profileId,
-                    CaptureSettingKeys.BASE_TEMPORAL_BIAS,
-                    0f
-                ).first(),
-                selectionRequestedFrames = repository.getProfileInt(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_REQUESTED_FRAMES,
-                    5
-                ).first(),
-                frameBias = repository.getProfileString(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_FRAME_BIAS,
-                    "Auto"
-                ).first(),
-                acceptAll = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_ACCEPT_ALL,
-                    false
-                ).first(),
-                rejectDuplicates = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_REJECT_DUPES,
-                    true
-                ).first(),
-                useAlignableOnly = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_ALIGNABLE_ONLY,
-                    true
-                ).first(),
-                discardFirst = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_DISCARD_FIRST,
-                    true
-                ).first(),
-                preferRecent = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_PREFER_RECENT,
-                    false
-                ).first(),
-                ignoreStale = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.SELECTION_IGNORE_STALE,
-                    true
-                ).first()
+                baseIncludeInMerge = true,
+                baseBias = if (captureMode == CaptureMode.SINGLE) "Overall Best Score" else "Auto",
+                baseTemporalBias = 0f,
+                selectionRequestedFrames = 5,
+                frameBias = "Auto",
+                acceptAll = false,
+                rejectDuplicates = true,
+                useAlignableOnly = true,
+                discardFirst = true,
+                preferRecent = false,
+                ignoreStale = true
             ),
             merge = CaptureMergeSettings(
-                subPixel = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.MERGE_SUBPIXEL,
-                    true
-                ).first(),
-                linearInterpolation = repository.getProfileBoolean(
-                    request.profileId,
-                    CaptureSettingKeys.MERGE_LINEAR_INTERPOLATION,
-                    true
-                ).first(),
-                strictness = repository.getProfileFloat(
-                    request.profileId,
-                    CaptureSettingKeys.MERGE_STRICTNESS,
-                    0.8f
-                ).first(),
-                maximumShiftPixels = repository.getProfileInt(
-                    request.profileId,
-                    CaptureSettingKeys.MERGE_MAX_SHIFT,
-                    150
-                ).first()
+                subPixel = true,
+                linearInterpolation = true,
+                strictness = 0.8f,
+                maximumShiftPixels = 150
             ),
             lensHardwareSettings = lensHardware,
             renderPreferences = renderPreferences,
@@ -371,28 +294,11 @@ object CaptureRecipeFactory {
         profileId: String,
         origin: FrameOrigin
     ): Int {
-        val (currentKey, legacyJpegKey, defaultValue) = when (origin) {
-            FrameOrigin.YUV -> listOf(
-                CaptureSettingKeys.FUSION_FRAMES_YUV,
-                CaptureSettingKeys.LEGACY_JPEG_FRAMES_YUV,
-                "8"
-            )
-            FrameOrigin.RAW10 -> listOf(
-                CaptureSettingKeys.FUSION_FRAMES_RAW10,
-                CaptureSettingKeys.LEGACY_JPEG_FRAMES_RAW10,
-                "8"
-            )
-            FrameOrigin.RAW_SENSOR -> listOf(
-                CaptureSettingKeys.FUSION_FRAMES_RAW_SENSOR,
-                CaptureSettingKeys.LEGACY_JPEG_FRAMES_RAW_SENSOR,
-                "5"
-            )
-        }
-        val current = repository.getProfileInt(profileId, currentKey, -1).first()
-        if (current > 0) return current
-        val legacyJpeg = repository.getProfileInt(profileId, legacyJpegKey, -1).first()
-        if (legacyJpeg > 0) return legacyJpeg
-        return defaultValue.toInt()
+        return when (origin) {
+            FrameOrigin.YUV -> repository.getProfileMultiFrameFusionFramesYuvFlow(profileId)
+            FrameOrigin.RAW10 -> repository.getProfileMultiFrameFusionFramesRaw10Flow(profileId)
+            FrameOrigin.RAW_SENSOR -> repository.getProfileMultiFrameFusionFramesRawSensorFlow(profileId)
+        }.first()
     }
 
     private suspend fun requestedDngMasterFrameCount(

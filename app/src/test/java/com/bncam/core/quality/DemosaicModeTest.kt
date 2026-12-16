@@ -54,18 +54,18 @@ class DemosaicModeTest {
     }
 
     @Test
-    fun `user order puts auto fourth`() {
+    fun `user choices omit the Malvar alias`() {
+        assertEquals(DemosaicMode.MALVAR, DemosaicMode.forProfile("BnC Neural"))
         assertEquals(
             listOf(
                 DemosaicMode.MALVAR,
                 DemosaicMode.AMAZE,
-                DemosaicMode.BNC_NEURAL,
                 DemosaicMode.AUTO_HYBRID
             ),
             DemosaicMode.USER_ORDER
         )
         assertEquals(
-            listOf("Malvar", "AMaZE", "BnC Neural", "Auto Hybrid"),
+            listOf("Malvar", "AMaZE", "Auto Hybrid"),
             DemosaicMode.USER_ORDER.map { it.displayName }
         )
     }

@@ -10,7 +10,7 @@ class ProfileMetadataSingleAuthoritySourceContractTest {
 
     @Test
     fun `profile identity model contains no duplicate ISP setting groups`() {
-        val source = File(root, "app/src/main/java/com/bncam/data/profile/IspProfileConfig.kt").readText()
+        val source = File(root, "src/main/java/com/bncam/data/profile/IspProfileConfig.kt").readText()
         listOf(
             "GroupAFramesConfig",
             "GroupBColorConfig",
@@ -26,17 +26,20 @@ class ProfileMetadataSingleAuthoritySourceContractTest {
 
     @Test
     fun `obsolete parallel profile engines stay removed`() {
-        assertFalse(File(root, "app/src/main/java/com/bncam/data/profile/ProfileImportExportEngine.kt").exists())
-        assertFalse(File(root, "app/src/main/java/com/bncam/data/profile/ProfileMigrationEngine.kt").exists())
+        assertFalse(File(root, "src/main/java/com/bncam/data/profile/ProfileImportExportEngine.kt").exists())
+        assertFalse(File(root, "src/main/java/com/bncam/data/profile/ProfileMigrationEngine.kt").exists())
     }
 
     @Test
     fun `effective shutter snapshot reads current profile key authorities`() {
-        val repo = File(root, "app/src/main/java/com/bncam/data/settings/SettingsRepository.kt").readText()
+        val repo = File(root, "src/main/java/com/bncam/data/settings/SettingsRepository.kt").readText()
         assertFalse(repo.contains("activeProfile.group"))
-        assertTrue(repo.contains("getProfileMultiFrameFusionFramesRaw10Flow(activeProfile.id).first()"))
-        assertTrue(repo.contains("ProfileIspKeys.TONE_CONTRAST"))
-        assertTrue(repo.contains("ProfileIspKeys.PRESENCE_VIBRANCE"))
-        assertTrue(repo.contains("CaptureSettingKeys.JPEG_QUALITY"))
+        val resolver = File(root, "src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt").readText()
+        assertTrue(repo.contains("readRenderSnapshot"))
+        assertTrue(repo.contains("awb.readSnapshot(prefs, profileId)"))
+        assertTrue(resolver.contains("ProfileIspKeys.PRESENCE_SATURATION"))
+        assertTrue(resolver.contains("CaptureSettingKeys.JPEG_QUALITY"))
+        assertFalse(resolver.contains("ProfileIspKeys.TONE_CONTRAST"))
+        assertFalse(resolver.contains("ProfileIspKeys.PRESENCE_VIBRANCE"))
     }
 }

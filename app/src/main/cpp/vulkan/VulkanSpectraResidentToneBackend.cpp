@@ -26,15 +26,8 @@
 namespace bncam::vulkan {
 namespace {
 
-float sanitizeProfileCreativeCarrier(float value) {
-    if (!std::isfinite(value)) return 0.0f;
-    if (value <= -1.5f) {
-        const float payload = -value - 2.0f;
-        if (payload >= 0.0f && payload <= 8388607.0f &&
-            std::abs(payload - std::round(payload)) <= 0.001f) return value;
-        return 0.0f;
-    }
-    return std::clamp(value, -1.0f, 1.0f);
+float boundedSaturation(float value) {
+    return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
 }
 
 using Clock = std::chrono::steady_clock;
@@ -55,7 +48,7 @@ struct alignas(16) PushConstants {
     float rawJpegBaseVibrance = 1.0f;
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
-    float profileVibrance = 0.0f;
+    float reservedColor = 0.0f;
     float presenceReserved1 = 0.0f;
     float shoulderStart = 0.68f;
     float shoulderStrength = 1.0f;
@@ -544,7 +537,7 @@ SpectraResidentSceneObserverResult VulkanSpectraResidentToneBackend::executeScen
     push.rawJpegBaseVibrance = 0.0f;
     push.profileSaturation = 0.0f;
     push.profileContrast = 0.0f;
-    push.profileVibrance = 0.0f;
+    push.reservedColor = 0.0f;
     push.portraitTargetLeft = 0.0f;
     push.portraitTargetTop = 0.0f;
     push.portraitTargetRight = 0.0f;
@@ -1117,9 +1110,9 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     push.rawJpegBaseVibrance = request.rawJpegBaseVibrance;
     push.shoulderStart = std::clamp(request.shoulderStart, 0.50f, 0.85f);
     push.shoulderStrength = std::clamp(request.shoulderStrength, 0.50f, 2.50f);
-    push.profileSaturation = sanitizeProfileCreativeCarrier(request.profileColorSaturation);
+    push.profileSaturation = boundedSaturation(request.profileColorSaturation);
     push.profileContrast = std::clamp(request.profileColorContrast, -1.0f, 1.0f);
-    push.profileVibrance = std::clamp(request.profilePresenceVibrance, -1.0f, 1.0f);
+    push.reservedColor = 0.0f;
     push.ultraHdrSourceMapWidth = sourceMapWidth;
     push.ultraHdrSourceMapHeight = sourceMapHeight;
     push.ultraHdrOutputMapWidth = outputMapWidth;

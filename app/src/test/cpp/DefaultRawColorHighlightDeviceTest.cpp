@@ -119,7 +119,7 @@ int main(int argc,char**argv){
  assert(defaultRawSceneEvidence(100,0,false,false).displayGate==0.f);
  // Zero controls are exact identity even for high-frequency coloured textures.
  NativeRenderQualityConfig neutral;
- neutral.profileColorSaturation=0;neutral.profilePresenceVibrance=0;neutral.profileColorContrast=0;
+ neutral.profileColorSaturation=0;neutral.profileColorContrast=0;
  for(int i=0;i<1000;++i){float r=.1f+.0001f*i,g=.7f-.0003f*i,b=.02f+.0005f*i;const Rgb before{r,g,b};applyBncamProfileColorManagement(r,g,b,neutral,false);assert(r==before.r&&g==before.g&&b==before.b);}
  // Exact RGGB WB must retain unequal green gains even beyond the legacy ratio
  // envelope; metadata ownership is pointwise and must not learn a residual split.

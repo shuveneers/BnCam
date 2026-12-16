@@ -14,10 +14,10 @@ class ProfileV3SettingsSourceContractTest {
         val ui = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
         val resolver = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
         val characters = source("src/main/java/com/bncam/core/quality/SpectraProfileCharacter.kt")
-        val neuralBlock = ui.substringAfter("fun ProfileDenoiseSettingsScreen").substringBefore("fun ProfileMultiFrameSettingsScreen")
+        val neuralBlock = ui.substringAfter("fun DenoiseSection").substringBefore("fun FusionSection")
 
         assertFalse(ui.contains("fun ProfileSpectraSettingsScreen"))
-        assertTrue(neuralBlock.contains("SettingsTopicScaffold(\"Neural Denoise\""))
+        assertTrue(neuralBlock.contains("title = \"Neural Denoise\""))
         assertFalse(neuralBlock.contains("key = ProfileIspKeys.NEURAL_DENOISE_STRENGTH"))
         assertFalse(neuralBlock.contains("title = \"Strength\""))
         assertFalse(neuralBlock.contains("ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
@@ -47,75 +47,31 @@ class ProfileV3SettingsSourceContractTest {
         assertFalse(recipe.substringAfter("private suspend fun requestedDngMasterFrameCount(").substringBefore("private fun MultiFrameAlgorithmDescriptor").contains("DNG_MASTER_FRAMES_RAW"))
         assertFalse(resolver.contains("CaptureSettingKeys.DNG_MASTER_FRAMES_RAW10"))
         assertFalse(resolver.contains("CaptureSettingKeys.DNG_MASTER_FRAMES_RAW_SENSOR"))
-        assertFalse(multi.substringAfter("fun ProfileMultiFrameSettingsScreen").substringBefore("fun ProfileCurveSettingsScreen").contains("DNG master frame count\","))
+        assertFalse(multi.substringAfter("fun FusionSection").substringBefore("fun ProfileCurveSettingsScreen").contains("DNG master frame count\","))
     }
 
     @Test
-    fun `planned controls are visible but truthfully marked not connected`() {
-        val multiUi = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        val tone = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileToneSettingsScreens.kt")
+    fun plannedControlsAndCurveEditorsAreGone() {
+        val ui = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
+        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
         val resolver = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
-        val runner = source("src/main/java/com/bncam/core/runners/MultiFrameRunner.kt")
-
-        assertTrue(multiUi.contains("Accept all frames (not connected)"))
-        assertTrue(tone.contains("Gamma Contrast (not connected)"))
-        assertTrue(tone.contains("Dehaze (not connected)"))
-        assertTrue(tone.contains("Clarity (not connected)"))
-        assertTrue(multiUi.contains("Color Fringe Suppression (not connected)"))
-        assertTrue(multiUi.contains("Polysharp (not connected)"))
-        assertTrue(runner.contains("UNAVAILABLE_PRESERVED_NOT_EXECUTED"))
-
-        // Planned keys round-trip through .bnc but do not masquerade as connected runtime controls.
-        assertTrue(resolver.contains("plannedProfileSettingSpecs"))
-        val runtime = resolver.substringAfter("fun runtimeProfileSettingSpecs").substringBefore("private fun plannedProfileSettingSpecs")
-        listOf("TONE_GAMMA_CONTRAST", "TONE_DEHAZE", "TONE_CLARITY", "PRESENCE_COLOR_FRINGE_SUPPRESSION", "POLYSHARP_GAIN").forEach { key ->
-            assertFalse(runtime.contains("ProfileIspKeys.$key"))
+        listOf("not connected", "Polysharp", "Gamma Contrast", "Color Fringe Suppression", "ProfileCurve",
+            "plannedProfileSettingSpecs", "Accept all frames", "Dehaze", "Clarity").forEach {
+            assertFalse(it, (ui + editor + resolver).contains(it, ignoreCase = true))
         }
     }
 
     @Test
-    fun `curve editor uses one snapshot and dark tabs`() {
-        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
-        val screens = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        val curveBlock = editor.substringAfter("fun ProfileCurveTopicContent").substringBefore("private fun displayTitleFor")
-        assertTrue(curveBlock.contains("readProfileSettingsSnapshot"))
-        assertFalse(curveBlock.contains("collectAsStateWithLifecycle"))
-        assertTrue(curveBlock.contains("onValueChangeFinished"))
-        assertTrue(screens.contains("containerColor = Color.Transparent"))
-    }
-
-    @Test
-    fun `removed local tone bias cannot retain hidden runtime authority`() {
-        val resolver = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
+    fun removedLocalToneBiasHasNoRuntimeField() {
         val config = source("src/main/java/com/bncam/core/quality/RenderQualityConfig.kt")
-        val toneUi = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileToneSettingsScreens.kt")
-
-        assertFalse(resolver.contains("ProfileIspKeys.LOCAL_TONE_BIAS"))
-        assertFalse(config.contains("readProfileFloatOrFallback(repo, profileId, ProfileIspKeys.LOCAL_TONE_BIAS"))
-        assertTrue(config.contains("localToneBias = 0f"))
-        assertFalse(toneUi.substringAfter("fun ProfileLightShadowSettingsScreen").substringBefore("// Legacy deep-link").contains("ProfileIspKeys.LOCAL_TONE_BIAS"))
+        assertFalse(config.contains("localToneBias", ignoreCase = true))
+        assertFalse(LibpatcherProfileResolver.byKey.containsKey("tone_local_tone_bias"))
     }
 
     @Test
-    fun `awb is not a profile setting and is owned by lens calibration`() {
-        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
-        val resolver = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
-        val settings = source("src/main/java/com/bncam/data/settings/ProfileLensTuningSettings.kt")
-        val lens = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/LensDetailScreen.kt")
-        assertFalse(editor.contains("title = \"AWB\""))
-        assertFalse(resolver.contains("awb_reference_intensity"))
-        assertFalse(settings.contains("ProfileAwb"))
-        assertTrue(lens.contains("title = \"AWB\""))
-        assertTrue(lens.contains("onNavigateToAwbCalibration"))
-    }
-    @Test
-    fun `long choice dialogs scroll and curve tabs inherit dark background`() {
+    fun longChoiceDialogsStillScroll() {
         val components = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/TuningScreenComponents.kt")
-        val screens = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
         assertTrue(components.contains(".heightIn(max = 420.dp)"))
         assertTrue(components.contains(".verticalScroll(rememberScrollState())"))
-        assertTrue(screens.contains("containerColor = Color.Transparent"))
-        assertTrue(screens.contains("contentColor = Color.White"))
     }
-
 }

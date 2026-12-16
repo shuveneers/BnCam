@@ -14,12 +14,12 @@ class LensAwbAuthoritySourceContractTest {
 
     @Test
     fun `awb has one persistent profile owner and is removed from lens hardware ui`() {
-        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileEditScreen.kt")
+        val editor = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
         val lens = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/LensDetailScreen.kt")
         val catalog = source("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt")
         val profileStore = source("src/main/java/com/bncam/data/settings/ProfileAwbCalibrationSettingsStore.kt")
-        assertTrue(editor.contains("title = \"AWB\""))
-        assertTrue(editor.contains("onNavigateToAwb"))
+        assertTrue(editor.contains("ProfileAwbSection(profileId)"))
+        assertFalse(editor.contains("onNavigateToAwb"))
         assertFalse(lens.contains("title = \"AWB\""))
         assertFalse(lens.contains("onNavigateToAwbCalibration"))
         assertTrue(profileStore.contains("class ProfileAwbCalibrationSettingsStore"))

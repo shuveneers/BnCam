@@ -28,8 +28,8 @@
 #include <opencv2/opencv.hpp>
 #include "DngMerger.h"
 #include "NativeRenderQualityConfig.h"
-#include "ProfileNoiseReductionPolicy.h"
 #include "ProfileMicroDetailTransport.h"
+#include "ProfileEdgeZipperTransport.h"
 #include "ProfileColorManagement.h"
 #include "IspCore.h"
 #include "RawCfaLevelMapping.h"
@@ -357,47 +357,10 @@ bool copyYuv420PlanesToNv21(
     return true;
 }
 
-std::vector<float> extractCurveVector(
-        JNIEnv* env,
-        jfloatArray curveArray,
-        int minimumCount,
-        int maximumCount
-) {
-    std::vector<float> out;
-    if (curveArray == nullptr) return out;
-    const jsize count = env->GetArrayLength(curveArray);
-    if (count < minimumCount) return out;
-    const int safeCount = std::clamp(static_cast<int>(count), minimumCount, maximumCount);
-    out.resize(static_cast<size_t>(safeCount));
-    env->GetFloatArrayRegion(curveArray, 0, static_cast<jsize>(safeCount), out.data());
-    for (int i = 0; i < safeCount; ++i) {
-        if (!std::isfinite(out[static_cast<size_t>(i)])) {
-            out.clear();
-            return out;
-        }
-        out[static_cast<size_t>(i)] = std::clamp(out[static_cast<size_t>(i)], 0.0f, 1.0f);
-    }
-    if (!out.empty()) {
-        out.front() = 0.0f;
-        out.back() = 1.0f;
-    }
-    return out;
-}
-
-// Color Manager ABI bridge. Values below -1.5 are exact-integer Float32 carriers
-// produced by ProfileColorTuning.nativeSaturationCarrier(): 8-bit Saturation, 7-bit Pop,
-// 8-bit Color Recovery. Preserve those carriers until the Vulkan color stage decodes them.
-static float sanitizeProfileCreativeCarrier(float value) {
-    if (!std::isfinite(value)) return 0.0f;
-    if (value <= -1.5f) {
-        const float payload = -value - 2.0f;
-        if (payload >= 0.0f && payload <= 8388607.0f &&
-            std::abs(payload - std::round(payload)) <= 0.001f) {
-            return value;
-        }
-        return 0.0f;
-    }
-    return std::clamp(value, -1.0f, 1.0f);
+// Only a scalar arrives from the recalibrated profile. Negative legacy packed
+// payloads can never activate additional colour processing.
+static float sanitizeProfileSaturation(float value) {
+    return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
 }
 
 NativeRenderQualityConfig makeQualityConfig(
@@ -411,23 +374,12 @@ NativeRenderQualityConfig makeQualityConfig(
         jfloat profileSpectraChroma,
         jfloat profileSpectraDetailProtection,
         jfloat profileSpectraLowFrequency,
-        jfloat profileToneExposure,
-        jfloat profileToneHighlights,
-        jfloat profileToneShadows,
-        jfloat profileToneWhites,
-        jfloat profileToneBlacks,
-        jfloat profileToneContrast,
-        jfloat profileLocalToneBias,
         jfloat profileColorSaturation,
         jfloat profileColorContrast,
-        jfloat profilePresenceVibrance,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
-        jfloat profileDetailMasking,
-        jfloatArray toneCurveArray,
-        jfloatArray gammaCurveArray,
-        jfloatArray sectionCurveArray
+        jfloat profileDetailMasking
 ) {
     NativeRenderQualityConfig cfg{};
     cfg.jpegQuality = jpegQuality;
@@ -442,16 +394,8 @@ NativeRenderQualityConfig makeQualityConfig(
     cfg.profileSpectraChroma = std::isfinite(profileSpectraChroma) ? std::clamp(profileSpectraChroma, -1.0f, 1.0f) : 0.0f;
     cfg.profileSpectraDetailProtection = std::isfinite(profileSpectraDetailProtection) ? std::clamp(profileSpectraDetailProtection, -1.0f, 1.0f) : 0.0f;
     cfg.profileSpectraLowFrequency = std::isfinite(profileSpectraLowFrequency) ? std::clamp(profileSpectraLowFrequency, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneExposure = std::isfinite(profileToneExposure) ? std::clamp(profileToneExposure, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneHighlights = std::isfinite(profileToneHighlights) ? std::clamp(profileToneHighlights, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneShadows = std::isfinite(profileToneShadows) ? std::clamp(profileToneShadows, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneWhites = std::isfinite(profileToneWhites) ? std::clamp(profileToneWhites, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneBlacks = std::isfinite(profileToneBlacks) ? std::clamp(profileToneBlacks, -1.0f, 1.0f) : 0.0f;
-    cfg.profileToneContrast = std::isfinite(profileToneContrast) ? std::clamp(profileToneContrast, -1.0f, 1.0f) : 0.0f;
-    cfg.profileLocalToneBias = std::isfinite(profileLocalToneBias) ? std::clamp(profileLocalToneBias, -1.0f, 1.0f) : 0.0f;
-    cfg.profileColorSaturation = sanitizeProfileCreativeCarrier(profileColorSaturation);
+    cfg.profileColorSaturation = sanitizeProfileSaturation(profileColorSaturation);
     cfg.profileColorContrast = std::isfinite(profileColorContrast) ? std::clamp(profileColorContrast, -1.0f, 1.0f) : 0.0f;
-    cfg.profilePresenceVibrance = std::isfinite(profilePresenceVibrance) ? std::clamp(profilePresenceVibrance, -1.0f, 1.0f) : 0.0f;
     cfg.profileDetailAmount = std::isfinite(profileDetailAmount) ? std::clamp(profileDetailAmount, -1.0f, 1.0f) : bncam::profile_defaults::kDetailAmount;
     const float profileLegibility = std::isfinite(profileDetailRadius)
             ? std::clamp(profileDetailRadius, -1.0f, 1.0f) : 0.0f;
@@ -461,9 +405,6 @@ NativeRenderQualityConfig makeQualityConfig(
     cfg.profileDetailDetail = bncam::profile_microdetail_transport::encodePair(profileDetailDetail, profileLegibility);
     cfg.profileDetailMasking = std::isfinite(profileDetailMasking) ? std::clamp(profileDetailMasking, -1.0f, 1.0f) : bncam::profile_defaults::kDetailMasking;
 
-    cfg.toneCurve = extractCurveVector(env, toneCurveArray, 2, 64);
-    cfg.gammaCurve = extractCurveVector(env, gammaCurveArray, 2, 64);
-    cfg.sectionCurve = extractCurveVector(env, sectionCurveArray, 2, 64);
 
     if (wbGainsArray != nullptr && env->GetArrayLength(wbGainsArray) >= 4) {
         jfloat values[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -487,15 +428,6 @@ NativeRenderQualityConfig makeQualityConfig(
     }
 
     return cfg;
-}
-
-bool isNeutralCurveNative(const float* curve, int count) {
-    if (curve == nullptr || count <= 1) return true;
-    for (int i = 0; i < count; ++i) {
-        const float expected = static_cast<float>(i) / static_cast<float>(count - 1);
-        if (std::abs(curve[i] - expected) > 0.0015f) return false;
-    }
-    return true;
 }
 
 float parseExposureGainFromDebug(const std::string& debugStr, float fallback) {
@@ -714,8 +646,7 @@ void applyYuvProfileRgbAdjustments(
             std::abs(wbB - 1.0f) > 1.0e-4f;
     const bool profileColorActive =
             std::abs(qualityConfig.profileColorSaturation) > 1.0e-4f ||
-            std::abs(qualityConfig.profileColorContrast) > 1.0e-4f ||
-            std::abs(qualityConfig.profilePresenceVibrance) > 1.0e-4f;
+            std::abs(qualityConfig.profileColorContrast) > 1.0e-4f;
     if (!awbActive && !profileColorActive) return;
 
     cv::parallel_for_(cv::Range(0, bgrMat.rows), [&](const cv::Range& range) {
@@ -740,44 +671,8 @@ void applyYuvPostProcessing(cv::Mat& bgrMat, const LumaPercentiles& inputLuma, c
     if (bgrMat.empty()) return;
 
     bool toneApplied = false;
-    bool nrApplied = false;
-    int diameter = 5;
-    const auto profileNrPlan = bncam::profile_nr::resolveProfileNoiseReduction(
-            rawCfg.profileNrLuminance, rawCfg.profileNrLuminanceDetail, rawCfg.profileNrLuminanceContrast,
-            rawCfg.profileNrColor, rawCfg.profileNrColorDetail, rawCfg.profileNrColorSmoothness);
-    // FASE 13: Camera2 YUV is already vendor-ISP processed, so capture ISO is not a
-    // physical residual-noise model. The CPU failsafe keeps creative profile NR only;
-    // the production Vulkan path derives its baseline from measured Y/U/V residuals.
-    const float effectiveLumaNr = std::clamp(profileNrPlan.lumaCreativeBlend, 0.0f, 0.75f);
-    const float effectiveChromaNr = std::clamp(
-            profileNrPlan.chromaCreativeBlend *
-                    (0.70f + 0.30f * profileNrPlan.colorSmoothness), 0.0f, 0.85f);
-    const float effectiveNr = std::max(effectiveLumaNr, effectiveChromaNr);
-    float sigmaColor = effectiveNr * 80.0f;
-    float sigmaSpace = 2.6f + 1.2f * std::max(profileNrPlan.luminance, profileNrPlan.color);
-
-    // 1. CPU/OpenCV failsafe only. The production path performs this NR on Vulkan.
-    if (effectiveNr > 0.002f) {
-        cv::Mat filtered;
-        cv::bilateralFilter(bgrMat, filtered, diameter, sigmaColor, sigmaSpace);
-        bgrMat = std::move(filtered);
-        nrApplied = true;
-    }
-
-    // 2. YUV is already rendered by the HAL. Always use the dedicated neutral luma curve;
-    // profile RAW toe/anchor/shadow controls deliberately do not participate in this path.
+    // YUV is already developed by the HAL. Only Vulkan estimates residual noise.
     const auto lut = bncam::NeutralYuvToneMapper::buildLut();
-    const bool toneCurveActive = !isNeutralCurveNative(rawCfg.toneCurve.data(), static_cast<int>(rawCfg.toneCurve.size()));
-    const bool gammaCurveActive = !isNeutralCurveNative(rawCfg.gammaCurve.data(), static_cast<int>(rawCfg.gammaCurve.size()));
-    const bool sectionCurveActive = !isNeutralCurveNative(rawCfg.sectionCurve.data(), static_cast<int>(rawCfg.sectionCurve.size()));
-    auto evalProfileCurve = [](const std::vector<float>& curve, float value) -> float {
-        if (curve.size() < 2u) return std::clamp(value, 0.0f, 1.0f);
-        const float position = std::clamp(value, 0.0f, 1.0f) * static_cast<float>(curve.size() - 1u);
-        const size_t left = std::min(static_cast<size_t>(position), curve.size() - 1u);
-        const size_t right = std::min(left + 1u, curve.size() - 1u);
-        const float fraction = position - static_cast<float>(left);
-        return std::clamp(curve[left] + (curve[right] - curve[left]) * fraction, 0.0f, 1.0f);
-    };
     bool monotonic = true;
     for (int i = 1; i < 256; ++i) {
         if (lut[static_cast<size_t>(i)] < lut[static_cast<size_t>(i - 1)]) monotonic = false;
@@ -791,9 +686,6 @@ void applyYuvPostProcessing(cv::Mat& bgrMat, const LumaPercentiles& inputLuma, c
             cv::Vec3b* row = yCrCb.ptr<cv::Vec3b>(y);
             for (int x = 0; x < yCrCb.cols; ++x) {
                 float value = lut[static_cast<size_t>(row[x][0])] / 255.0f;
-                if (toneCurveActive) value = evalProfileCurve(rawCfg.toneCurve, value);
-                if (sectionCurveActive) value = evalProfileCurve(rawCfg.sectionCurve, value);
-                if (gammaCurveActive) value = evalProfileCurve(rawCfg.gammaCurve, value);
                 row[x][0] = cv::saturate_cast<uint8_t>(value * 255.0f);
             }
         }
@@ -842,14 +734,14 @@ void applyYuvPostProcessing(cv::Mat& bgrMat, const LumaPercentiles& inputLuma, c
 
         statsOut->defaultColorToneBypassed = true;
         statsOut->gpuPostApplied = false;
-        statsOut->yuvDenoiseApplied = nrApplied;
+        statsOut->yuvDenoiseApplied = false;
         statsOut->bypassReason = "raw_tone_defaults_bypassed_hal_yuv_neutral_luma_only";
 
-        statsOut->yuvBilateralApplied = nrApplied;
-        statsOut->yuvBilateralDiameter = nrApplied ? diameter : 0;
-        statsOut->yuvBilateralSigmaColor = nrApplied ? sigmaColor : 0.0f;
-        statsOut->yuvBilateralSigmaSpace = nrApplied ? sigmaSpace : 0.0f;
-        statsOut->yuvDenoiseStrengthResolved = nrApplied ? effectiveNr : 0.0f;
+        statsOut->yuvBilateralApplied = false;
+        statsOut->yuvBilateralDiameter = 0;
+        statsOut->yuvBilateralSigmaColor = 0.0f;
+        statsOut->yuvBilateralSigmaSpace = 0.0f;
+        statsOut->yuvDenoiseStrengthResolved = 0.0f;
     }
 }
 
@@ -1083,24 +975,10 @@ bool encodeNv21ToJpegCpuFallback(
 
     // 1. Pre-calculate 256-entry Y-plane tone LUT (0 ms cvtColor overhead)
     const auto lut = bncam::NeutralYuvToneMapper::buildLut();
-    const bool toneCurveActive = !isNeutralCurveNative(qualityConfig.toneCurve.data(), static_cast<int>(qualityConfig.toneCurve.size()));
-    const bool gammaCurveActive = !isNeutralCurveNative(qualityConfig.gammaCurve.data(), static_cast<int>(qualityConfig.gammaCurve.size()));
-    const bool sectionCurveActive = !isNeutralCurveNative(qualityConfig.sectionCurve.data(), static_cast<int>(qualityConfig.sectionCurve.size()));
 
     uint8_t toneLut256[256];
-    auto evalProfileCurve = [](const std::vector<float>& curve, float value) -> float {
-        if (curve.size() < 2u) return std::clamp(value, 0.0f, 1.0f);
-        const float position = std::clamp(value, 0.0f, 1.0f) * static_cast<float>(curve.size() - 1u);
-        const size_t left = std::min(static_cast<size_t>(position), curve.size() - 1u);
-        const size_t right = std::min(left + 1u, curve.size() - 1u);
-        const float fraction = position - static_cast<float>(left);
-        return std::clamp(curve[left] + (curve[right] - curve[left]) * fraction, 0.0f, 1.0f);
-    };
     for (int i = 0; i < 256; ++i) {
         float val = lut[static_cast<size_t>(i)] / 255.0f;
-        if (toneCurveActive) val = evalProfileCurve(qualityConfig.toneCurve, val);
-        if (sectionCurveActive) val = evalProfileCurve(qualityConfig.sectionCurve, val);
-        if (gammaCurveActive) val = evalProfileCurve(qualityConfig.gammaCurve, val);
         toneLut256[i] = cv::saturate_cast<uint8_t>(val * 255.0f);
     }
 
@@ -1228,20 +1106,6 @@ bool encodeNv21ToJpeg(
     }
 
     const auto neutralLut = bncam::NeutralYuvToneMapper::buildLut();
-    const bool toneCurveActive = !isNeutralCurveNative(
-            qualityConfig.toneCurve.data(), static_cast<int>(qualityConfig.toneCurve.size()));
-    const bool gammaCurveActive = !isNeutralCurveNative(
-            qualityConfig.gammaCurve.data(), static_cast<int>(qualityConfig.gammaCurve.size()));
-    const bool sectionCurveActive = !isNeutralCurveNative(
-            qualityConfig.sectionCurve.data(), static_cast<int>(qualityConfig.sectionCurve.size()));
-    auto evalProfileCurve = [](const std::vector<float>& curve, float value) -> float {
-        if (curve.size() < 2u) return std::clamp(value, 0.0f, 1.0f);
-        const float position = std::clamp(value, 0.0f, 1.0f) * static_cast<float>(curve.size() - 1u);
-        const size_t left = std::min(static_cast<size_t>(position), curve.size() - 1u);
-        const size_t right = std::min(left + 1u, curve.size() - 1u);
-        const float fraction = position - static_cast<float>(left);
-        return std::clamp(curve[left] + (curve[right] - curve[left]) * fraction, 0.0f, 1.0f);
-    };
 
     bncam::vulkan::YuvSingleFrameIspRequest request{};
     request.nv21 = nv21Ptr;
@@ -1256,9 +1120,6 @@ bool encodeNv21ToJpeg(
     request.rotationDegrees = static_cast<std::uint32_t>(normalizeRotationDegrees(rotationDegrees));
     for (std::size_t i = 0u; i < request.toneLut.size(); ++i) {
         float value = neutralLut[i] / 255.0f;
-        if (toneCurveActive) value = evalProfileCurve(qualityConfig.toneCurve, value);
-        if (sectionCurveActive) value = evalProfileCurve(qualityConfig.sectionCurve, value);
-        if (gammaCurveActive) value = evalProfileCurve(qualityConfig.gammaCurve, value);
         request.toneLut[i] = static_cast<std::uint32_t>(
                 cv::saturate_cast<std::uint8_t>(value * 255.0f));
     }
@@ -1267,29 +1128,11 @@ bool encodeNv21ToJpeg(
     request.wbBlue = qualityConfig.profileYuvWbBlue;
     request.saturation = qualityConfig.profileColorSaturation;
     request.contrast = qualityConfig.profileColorContrast;
-    request.vibrance = qualityConfig.profilePresenceVibrance;
     request.profileDetailAmount = qualityConfig.profileDetailAmount;
     request.profileDetailRadius = qualityConfig.profileDetailRadius;
     request.profileDetailDetail = qualityConfig.profileDetailDetail;
     request.profileDetailMasking = qualityConfig.profileDetailMasking;
-    const auto profileNrPlan = bncam::profile_nr::resolveProfileNoiseReduction(
-            qualityConfig.profileNrLuminance,
-            qualityConfig.profileNrLuminanceDetail,
-            qualityConfig.profileNrLuminanceContrast,
-            qualityConfig.profileNrColor,
-            qualityConfig.profileNrColorDetail,
-            qualityConfig.profileNrColorSmoothness);
-    // FASE 13 production contract: request fields carry creative profile authority only.
-    // The Vulkan resident analysis derives the baseline from the actual processed YUV frame.
-    request.profileNrLumaBlend = std::clamp(profileNrPlan.lumaCreativeBlend, 0.0f, 0.75f);
-    request.profileNrLumaProtection = std::clamp(
-            0.45f + 0.40f * profileNrPlan.luminanceDetail +
-                    0.20f * profileNrPlan.luminanceContrast, 0.0f, 1.0f);
-    const float creativeChroma = profileNrPlan.chromaCreativeBlend *
-            (0.70f + 0.30f * profileNrPlan.colorSmoothness);
-    request.profileNrChromaBlend = std::clamp(creativeChroma, 0.0f, 0.85f);
-    request.profileNrChromaProtection = std::clamp(
-            0.35f + 0.50f * profileNrPlan.colorDetail, 0.0f, 1.0f);
+    // Use the existing neutral request defaults. Measured residuals own YUV denoise.
     if (timingOut != nullptr) {
         timingOut->yuvResolvedGpuLumaNrBlend = 0.0f;
         timingOut->yuvResolvedGpuChromaNrBlend = 0.0f;
@@ -1731,23 +1574,12 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         jlong captureExposureTimeNs,
         jfloatArray physicalGreenNoiseSoArray,
         jfloat focusDetailPriority,
-        jfloat profileToneExposure,
-        jfloat profileToneHighlights,
-        jfloat profileToneShadows,
-        jfloat profileToneWhites,
-        jfloat profileToneBlacks,
-        jfloat profileToneContrast,
-        jfloat profileLocalToneBias,
         jfloat profileSaturation,
         jfloat profileContrast,
-        jfloat profileVibrance,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
         jfloat profileDetailMasking,
-        jfloatArray toneCurveArray,
-        jfloatArray gammaCurveArray,
-        jfloatArray sectionCurveArray,
         jint rotationDegrees,
         jint sourceWidth,
         jint sourceHeight,
@@ -1877,18 +1709,9 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
     NativeRenderQualityConfig& quality = parameters.quality;
     quality.exposureGain = std::isfinite(exposureGain)
             ? std::clamp(static_cast<float>(exposureGain), 0.125f, 8.0f) : 1.0f;
-    quality.profileToneExposure = std::isfinite(profileToneExposure) ? std::clamp(static_cast<float>(profileToneExposure), -1.0f, 1.0f) : 0.0f;
-    quality.profileToneHighlights = std::isfinite(profileToneHighlights) ? std::clamp(static_cast<float>(profileToneHighlights), -1.0f, 1.0f) : 0.0f;
-    quality.profileToneShadows = std::isfinite(profileToneShadows) ? std::clamp(static_cast<float>(profileToneShadows), -1.0f, 1.0f) : 0.0f;
-    quality.profileToneWhites = std::isfinite(profileToneWhites) ? std::clamp(static_cast<float>(profileToneWhites), -1.0f, 1.0f) : 0.0f;
-    quality.profileToneBlacks = std::isfinite(profileToneBlacks) ? std::clamp(static_cast<float>(profileToneBlacks), -1.0f, 1.0f) : 0.0f;
-    quality.profileToneContrast = std::isfinite(profileToneContrast) ? std::clamp(static_cast<float>(profileToneContrast), -1.0f, 1.0f) : 0.0f;
-    quality.profileLocalToneBias = std::isfinite(profileLocalToneBias) ? std::clamp(static_cast<float>(profileLocalToneBias), -1.0f, 1.0f) : 0.0f;
-    quality.profileColorSaturation = sanitizeProfileCreativeCarrier(static_cast<float>(profileSaturation));
+    quality.profileColorSaturation = sanitizeProfileSaturation(static_cast<float>(profileSaturation));
     quality.profileColorContrast = std::isfinite(profileContrast)
             ? std::clamp(static_cast<float>(profileContrast), -1.0f, 1.0f) : 0.0f;
-    quality.profilePresenceVibrance = std::isfinite(profileVibrance)
-            ? std::clamp(static_cast<float>(profileVibrance), -1.0f, 1.0f) : 0.0f;
     quality.profileDetailAmount = std::isfinite(profileDetailAmount)
             ? std::clamp(static_cast<float>(profileDetailAmount), -1.0f, 1.0f)
             : bncam::profile_defaults::kDetailAmount;
@@ -1901,9 +1724,6 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
             ? std::clamp(static_cast<float>(profileDetailMasking), -1.0f, 1.0f)
             : bncam::profile_defaults::kDetailMasking;
     // RAW zero-denoise preview: no profile noise-reduction transport exists.
-    quality.toneCurve = extractCurveVector(env, toneCurveArray, 2, 64);
-    quality.gammaCurve = extractCurveVector(env, gammaCurveArray, 2, 64);
-    quality.sectionCurve = extractCurveVector(env, sectionCurveArray, 2, 64);
     if (wbGainsArray != nullptr && env->GetArrayLength(wbGainsArray) >= 4) {
         jfloat values[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         env->GetFloatArrayRegion(wbGainsArray, 0, 4, values);
@@ -2328,20 +2148,10 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
         jfloat profileYuvWbBlue,
         jfloat profileColorSaturation,
         jfloat profileColorContrast,
-        jfloat profilePresenceVibrance,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
         jfloat profileDetailMasking,
-        jfloat profileNrLuminance,
-        jfloat profileNrLuminanceDetail,
-        jfloat profileNrLuminanceContrast,
-        jfloat profileNrColor,
-        jfloat profileNrColorDetail,
-        jfloat profileNrColorSmoothness,
-        jfloatArray toneCurveArray,
-        jfloatArray gammaCurveArray,
-        jfloatArray sectionCurveArray,
         jfloatArray exposureScaleToAnchorArray,
         jboolean computationalHdrFlag,
         jboolean ultraHdrGainmapEnabledFlag,
@@ -2380,9 +2190,8 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
     yuvQuality.profileYuvWbRed = std::isfinite(profileYuvWbRed) ? std::clamp(profileYuvWbRed, 0.50f, 2.00f) : 1.0f;
     yuvQuality.profileYuvWbGreen = std::isfinite(profileYuvWbGreen) ? std::clamp(profileYuvWbGreen, 0.50f, 2.00f) : 1.0f;
     yuvQuality.profileYuvWbBlue = std::isfinite(profileYuvWbBlue) ? std::clamp(profileYuvWbBlue, 0.50f, 2.00f) : 1.0f;
-    yuvQuality.profileColorSaturation = sanitizeProfileCreativeCarrier(profileColorSaturation);
+    yuvQuality.profileColorSaturation = sanitizeProfileSaturation(profileColorSaturation);
     yuvQuality.profileColorContrast = std::isfinite(profileColorContrast) ? std::clamp(profileColorContrast, -1.0f, 1.0f) : 0.0f;
-    yuvQuality.profilePresenceVibrance = std::isfinite(profilePresenceVibrance) ? std::clamp(profilePresenceVibrance, -1.0f, 1.0f) : 0.0f;
     yuvQuality.profileDetailAmount = std::isfinite(profileDetailAmount) ? std::clamp(profileDetailAmount, -1.0f, 1.0f) : bncam::profile_defaults::kDetailAmount;
     const float profileLegibility = std::isfinite(profileDetailRadius)
             ? std::clamp(profileDetailRadius, -1.0f, 1.0f) : 0.0f;
@@ -2390,12 +2199,6 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
     yuvQuality.profileDetailDetail = bncam::profile_microdetail_transport::encodePair(
             profileDetailDetail, profileLegibility);
     yuvQuality.profileDetailMasking = std::isfinite(profileDetailMasking) ? std::clamp(profileDetailMasking, -1.0f, 1.0f) : bncam::profile_defaults::kDetailMasking;
-    yuvQuality.profileNrLuminance = std::isfinite(profileNrLuminance) ? std::clamp(profileNrLuminance, 0.0f, 1.0f) : 0.0f;
-    yuvQuality.profileNrLuminanceDetail = std::isfinite(profileNrLuminanceDetail) ? std::clamp(profileNrLuminanceDetail, 0.0f, 1.0f) : 0.5f;
-    yuvQuality.profileNrLuminanceContrast = std::isfinite(profileNrLuminanceContrast) ? std::clamp(profileNrLuminanceContrast, 0.0f, 1.0f) : 0.0f;
-    yuvQuality.profileNrColor = std::isfinite(profileNrColor) ? std::clamp(profileNrColor, 0.0f, 1.0f) : 0.0f;
-    yuvQuality.profileNrColorDetail = std::isfinite(profileNrColorDetail) ? std::clamp(profileNrColorDetail, 0.0f, 1.0f) : 0.5f;
-    yuvQuality.profileNrColorSmoothness = std::isfinite(profileNrColorSmoothness) ? std::clamp(profileNrColorSmoothness, 0.0f, 1.0f) : 0.5f;
     yuvQuality.ultraHdrGainmapEnabled = ultraHdrGainmapEnabledFlag == JNI_TRUE;
     if (portraitEffectEnabledFlag == JNI_TRUE && portraitMaskBuffer != nullptr &&
         portraitMaskWidth > 1 && portraitMaskHeight > 1) {
@@ -2418,9 +2221,6 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
                     ((portraitMaskRotationDegrees % 360) + 360) % 360);
         }
     }
-    yuvQuality.toneCurve = extractCurveVector(env, toneCurveArray, 2, 64);
-    yuvQuality.gammaCurve = extractCurveVector(env, gammaCurveArray, 2, 64);
-    yuvQuality.sectionCurve = extractCurveVector(env, sectionCurveArray, 2, 64);
     LOGI("NATIVE BRIDGE: YUV engine started with %zu frame(s), lens=%s, jpegQuality=%d", hwBuffers.size(), lensId.c_str(), yuvQuality.jpegQuality);
 
     AHardwareBuffer* anchor = hwBuffers.back();
@@ -2861,14 +2661,13 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
           << "," << yuvQuality.profileYuvWbBlue << "]"
           << ";profileColorManagementApplied=" << (
                   std::abs(yuvQuality.profileColorSaturation) > 1.0e-4f ||
-                  std::abs(yuvQuality.profileColorContrast) > 1.0e-4f ||
-                  std::abs(yuvQuality.profilePresenceVibrance) > 1.0e-4f
+                  std::abs(yuvQuality.profileColorContrast) > 1.0e-4f
                   ? "true" : "false")
           << ";profileDetailApplied=" << (
                   std::abs(yuvQuality.profileDetailAmount) > 1.0e-6f ||
                   std::abs(bncam::profile_microdetail_transport::decodeDetail(yuvQuality.profileDetailDetail)) > 1.0e-6f ||
                   std::abs(bncam::profile_microdetail_transport::decodeLegibility(yuvQuality.profileDetailDetail)) > 1.0e-6f ||
-                  std::abs(yuvQuality.profileDetailMasking) > 1.0e-6f
+                  yuvQuality.profileDetailMasking != 0.0f
                   ? "true" : "false")
           << ";profileDetailAmount=" << yuvQuality.profileDetailAmount
           << ";profileLegibility="
@@ -2876,7 +2675,8 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
           << ";profileDetailRadiusLegacyNeutral=" << yuvQuality.profileDetailRadius
           << ";profileDetailDetail="
           << bncam::profile_microdetail_transport::decodeDetail(yuvQuality.profileDetailDetail)
-          << ";profileDetailMasking=" << yuvQuality.profileDetailMasking
+          << ";profileEdge=" << bncam::profile_edge_zipper_transport::decodeEdge(yuvQuality.profileDetailMasking)
+          << ";profileAntiZipper=" << bncam::profile_edge_zipper_transport::decodeAntiZipper(yuvQuality.profileDetailMasking)
           << ";toneMode=CAMERA2_YUV_IDENTITY_LUMA"
           << ";rawToneDefaultsUsed=false"
           << ";legacyNativeToneLaneRemoved=true"
@@ -3392,16 +3192,8 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jfloat profileSpectraChroma,
         jfloat profileSpectraDetailProtection,
         jfloat profileSpectraLowFrequency,
-        jfloat profileToneExposure,
-        jfloat profileToneHighlights,
-        jfloat profileToneShadows,
-        jfloat profileToneWhites,
-        jfloat profileToneBlacks,
-        jfloat profileToneContrast,
-        jfloat profileLocalToneBias,
         jfloat profileColorSaturation,
         jfloat profileColorContrast,
-        jfloat profilePresenceVibrance,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
@@ -3413,9 +3205,6 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jboolean lensShadingFromMetadata,
         jboolean ultraHdrGainmapEnabled,
         jint jpegQuality,
-        jfloatArray toneCurveArray,
-        jfloatArray gammaCurveArray,
-        jfloatArray sectionCurveArray,
         jintArray activeArrayArray,
         jintArray cropRegionArray,
         jintArray preCorrectionArray,
@@ -3500,11 +3289,8 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             jpegQuality,
             profileSpectraLuma, profileSpectraChroma,
             profileSpectraDetailProtection, profileSpectraLowFrequency,
-            profileToneExposure, profileToneHighlights, profileToneShadows, profileToneWhites,
-            profileToneBlacks, profileToneContrast, profileLocalToneBias,
-            profileColorSaturation, profileColorContrast, profilePresenceVibrance,
-            profileDetailAmount, profileDetailRadius, profileDetailDetail, profileDetailMasking,
-            toneCurveArray, gammaCurveArray, sectionCurveArray
+            profileColorSaturation, profileColorContrast,
+            profileDetailAmount, profileDetailRadius, profileDetailDetail, profileDetailMasking
     );
     qualityConfig.ultraHdrGainmapEnabled = ultraHdrGainmapEnabled == JNI_TRUE;
     if (portraitEffectEnabledFlag == JNI_TRUE && portraitMaskBuffer != nullptr &&

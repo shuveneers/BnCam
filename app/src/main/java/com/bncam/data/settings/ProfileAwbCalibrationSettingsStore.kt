@@ -88,6 +88,9 @@ class ProfileAwbCalibrationSettingsStore(private val context: Context) {
 
     suspend fun reset(profileId: String) = set(profileId, LensAwbCalibrationSettings())
 
+    internal fun readSnapshot(preferences: Preferences, profileId: String): LensAwbCalibrationSettings? =
+        read(preferences, keys(profileId))
+
     private fun read(preferences: Preferences, keys: Keys): LensAwbCalibrationSettings? {
         val mode = preferences[keys.mode] ?: return null
         return LensAwbCalibrationSettings(

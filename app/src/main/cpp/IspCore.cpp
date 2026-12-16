@@ -35,7 +35,6 @@
 #include "DefaultRawSceneEvidence.h"
 #include "Demosaic.h"
 #include "FastLocalLaplacianPolicy.h"
-#include "ProfileToneRenderPolicy.h"
 #include "PerceptualDetailPolicy.h"
 #include "SpectraCfaChromaConfidence.h"
 #include "SpectraNeuralProductionPolicy.h"
@@ -983,32 +982,6 @@ inline cv::Vec3f phase5CompressUnitGamutCpu(const cv::Vec3f& input) {
 }
 
 
-float evalCurveIsp(const std::vector<float>& curve, float x) {
-    if (curve.size() <= 1u) return std::clamp(x, 0.0f, 1.0f);
-    const float cx = std::clamp(x, 0.0f, 1.0f);
-    const float pos = cx * static_cast<float>(curve.size() - 1u);
-    const int idx = std::clamp(static_cast<int>(std::floor(pos)), 0, static_cast<int>(curve.size()) - 1);
-    const int next = std::min(idx + 1, static_cast<int>(curve.size()) - 1);
-    const float t = pos - static_cast<float>(idx);
-    const float a = std::clamp(curve[static_cast<size_t>(idx)], 0.0f, 1.0f);
-    const float b = std::clamp(curve[static_cast<size_t>(next)], 0.0f, 1.0f);
-    return std::clamp(a + (b - a) * t, 0.0f, 1.0f);
-}
-
-bool curveActiveIsp(const std::vector<float>& curve) {
-    if (curve.size() <= 1u) return false;
-    for (size_t i = 0; i < curve.size(); ++i) {
-        const float expected = static_cast<float>(i) / static_cast<float>(curve.size() - 1u);
-        if (std::abs(std::clamp(curve[i], 0.0f, 1.0f) - expected) > 0.0015f) return true;
-    }
-    return false;
-}
-
-
-float evalCurveDerivativeIsp(const std::vector<float>& curve, float x) {
-    return static_cast<float>(bncam::spectra2::piecewiseLinearCurveDerivative(curve, x));
-}
-
 bncam::spectra2::DerivativeStats derivativeStatsFromSamples(std::vector<double> samples) {
     bncam::spectra2::DerivativeStats stats{};
     samples.erase(
@@ -1111,57 +1084,10 @@ struct GenericCurvePropagationEstimate {
     bncam::spectra2::DerivativeStats chromaScale{};
 };
 
-GenericCurvePropagationEstimate estimateGenericCurvePropagation(
-        const NativeRenderQualityConfig& config
-) {
-    std::vector<double> toneDerivatives;
-    std::vector<double> sectionDerivatives;
-    std::vector<double> gammaDerivatives;
-    std::vector<double> totalDerivatives;
-    std::vector<double> chromaScales;
-    toneDerivatives.reserve(256);
-    sectionDerivatives.reserve(256);
-    gammaDerivatives.reserve(256);
-    totalDerivatives.reserve(256);
-    chromaScales.reserve(256);
-
-    const bool toneActive = curveActiveIsp(config.toneCurve);
-    const bool sectionActive = curveActiveIsp(config.sectionCurve);
-    const bool gammaActive = curveActiveIsp(config.gammaCurve);
-
-    for (int index = 1; index < 256; ++index) {
-        double value = static_cast<double>(index) / 255.0;
-        const double toneDerivative = toneActive
-                ? evalCurveDerivativeIsp(config.toneCurve, static_cast<float>(value))
-                : 1.0;
-        if (toneActive) value = evalCurveIsp(config.toneCurve, static_cast<float>(value));
-        const double sectionDerivative = sectionActive
-                ? evalCurveDerivativeIsp(config.sectionCurve, static_cast<float>(value))
-                : 1.0;
-        if (sectionActive) value = evalCurveIsp(config.sectionCurve, static_cast<float>(value));
-        const double gammaDerivative = gammaActive
-                ? evalCurveDerivativeIsp(config.gammaCurve, static_cast<float>(value))
-                : 1.0;
-        if (gammaActive) value = evalCurveIsp(config.gammaCurve, static_cast<float>(value));
-
-        const double input = static_cast<double>(index) / 255.0;
-        toneDerivatives.push_back(toneDerivative);
-        sectionDerivatives.push_back(sectionDerivative);
-        gammaDerivatives.push_back(gammaDerivative);
-        totalDerivatives.push_back(std::max(
-                0.0,
-                toneDerivative * sectionDerivative * gammaDerivative
-        ));
-        chromaScales.push_back(std::max(0.0, value / std::max(input, 1.0e-6)));
-    }
-
-    GenericCurvePropagationEstimate estimate{};
-    estimate.tone = derivativeStatsFromSamples(std::move(toneDerivatives));
-    estimate.section = derivativeStatsFromSamples(std::move(sectionDerivatives));
-    estimate.gamma = derivativeStatsFromSamples(std::move(gammaDerivatives));
-    estimate.total = derivativeStatsFromSamples(std::move(totalDerivatives));
-    estimate.chromaScale = derivativeStatsFromSamples(std::move(chromaScales));
-    return estimate;
+// The technical noise model retains its unit Jacobian for the identity display LUT.
+GenericCurvePropagationEstimate identityCurvePropagation() {
+    const auto unit = derivativeStatsFromSamples(std::vector<double>(255, 1.0));
+    return {unit, unit, unit, unit, unit};
 }
 
 bncam::spectra2::DemosaicModel requestedDemosaicNoiseModel(int requestedMode) {
@@ -5169,7 +5095,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             "CFA_VISIBLE_RISK_POST_CCM"
     );
     const GenericCurvePropagationEstimate genericCurveEstimate =
-            estimateGenericCurvePropagation(uiConfig);
+            identityCurvePropagation();
     const bncam::spectra2::NoiseState cfaRiskVisible =
             bncam::spectra2::propagateOpponentGains(
                     cfaRiskCcm,
@@ -6389,8 +6315,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     // from the packed profileDetailDetail carrier, so the production gate mirrors the resolver.
     const bool profilePerceptualDetailRequested =
             std::abs(uiConfig.profileDetailAmount) > 1.0e-4f ||
-            std::abs(uiConfig.profileDetailDetail) > 1.0e-4f ||
-            std::abs(uiConfig.profileDetailMasking) > 1.0e-4f;
+            // Packed endpoint codes can be as small as 1 / 1048577.
+            uiConfig.profileDetailDetail != 0.0f || uiConfig.profileDetailMasking != 0.0f;
     const bool toneNoisePropagationRequired =
             physicalNoiseStatisticsActive || profilePerceptualDetailRequested;
 
@@ -7857,28 +7783,12 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     outdoorSkyScene,
                     strongHighlightScene
             });
-    const bncam::tone::ProfileToneRenderPlan profileTonePlan =
-            bncam::tone::resolveProfileToneRenderPlan({
-                    uiConfig.profileToneExposure,
-                    uiConfig.profileToneHighlights,
-                    uiConfig.profileToneShadows,
-                    uiConfig.profileToneWhites,
-                    uiConfig.profileToneBlacks,
-                    uiConfig.profileToneContrast
-            });
-    const float effectiveToneContrastStrength = std::clamp(
-            profileTonePlan.contrastDelta, -0.08f, 0.22f);
     const float highlightOccupancyPct = 100.0f * nearWhiteFraction;
 
-    // Camera2 acquisition remains responsible for shutter/ISO. Automatic software exposure is
-    // neutral 1x, so FLLF sees the unmodified calibrated scene and is the sole automatic
-    // brightness/DR placement owner. Explicit profile Exposure remains a separate scene-linear
-    // user control AFTER FLLF and BEFORE the display mapper.
-    const float profileExposureGain = std::clamp(
-            profileTonePlan.exposureMultiplier, 0.025f, 32.0f);
+    // Camera2 controls acquisition. FLLF owns local placement before the display mapper.
     const float postRawGain = std::clamp(
             static_cast<float>(isoState.postRawSensitivityBoost) / 100.0f, 1.0f, 16.0f);
-    const float exposureGain = profileExposureGain * postRawGain;
+    const float exposureGain = postRawGain;
 
     const char* highlightProtectionMode =
             (highlightDebug.applied || displayHighlightScene || strongHighlightScene) ? "local" : "none";
@@ -7902,10 +7812,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     std::atomic<bool> highlightNeutralize{false};
 
     // === POINTWISE PASS 1: EXPOSURE, NEUTRALIZATION, ROLLOFF, LOOK ===
-    const bool toneCurveActive = curveActiveIsp(uiConfig.toneCurve);
-    const bool gammaCurveActive = curveActiveIsp(uiConfig.gammaCurve);
-    const bool sectionCurveActive = curveActiveIsp(uiConfig.sectionCurve);
-    const bool anyCurveActive = toneCurveActive || gammaCurveActive || sectionCurveActive;
     // Automatic lower-midtone presentation lift is retired; FLLF owns automatic local tone.
 
     // Delta 33: feed-forward Tone Guard. The automatic low-light lift is the only tone control
@@ -8010,29 +7916,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     std::array<ToneLutEntry, 4096> toneLookLut{};
     for (int i = 0; i < 4096; ++i) {
         const float lookLuma = std::max(1.0e-6f, static_cast<float>(i) / 4095.0f);
-        // Exposure is already applied scene-linearly between FLLF and PBR Neutral (retired lookLuma * profileExposureGain).
-        // This LUT owns only explicit display-linear range/contrast/curve controls.
-        const float anchoredLuma = lookLuma;
-        const float contrastHighlightGate = 1.0f - baselineSmoothstep(0.75f, 0.96f, anchoredLuma);
-        const float contrastShadowGate = baselineSmoothstep(0.05f, 0.35f, anchoredLuma);
-        const float contrastDelta = effectiveToneContrastStrength * contrastHighlightGate * contrastShadowGate *
-                                     anchoredLuma * (1.0f - anchoredLuma) * (anchoredLuma - 0.5f);
-        float curvedLuma = std::clamp(anchoredLuma + contrastDelta, 0.0f, 1.0f);
-        // RAW Phase 5: automatic display mapping has already been completed by Khronos PBR
-        // Neutral. Everything in this LUT is explicit profile intent only.
-        curvedLuma = bncam::tone::applyProfileTonalRanges(curvedLuma, profileTonePlan);
-        const float toneCurveDerivative = toneCurveActive
-                ? evalCurveDerivativeIsp(uiConfig.toneCurve, curvedLuma)
-                : 1.0f;
-        if (toneCurveActive) curvedLuma = evalCurveIsp(uiConfig.toneCurve, curvedLuma);
-        const float sectionCurveDerivative = sectionCurveActive
-                ? evalCurveDerivativeIsp(uiConfig.sectionCurve, curvedLuma)
-                : 1.0f;
-        if (sectionCurveActive) curvedLuma = evalCurveIsp(uiConfig.sectionCurve, curvedLuma);
-        const float gammaCurveDerivative = gammaCurveActive
-                ? evalCurveDerivativeIsp(uiConfig.gammaCurve, curvedLuma)
-                : 1.0f;
-        if (gammaCurveActive) curvedLuma = evalCurveIsp(uiConfig.gammaCurve, curvedLuma);
+        // Preserve the established LUT layout, black floor and physical noise propagation.
+        const float curvedLuma = lookLuma;
+        constexpr float toneCurveDerivative = 1.0f;
+        constexpr float sectionCurveDerivative = 1.0f;
+        constexpr float gammaCurveDerivative = 1.0f;
 
         const float deepShadowNoiseGate = baselineSmoothstep(0.018f, 0.065f, curvedLuma);
         const float safeShadowGate = baselineSmoothstep(0.025f, 0.11f, curvedLuma) *
@@ -8182,7 +8070,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 residualNoiseState.totalToneDerivative.rms,
                 phase5ToneRgJacobian.rms,
                 phase5ToneBgJacobian.rms,
-                "POST_PHASE5_FLLF_PBR_NEUTRAL_PROFILE_TONE_PRE_PROFILE_COLOR",
+                "POST_PHASE5_FLLF_DISPLAY_MAPPER_PRE_PROFILE_COLOR",
                 "FLLF_CONSERVATIVE_STRICT_RATIO_PLUS_NUMERIC_PBR_NEUTRAL_Y_RG_BG_JACOBIANS",
                 0.86
         );
@@ -8331,9 +8219,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.isRawBayer = true;
         request.profileColorSaturation = uiConfig.profileColorSaturation;
         request.profileColorContrast = uiConfig.profileColorContrast;
-        request.profilePresenceVibrance = uiConfig.profilePresenceVibrance;
-        request.profilePresencePop = uiConfig.profilePresencePop;
-        request.profileColorRecovery = uiConfig.profileColorRecovery;
         request.toneLut = vulkanToneLut.data();
         request.toneLutFloatCount = vulkanToneLut.size();
         request.ultraHdrGainmapRequested = uiConfig.ultraHdrGainmapEnabled;
@@ -9045,18 +8930,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; rawExposureOwner=" << "NEUTRAL_1X__LOCAL_FLLF_OWNS_AUTOMATIC_BRIGHTNESS"
             << "; rawBlackAnchorOwner=PREDEMOSAIC_CALIBRATED_SENSOR_BLACK_LEVEL"
             << "; rawAutomaticBlackAnchorApplied=false"
-            << "; profileToneExposure=" << uiConfig.profileToneExposure
-            << "; profileToneExposureEv=" << profileTonePlan.exposureEv
-            << "; profileToneExposureMultiplier=" << profileTonePlan.exposureMultiplier
             << "; rawToneInputGain=" << 1.0f
             << "; automaticGlobalSceneEv=" << 0.0f
             << "; postRawSensitivityBoost=" << isoState.postRawSensitivityBoost
             << "; postRawToneGain=" << postRawGain
             << "; totalPostFllfExposureGain=" << exposureGain
-            << "; profileToneExposureStage=POST_FLLF_SCENE_LINEAR_PRE_PBR_NEUTRAL"
-            << "; profileToneExposure=" << uiConfig.profileToneExposure
-            << "; profileToneExposureEv=" << profileTonePlan.exposureEv
-            << "; profileToneExposureMultiplier=" << profileExposureGain
             << "; automaticGlobalToneCurveActive=false"
             << "; automaticPostCcmCameraLookActive=false"
             << "; phase5ToneArchitecture=LOG2_LUMA__PHYSICAL_NOISE_AWARE_FLLF__STRICT_YNEW_YOLD_ALPHA_1__KHRONOS_PBR_NEUTRAL"
@@ -9064,9 +8942,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase5FllfRgbReconstruction=STRICT_LUMINANCE_RATIO_ALPHA_1"
             << "; phase5FllfStrictRatioAlpha=" << 1.0f
             << "; phase5DisplayMapper=KHRONOS_PBR_NEUTRAL"
-            << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB_PLUS_EXPLICIT_PROFILE_EXPOSURE"
+            << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB"
             << "; phase5DisplayMapperOutput=DISPLAY_LINEAR"
-            << "; phase5ProfileControlsStage=EXPOSURE_POST_FLLF_PRE_PBR__RANGE_CURVES_POST_PBR__COLOR_BEFORE_FINAL_GAMUT"
+            << "; phase5ProfileControlsStage=SATURATION_BEFORE_FINAL_GAMUT__DETAIL_ON_RENDERED_RGB"
             << "; phase5FinalGamutOwner=POST_PROFILE_HUE_PRESERVING_UNIT_GAMUT"
             << "; rawColorAutomaticCameraRender=false"
             << "; rawColorAutomaticCameraOwner="
@@ -9084,13 +8962,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fllfNoiseModelConfidence=" << phase5FllfNoiseModelConfidence
             << "; fllfNoisePressure=" << fllfPlan.noisePressure
             << "; postToneNoiseJacobianOwner=NUMERIC_KHRONOS_PBR_NEUTRAL_Y_RG_BG_OPPONENT"
-            << "; toneContrastStrength=" << effectiveToneContrastStrength
-            << "; profileToneHighlights=" << uiConfig.profileToneHighlights
-            << "; profileToneShadows=" << uiConfig.profileToneShadows
-            << "; profileToneWhites=" << uiConfig.profileToneWhites
-            << "; profileToneBlacks=" << uiConfig.profileToneBlacks
-            << "; profileToneContrast=" << uiConfig.profileToneContrast
-            << "; profileLocalToneBias=" << uiConfig.profileLocalToneBias
             << "; localToneEnabled=" << "false"
             << "; localToneBackend=" << "RETIRED_PHASE5_FLLF_SINGLE_TONE_OWNER"
             << "; localToneAdjustedPixels=" << vulkanTone.localToneAdjustedPixels
@@ -9126,7 +8997,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase12PerceptualDetailAuthority=" << perceptualDetailPlan.authority
             << "; phase12PerceptualDetailRadius=" << perceptualDetailPlan.radius
             << "; phase12PerceptualDetailEmphasis=" << perceptualDetailPlan.detail
-            << "; phase12PerceptualDetailMasking=" << perceptualDetailPlan.masking
+            << "; phase12Edge=" << bncam::profile_edge_zipper_transport::decodeEdge(perceptualDetailPlan.masking)
+            << "; phase12AntiZipper=" << bncam::profile_edge_zipper_transport::decodeAntiZipper(perceptualDetailPlan.masking)
             << "; phase12PerceptualDetailDisplayLumaSigma=" << perceptualDetailPlan.displayLumaSigma
             << "; phase12PerceptualDetailMinimumResidualSnr=" << perceptualDetailPlan.minimumResidualSnr
             << "; phase12PerceptualDetailMinimumGradientSnr=" << perceptualDetailPlan.minimumGradientSnr
@@ -9829,9 +9701,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase5FllfRgbReconstruction=STRICT_LUMINANCE_RATIO_ALPHA_1"
             << "; phase5FllfStrictRatioAlpha=" << 1.0f
             << "; phase5DisplayMapper=KHRONOS_PBR_NEUTRAL"
-            << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB_PLUS_EXPLICIT_PROFILE_EXPOSURE"
+            << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB"
             << "; phase5DisplayMapperOutput=DISPLAY_LINEAR"
-            << "; phase5ProfileControlsStage=EXPOSURE_POST_FLLF_PRE_PBR__RANGE_CURVES_POST_PBR__COLOR_BEFORE_FINAL_GAMUT"
+            << "; phase5ProfileControlsStage=SATURATION_BEFORE_FINAL_GAMUT__DETAIL_ON_RENDERED_RGB"
             << "; phase5OutputGamutOwner=POST_PROFILE_HUE_PRESERVING_UNIT_GAMUT"
             << "; rawColorAutomaticCameraRender=false"
             << "; rawColorAutomaticCameraOwner="
@@ -9856,13 +9728,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fllfNoiseModelConfidence=" << phase5FllfNoiseModelConfidence
             << "; fllfNoiseAwareCoring=LOG2_SIGMA_FROM_PROPAGATED_SCENE_LINEAR_COVARIANCE"
             << "; postToneNoiseJacobianOwner=NUMERIC_KHRONOS_PBR_NEUTRAL_Y_RG_BG_OPPONENT"
-            << "; toneContrastStrength=" << effectiveToneContrastStrength
-            << "; profileToneHighlights=" << uiConfig.profileToneHighlights
-            << "; profileToneShadows=" << uiConfig.profileToneShadows
-            << "; profileToneWhites=" << uiConfig.profileToneWhites
-            << "; profileToneBlacks=" << uiConfig.profileToneBlacks
-            << "; profileToneContrast=" << uiConfig.profileToneContrast
-            << "; profileLocalToneBias=" << uiConfig.profileLocalToneBias
             << "; localToneEnabled=" << "false"
             << "; localToneBackend=" << "RETIRED_PHASE5_FLLF_SINGLE_TONE_OWNER"
             << "; localToneAdjustedPixels=" << vulkanTone.localToneAdjustedPixels
@@ -9891,10 +9756,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fllfPyramidBuildMs=" << vulkanTone.fllfPyramidBuildMs
             << "; fllfRemapReconstructMs=" << vulkanTone.fllfRemapReconstructMs
             << "; fllfResidentBytes=" << vulkanTone.fllfResidentBytes
-            << "; curveStackApplied=" << (anyCurveActive ? "true" : "false")
-            << "; toneCurveApplied=" << (toneCurveActive ? "true" : "false")
-            << "; gammaCurveApplied=" << (gammaCurveActive ? "true" : "false")
-            << "; sectionCurveApplied=" << (sectionCurveActive ? "true" : "false")
             << "; sharpenApplied=false"
             << "; sharpenAmount=0"
             << "; sharpenBackend=RETIRED_PHASE11_LINEAR_DETAIL_OWNER"
@@ -10102,10 +9963,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; toneMapperRequested=" << "KHRONOS_PBR_NEUTRAL"
             << "; toneMapperResolved="
             << (vulkanToneApplied ? "KHRONOS_PBR_NEUTRAL_VULKAN_RESIDENT" : "KHRONOS_PBR_NEUTRAL_CPU_FAILURE_REFERENCE")
-            << "; toneProfileLookLutApplied=" << "true"
-            << "; toneProfileLookLutOrder="
-            << (vulkanToneApplied ? "POST_PBR_NEUTRAL_DISPLAY_LINEAR" : "CPU_FAILURE_REFERENCE_POST_PBR_NEUTRAL")
-            << "; profileHighlightsExecution=POST_PBR_NEUTRAL_DISPLAY_LINEAR_TONE_LUT"
+            << "; profileToneAuthority=none"
+            << "; profileSaturation=" << uiConfig.profileColorSaturation
             << "; vulkanToneStatus=" << vulkanTone.status
             << "; vulkanToneFailureReason=" << vulkanTone.failureReason
             << "; vulkanToneLutUploadMs=" << vulkanTone.lutUploadMs
@@ -10538,13 +10397,13 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 
     ISP_LOGI(
             "RAW_BASELINE_RENDER: source=%s; actualIso=%d; toneInputGain=%.4f; "
-            "fllfEnabled=%s; pbrNeutral=true; scene=%s; profileVibrance=%.3f",
+            "fllfEnabled=%s; pbrNeutral=true; scene=%s; profileSaturation=%.3f",
             sourceName,
             actualIso,
             exposureGain,
             fllfPlan.enabled ? "true" : "false",
             sceneClassificationFinal.c_str(),
-            uiConfig.profilePresenceVibrance
+            uiConfig.profileColorSaturation
     );
     return jpegData;
 }
@@ -10740,4 +10599,3 @@ std::vector<uint8_t> IspCore::demosaicAndEncodeJpeg(
     cfg.jpegQuality = 98;
     return demosaicAndEncodeJpeg(bayer16, meta, cfg, nullptr);
 }
-

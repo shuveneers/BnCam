@@ -43,25 +43,12 @@ data class RawPreviewRenderConfig(
     // Values are already in BnCam normalized RAW units: [greenS, greenO, confidence].
     val physicalGreenNoiseSo: FloatArray,
     val focusDetailPriority: Float,
-    val profileToneExposure: Float,
-    val profileToneHighlights: Float,
-    val profileToneShadows: Float,
-    val profileToneWhites: Float,
-    val profileToneBlacks: Float,
-    val profileToneContrast: Float,
-    val profileLocalToneBias: Float,
     val profileSaturation: Float,
     val profileContrast: Float,
-    val profileVibrance: Float,
-    val profilePop: Float,
-    val profileColorRecovery: Float,
     val profileDetailAmount: Float,
     val profileDetailRadius: Float,
     val profileDetailDetail: Float,
     val profileDetailMasking: Float,
-    val toneCurve: FloatArray,
-    val gammaCurve: FloatArray,
-    val sectionCurve: FloatArray,
     val rotationDegrees: Int,
     val isBootstrap: Boolean = false,
     val preserveExactCamera2Pair: Boolean = false,
@@ -1228,25 +1215,12 @@ class RawPreviewRenderer(
                 captureExposureTimeNs = request.config.captureExposureTimeNs,
                 physicalGreenNoiseSo = request.config.physicalGreenNoiseSo,
                 focusDetailPriority = request.config.focusDetailPriority,
-                profileToneExposure = request.config.profileToneExposure,
-                profileToneHighlights = request.config.profileToneHighlights,
-                profileToneShadows = request.config.profileToneShadows,
-                profileToneWhites = request.config.profileToneWhites,
-                profileToneBlacks = request.config.profileToneBlacks,
-                profileToneContrast = request.config.profileToneContrast,
-                profileLocalToneBias = request.config.profileLocalToneBias,
                 profileSaturation = request.config.profileSaturation,
                 profileContrast = request.config.profileContrast,
-                profileVibrance = request.config.profileVibrance,
-                profilePop = request.config.profilePop,
-                profileColorRecovery = request.config.profileColorRecovery,
                 profileDetailAmount = request.config.profileDetailAmount,
                 profileDetailRadius = request.config.profileDetailRadius,
                 profileDetailDetail = request.config.profileDetailDetail,
                 profileDetailMasking = request.config.profileDetailMasking,
-                toneCurve = request.config.toneCurve,
-                gammaCurve = request.config.gammaCurve,
-                sectionCurve = request.config.sectionCurve,
                 rotationDegrees = request.config.rotationDegrees,
                 sourceWidth = nativeGeometry.width,
                 sourceHeight = nativeGeometry.height,
@@ -1753,8 +1727,6 @@ class RawPreviewRenderer(
 
     private fun rawPreviewSettingsConnectivitySummary(config: RawPreviewRenderConfig?): String {
         if (config == null) return "config=missing"
-        val curvesConnected = config.toneCurve.isNotEmpty() && config.gammaCurve.isNotEmpty() &&
-            config.sectionCurve.isNotEmpty()
         val calibrationConnected = config.blackLevels.size >= 4 && config.whiteLevel > 1 &&
             config.wbGains.size >= 4 && config.colorMatrix.size >= 9
         val captureDetailNeutral = config.profileDetailAmount == 0f
@@ -1764,9 +1736,7 @@ class RawPreviewRenderer(
             append(",demosaic=connected")
             append(",wbCcm=").append(if (calibrationConnected) "connected" else "invalid")
             append(",exposure=connected")
-            append(",profileTone=connected")
-            append(",profileColor=connected")
-            append(",curves=").append(if (curvesConnected) "connected" else "missing")
+            append(",saturation=").append(config.profileSaturation)
             append(",captureDetail=").append(if (captureDetailNeutral) "intentionally_preview_neutral" else "active")
             append(",rawDenoise=removed")
             append(",cropZoom=runtime_geometry")
