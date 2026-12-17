@@ -177,6 +177,7 @@ data class RenderQualityPreferencesSnapshot(
     val jpegQuality: Int,
     val demosaic: DemosaicSelection,
     val noiseTuning: ProfileNoiseTuning = ProfileNoiseTuning(),
+    val photographic: PhotographicProfile = PhotographicProfile.Neutral,
     val colorTuning: ProfileColorTuning = ProfileColorTuning(),
     val profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings = com.bncam.data.settings.LensAwbCalibrationSettings(),
     val liveViewfinderTuning: ViewfinderLiveTuningSnapshot = ViewfinderLiveTuningSnapshot(),
@@ -203,6 +204,7 @@ data class RenderQualityConfig(
     val post: PostProcessingQualityConfig,
     val demosaic: DemosaicSelection = DemosaicMode.resolveForPhase4(null),
     val profileNoiseTuning: ProfileNoiseTuning = ProfileNoiseTuning(),
+    val photographic: PhotographicProfile = PhotographicProfile.Neutral,
     val profileColorTuning: ProfileColorTuning = ProfileColorTuning(),
     val profileDetailTuning: ProfileDetailTuning = ProfileDetailTuning(),
     val lensHardwareSettings: ResolvedLensHardwareSettings? = null,
@@ -241,6 +243,7 @@ data class RenderQualityConfig(
 
     ) + (if (isRawPipeline) demosaic.debugPairs + profileNoiseTuning.debugPairs() else emptyList()) +
         profileColorTuning.debugPairs() + profileDetailTuning.debugPairs() +
+        photographic.parameters().map { it.key to it.value.toString() } +
         (finalCalibration?.debugPairs() ?: listOf("Sensor Calibration Summary" to "not resolved"))
 
     companion object {
@@ -363,6 +366,7 @@ data class RenderQualityConfig(
                 post = basePost,
                 demosaic = demosaic,
                 profileNoiseTuning = capturedPreferences.noiseTuning,
+                photographic = capturedPreferences.photographic,
                 profileColorTuning = capturedPreferences.colorTuning,
                 profileDetailTuning = capturedPreferences.detailTuning,
                 lensHardwareSettings = lensHardwareSettings,

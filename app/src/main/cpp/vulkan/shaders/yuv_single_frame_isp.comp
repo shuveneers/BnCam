@@ -153,6 +153,8 @@ vec3 compressProfileColorToUnitGamutPreserveLuma(vec3 rgb) {
     return clamp(vec3(y) + (rgb - vec3(y)) * clamp(authority, 0.0, 1.0), vec3(0.0), vec3(1.0));
 }
 
+#define PHOTO_AT(i) uintBitsToFloat(toneLut.values[256+(i)])
+#include "Photographic.glsl"
 vec3 applyProfile(vec3 rgb, int outputX, int outputY) {
     float r = clamp(rgb.r * pc.wbRed, 0.0, 1.0);
     float g = clamp(rgb.g * pc.wbGreen, 0.0, 1.0);
@@ -1184,6 +1186,7 @@ vec3 renderRgbUnblurred(uint outputX, uint outputY) {
         }
         managed = compressProfileColorToUnitGamutPreserveLuma(managed);
     }
+    managed = photoDisplay(managed,(vec2(outputX,outputY)+0.5)/vec2(pc.outputWidth,pc.outputHeight));
     return clamp(managed, vec3(0.0), vec3(1.0));
 }
 

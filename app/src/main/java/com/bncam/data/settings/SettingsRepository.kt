@@ -1017,9 +1017,17 @@ class SettingsRepository(private val context: Context) {
         includePortableDefaults
     )
 
+    suspend fun resetPhotographic(profileId: String, page: com.bncam.core.quality.PhotoPage? = null) {
+        val fields = com.bncam.core.quality.PhotoControl.entries.filter { page == null || it.page == page }
+        clearProfileOverrideValues(profileId, fields.map { LibpatcherProfileResolver.byKey.getValue(it.key) })
+    }
+
     suspend fun resetOriginalSettings(profileId: String) {
         context.dataStore.edit { preferences ->
-            ProfilePreferences.replace(preferences, profileId, ProfileSettingsSnapshot())
+            val saved = ProfilePreferences.read(preferences, profileId, LibpatcherProfileResolver.renderSpecs, false)
+            ProfilePreferences.replace(preferences, profileId, ProfileSettingsSnapshot(
+                floatValues = saved.floatValues.filterKeys { it.startsWith("photo_v1_") }
+            ))
         }
         ProfileAwbCalibrationSettingsStore(context).get(profileId)
     }

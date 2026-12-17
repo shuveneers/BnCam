@@ -61,7 +61,7 @@ internal object ProfilePreferences {
                     ProfileAwbSettingKeys.MANUAL_GRGB_RATIO -> finite.coerceIn(0.5f, 2f)
                     ProfileAwbSettingKeys.PRESET_STRENGTH, ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER -> finite.coerceIn(0f, 1f)
                     CaptureSettingKeys.CAPTURE_EV_BIAS -> finite.coerceIn(-2f, 2f)
-                    else -> finite.coerceIn(-1f, 1f)
+                    else -> com.bncam.core.quality.PhotoControl.byKey[key]?.safe(finite) ?: finite.coerceIn(-1f, 1f)
                 }
             }
         val ints = input.intValues.filterKeys { schema.byKey[it]?.type == ProfileSettingValueType.INT }

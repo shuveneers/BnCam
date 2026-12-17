@@ -2762,6 +2762,7 @@ class BnCameraManager(private val context: Context) {
                     focusDetailPriority = calibrationResult?.let { rawPreviewFocusDetailPriority(it) } ?: 0f,
                     profileSaturation = quality.profileColorTuning.nativeSaturation,
                     profileContrast = quality.profileColorTuning.contrast,
+                    photographic = quality.photographic,
                     // Capture sharpening remains separate from the RAW live view. RAW preview
                     // denoise has been removed; only a neutral focus-detail transport remains.
                     profileDetailAmount = 0f,

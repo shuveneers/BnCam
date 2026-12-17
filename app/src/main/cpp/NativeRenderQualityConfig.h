@@ -1,3 +1,4 @@
+#include "PhotographicProfile.h"
 #pragma once
 
 #include <cstddef>
@@ -155,6 +156,7 @@ struct NativeRenderQualityConfig {
     float profileSpectraLowFrequency = 0.0f;
 
     // Profile saturation and transient viewfinder contrast.
+    bncam::photo::Plan photographic{};
     float profileColorSaturation = 0.0f;
     float profileColorContrast = 0.0f;
 

@@ -74,7 +74,7 @@ static_assert(sizeof(PushConstants) == 128u, "resident tone push constants misma
 [[maybe_unused]] constexpr std::uint32_t kTelemetryWords = 64u;
 constexpr std::size_t kToneLutFloats = 4096u * 2u;
 constexpr std::size_t kSrgbByteLutEntries = 4097u;
-constexpr std::size_t kToneUploadFloats = kToneLutFloats + kSrgbByteLutEntries;
+constexpr std::size_t kToneUploadFloats = kToneLutFloats + kSrgbByteLutEntries + bncam::photo::words;
 
 // Capture-time RAW preview survival: mode-0 scene preparation is a full-resolution, expensive
 // 16x16 compute kernel. Keep each capture submission well below one 33 ms RAW-preview frame
@@ -979,6 +979,7 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     for (std::size_t i = 0u; i < srgbLut.size(); ++i) {
         toneUpload[kToneLutFloats + i] = static_cast<float>(srgbLut[i]);
     }
+    std::copy(request.photographic.begin(),request.photographic.end(),toneUpload+kToneLutFloats+kSrgbByteLutEntries);
     vmaFlushAllocation(allocator_, toneLut_.allocation, 0u, kToneUploadFloats * sizeof(float));
     if (portraitRequested) {
         const auto portraitBytes = portraitMaskPixels * sizeof(float);

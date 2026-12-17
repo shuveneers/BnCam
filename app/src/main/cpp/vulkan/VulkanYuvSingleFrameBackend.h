@@ -1,3 +1,4 @@
+#include "../PhotographicProfile.h"
 #pragma once
 
 #include "VulkanVmaIntegration.h"
@@ -36,6 +37,7 @@ struct YuvSingleFrameIspRequest {
     float wbRed = 1.0f;
     float wbGreen = 1.0f;
     float wbBlue = 1.0f;
+    bncam::photo::Plan photographic{};
     float saturation = 0.0f;
     float contrast = 0.0f;
     // Profile-owned output detail is true identity by default. FASE 11/12 RAW detail

@@ -47,7 +47,7 @@ class BncProfileFormatException(message: String) : IllegalArgumentException(mess
 object BncProfileCodec {
     const val FORMAT_IDENTIFIER = "BNCAM_PROFILE"
     const val CURRENT_SCHEMA_VERSION = 2
-    const val SETTINGS_SCHEMA_VERSION = 2
+    const val SETTINGS_SCHEMA_VERSION = 3
     const val FILE_EXTENSION = ".bnc"
     const val MIME_TYPE = "application/x-bncam-profile"
 

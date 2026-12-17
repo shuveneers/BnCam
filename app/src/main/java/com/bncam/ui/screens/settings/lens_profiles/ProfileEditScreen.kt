@@ -42,6 +42,7 @@ fun ProfileEditScreen(
     initialMode: CaptureStrategy,
     onSaveName: (String) -> Unit,
     onSaveMode: (CaptureStrategy) -> Unit,
+    onNavigateToPhoto: (com.bncam.core.quality.PhotoPage) -> Unit = {},
     onNavigateToOriginalSettings: () -> Unit = {},
     onNavigateToProfileTransfer: () -> Unit = {},
     onNavigateBack: () -> Unit
@@ -149,6 +150,12 @@ fun ProfileEditScreen(
                     value = "Open",
                     onClick = onNavigateToOriginalSettings
                 )
+                com.bncam.core.quality.PhotoPage.entries.forEach { page ->
+                    SettingValueRow(
+                        title = page.title, description = page.hint, value = "Open",
+                        onClick = { onNavigateToPhoto(page) }
+                    )
+                }
                 SettingValueRow(
                     title = "Profile export/import",
                     description = "Save or load a .bnc profile.",

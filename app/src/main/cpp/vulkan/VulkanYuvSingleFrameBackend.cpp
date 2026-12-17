@@ -350,7 +350,7 @@ YuvSingleFrameIspResult VulkanYuvSingleFrameBackend::execute(
     const std::uint64_t bgrBytes = outputPixelCount * 3u;
     const std::uint64_t paddedInputBytes = align4(expectedNv21Bytes);
     const std::uint64_t paddedOutputBytes = align4(bgrBytes);
-    constexpr std::uint64_t toneBytes = 256u * sizeof(std::uint32_t);
+    constexpr std::uint64_t toneBytes = (256u + bncam::photo::words) * sizeof(std::uint32_t);
     constexpr std::uint64_t telemetryBytes =
             bncam::yuv_phase13::kTelemetryWordCount * sizeof(std::uint32_t);
     const bool useUltraHdr = request.ultraHdrGainmapRequested &&
@@ -440,7 +440,8 @@ YuvSingleFrameIspResult VulkanYuvSingleFrameBackend::execute(
         }
         out.fullFrameCpuUploadBytes = expectedNv21Bytes;
     }
-    std::memcpy(toneStaging_.mapped, request.toneLut.data(), static_cast<std::size_t>(toneBytes));
+    std::memcpy(toneStaging_.mapped, request.toneLut.data(), 256u*sizeof(std::uint32_t));
+    std::memcpy(static_cast<char*>(toneStaging_.mapped)+1024,request.photographic.data(),bncam::photo::words*sizeof(float));
     if (usePortrait) {
         const auto portraitBytes = portraitMaskPixels * sizeof(float);
         std::memcpy(portraitMask_.mapped, request.portraitMask, static_cast<std::size_t>(portraitBytes));

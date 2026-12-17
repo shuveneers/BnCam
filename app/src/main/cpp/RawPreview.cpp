@@ -305,6 +305,7 @@ void toneAndPackPreview(
                 const float scale = mapped / std::max(luma, 1.0e-6f);
                 r *= scale; g *= scale; b *= scale;
                 if (profileColorActive) applyBncamProfileColorManagement(r, g, b, quality);
+                bncam::photo::linear(quality.photographic,r,g,b,(2.f*x+1)/rgb.cols-1.f,(2.f*y+1)/rgb.rows-1.f);
                 const std::uint8_t output[3] = {
                         quantizePreviewSrgb(r),
                         quantizePreviewSrgb(g),
@@ -528,6 +529,7 @@ RawPreviewResult renderRawPreviewRgba(
         previewRequest.hueSatWeightFirst = previewProfileResolution.hueSatWeightFirst;
         previewRequest.hueSatWeightSecond = previewProfileResolution.hueSatWeightSecond;
     }
+    previewRequest.photographic = parameters.quality.photographic;
     previewRequest.profileSaturation = parameters.quality.profileColorSaturation;
     previewRequest.profileContrast = parameters.quality.profileColorContrast;
     previewRequest.profileDetailAmount = parameters.quality.profileDetailAmount;

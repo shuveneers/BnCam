@@ -70,7 +70,7 @@ class BncProfileCatalogSourceContractTest {
             retired.forEach { prefs[floatPreferencesKey("slot_$it")] = 1f }
             ProfilePreferences.replace(prefs, "slot", decoded.document.settings)
             val actual = ProfilePreferences.read(prefs, "slot", specs, true)
-            assertEquals(30, actual.totalCount)
+            assertEquals(43, actual.totalCount)
             assertEquals(0.5f, actual.floatValues["presence_saturation"]!!, 0f)
             assertEquals(-0.8f, actual.floatValues["detail_sharpening_edge"]!!, 0f)
             assertEquals(1.75f, actual.floatValues["awb_manual_grgb_ratio"]!!, 0f)
@@ -81,7 +81,7 @@ class BncProfileCatalogSourceContractTest {
             val clean = BncProfileCodec.encode(decoded.document.copy(settings = actual))
             assertTrue(retired.none { clean.contains(it) })
             assertEquals(actual, BncProfileCodec.decode(clean, specs).document.settings)
-            val prior = clean.replace(Regex("settingsSchemaVersion[^0-9]+2")) { it.value.dropLast(1) + "1" }
+            val prior = clean.replace(Regex("settingsSchemaVersion[^0-9]+3")) { it.value.dropLast(1) + "1" }
             assertNotEquals(prior, clean)
             val migrated = BncProfileCodec.decode(prior, specs)
             assertTrue(migrated.migrated)

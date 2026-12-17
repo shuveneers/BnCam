@@ -1021,7 +1021,7 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
 
     const std::uint64_t rawBytes = static_cast<std::uint64_t>(request.sourceRowStrideBytes) * request.sourceHeight;
     const std::uint64_t inputBytes = (rawBytes + 3u) & ~std::uint64_t{3u};
-    constexpr std::uint64_t toneLutBytes = 4096u * sizeof(float);
+    constexpr std::uint64_t toneLutBytes = (4096u + bncam::photo::words) * sizeof(float);
     const bool hueSatData1Valid = request.calibratedHueSatMapEnabled &&
             hueSatTableValid(request, request.hueSatData1, request.hueSatData1FloatCount);
     const bool hueSatSecondRequested = request.hueSatData2 != nullptr ||
@@ -1421,7 +1421,8 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     } else {
         result.inputTransport = "DIRECT_BLOB_AHB_VULKAN";
     }
-    std::memcpy(slot.toneLutBuffer.mapped, request.toneLut, static_cast<std::size_t>(toneLutBytes));
+    std::memcpy(slot.toneLutBuffer.mapped, request.toneLut, 4096u*sizeof(float));
+    std::memcpy(static_cast<char*>(slot.toneLutBuffer.mapped)+16384, request.photographic.data(),bncam::photo::words*sizeof(float));
     vmaFlushAllocation(allocator, slot.toneLutBuffer.allocation, 0u, static_cast<VkDeviceSize>(toneLutBytes));
 
     // Same 16-float header + dense table ABI as the capture colour backend. Invalid/missing

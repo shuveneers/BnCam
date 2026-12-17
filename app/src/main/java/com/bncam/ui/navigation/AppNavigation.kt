@@ -52,6 +52,7 @@ object Routes {
     const val LENS_RAW_STREAM_BINDING = "lens_detail/{lensId}/raw_stream_binding"
     const val PROFILE_LIST = "profile_list/{lensId}/{profileCount}"
     const val PROFILE_EDIT = "profile_edit/{lensId}/{profileIndex}"
+    const val PROFILE_PHOTO = "profile_edit/{lensId}/{profileIndex}/photo/{page}"
     const val PROFILE_ORIGINAL = "profile_edit/{lensId}/{profileIndex}/original"
     const val PROFILE_TRANSFER = "profile_edit/{lensId}/{profileIndex}/others/transfer"
     const val VENDOR_TAG_MANAGEMENT = "vendor_tag_management"
@@ -73,6 +74,7 @@ object Routes {
     fun lensRawStreamBinding(lensId: String) = "lens_detail/${encodeRouteArg(lensId)}/raw_stream_binding"
     fun profileList(lensId: String, count: Int) = "profile_list/${encodeRouteArg(lensId)}/$count"
     fun profileEdit(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index"
+    fun profilePhoto(lensId: String, index: Int, page: String) = "profile_edit/${encodeRouteArg(lensId)}/$index/photo/$page"
     fun profileOriginal(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/original"
     fun profileTransfer(lensId: String, index: Int) = "profile_edit/${encodeRouteArg(lensId)}/$index/others/transfer"
 }
@@ -708,6 +710,9 @@ fun AppNavigation() {
                             )
                         }
                     },
+                    onNavigateToPhoto = { page ->
+                        navController.navigate(Routes.profilePhoto(lensId, index, page.name))
+                    },
                     onNavigateToOriginalSettings = {
                         navController.navigate(Routes.profileOriginal(lensId, index))
                     },
@@ -716,6 +721,24 @@ fun AppNavigation() {
                     },
                     onNavigateBack = { navController.popBackStack() }
                 )
+            }
+
+            composable(
+                route = Routes.PROFILE_PHOTO,
+                arguments = listOf(
+                    navArgument("lensId") { type = NavType.StringType },
+                    navArgument("profileIndex") { type = NavType.IntType },
+                    navArgument("page") { type = NavType.StringType }
+                )
+            ) { entry ->
+                val page = com.bncam.core.quality.PhotoPage.entries.firstOrNull {
+                    it.name == entry.arguments?.getString("page")
+                } ?: return@composable
+                PhotoSettingsScreen(
+                    Routes.parseRouteArg(entry.arguments?.getString("lensId")),
+                    entry.arguments?.getInt("profileIndex") ?: 1,
+                    page
+                ) { navController.popBackStack() }
             }
 
             composable(

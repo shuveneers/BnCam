@@ -22,7 +22,7 @@ class Phase3CompleteProfileSerializationSourceContractTest {
         assertTrue(repo.contains("hardwareCalibrationIncluded"))
 
         val specs = LibpatcherProfileResolver.allProfileSettingSpecs()
-        assertTrue(specs.size == 30 && specs.all { it.portableDefault != null })
+        assertTrue(specs.size == 43 && specs.all { it.portableDefault != null })
         assertTrue(specs.map { it.key }.distinct().size == specs.size)
         assertTrue(resolver.contains("renderSpecs + captureSpecs + ProfileAwbSettingKeys.portableSpecs()"))
         assertTrue(repo.contains("ProfilePreferences.contract(specs)"))

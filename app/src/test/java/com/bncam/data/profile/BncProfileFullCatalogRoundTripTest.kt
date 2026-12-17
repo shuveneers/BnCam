@@ -19,7 +19,7 @@ class BncProfileFullCatalogRoundTripTest {
     @Test
     fun `complete production profile catalog has portable defaults and no duplicate typed keys`() {
         val specs = completeSpecs()
-        assertEquals(30, specs.size)
+        assertEquals(43, specs.size)
         assertEquals(specs.size, specs.distinctBy { "${it.type}:${it.key}" }.size)
         assertTrue(specs.all { it.portableDefault != null })
 
@@ -61,7 +61,7 @@ class BncProfileFullCatalogRoundTripTest {
         val awbKeys = setOf("awb_mode", "awb_rg_coefficient", "awb_bg_coefficient",
             "awb_green_split_mode", "awb_preset_id", "awb_preset_strength", "awb_manual_grgb_ratio",
             "awb_imported_name", "awb_imported_format", "awb_custom_points", "awb_imported_grgb_ratio")
-        assertEquals(expectedPortableIspKeys + expectedPortableCaptureKeys + awbKeys, exportedKeys)
+        assertEquals(expectedPortableIspKeys + expectedPortableCaptureKeys + awbKeys + com.bncam.core.quality.PhotoControl.nativeControls.map { it.key }, exportedKeys)
         assertFalse(exportedKeys.any { it.startsWith("curve_") || it.startsWith("tone_") })
     }
 

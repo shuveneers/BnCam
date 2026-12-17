@@ -119,7 +119,8 @@ fun SettingSliderRow(
     onValueChange: (Float) -> Unit,
     // Formatteert het getal standaard naar 2 decimalen, bijv. "0.47"
     valueFormatter: (Float) -> String = { String.format(Locale.US, "%.2f", it) },
-    onValueChangeFinished: (() -> Unit)? = null
+    onValueChangeFinished: (() -> Unit)? = null,
+    onResetValue: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -138,7 +139,11 @@ fun SettingSliderRow(
                 Text(text = title, color = if (enabled) Color.White else Color.Gray, fontSize = 16.sp, fontWeight = FontWeight.Medium)
                 Text(text = description, color = Color.Gray.copy(alpha = if (enabled) 1.0f else 0.5f), fontSize = 12.sp, lineHeight = 16.sp)
             }
-            // De actuele numerieke waarde
+            if (onResetValue != null) {
+                androidx.compose.material3.TextButton(onClick = onResetValue) {
+                    Text("Reset", color = AccentPistachio, fontSize = 12.sp)
+                }
+            }
             Text(
                 text = valueFormatter(value),
                 color = if (enabled) AccentPistachio else Color.Gray,

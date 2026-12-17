@@ -1,3 +1,12 @@
+#include "PhotoOutput.h"
+#include "PhotographicProfile.h"
+#include <jni.h>
+static bncam::photo::Plan readPhotoPlan(JNIEnv* env,jfloatArray values){
+    if(!values || env->GetArrayLength(values)!=bncam::photo::inputs)return {};
+    float raw[bncam::photo::inputs];
+    env->GetFloatArrayRegion(values,0,bncam::photo::inputs,raw);
+    return bncam::photo::make(raw);
+}
 #include "tests/PhysicalChromaValidation.h"
 #include "tests/ChromaDetailValidation.h"
 #include "tests/ChromaDemosaicCorrelationValidation.h"
@@ -1049,6 +1058,7 @@ bool encodeNv21ToJpegCpuFallback(
     // Developed YUV WB compensation, profile color and detail remain active in both YUV_FAST and YUV_COMPUTE.
     applyYuvProfileRgbAdjustments(bgrMat, qualityConfig);
     applyYuvProfileDetailCpuFallback(bgrMat, qualityConfig);
+    bncam::photo::finish(bgrMat, qualityConfig.photographic,true);
 
     // 3. JPEG Encoding
     const NativeRenderQualityConfig resolvedQuality = IspCore::resolveForYuv(qualityConfig);
@@ -1126,6 +1136,7 @@ bool encodeNv21ToJpeg(
     request.wbRed = qualityConfig.profileYuvWbRed;
     request.wbGreen = qualityConfig.profileYuvWbGreen;
     request.wbBlue = qualityConfig.profileYuvWbBlue;
+    request.photographic = qualityConfig.photographic;
     request.saturation = qualityConfig.profileColorSaturation;
     request.contrast = qualityConfig.profileColorContrast;
     request.profileDetailAmount = qualityConfig.profileDetailAmount;
@@ -1212,6 +1223,7 @@ bool encodeNv21ToJpeg(
         const NativeRenderQualityConfig resolvedQuality = IspCore::resolveForYuv(qualityConfig);
         const std::vector<int> params = bncam::jpeg444EncodingParameters(resolvedQuality.jpegQuality);
         const auto encodeStart = NativeClock::now();
+        bncam::photo::finish(bgrMat,qualityConfig.photographic);
         const bool ok = cv::imencode(".jpg", bgrMat, jpegOut, params);
         if (ok && gpu.ultraHdrGainmapGenerated && gpu.ultraHdrMeaningfulHeadroom &&
             !gpu.ultraHdrGainmapBytes.empty()) {
@@ -1576,6 +1588,7 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         jfloat focusDetailPriority,
         jfloat profileSaturation,
         jfloat profileContrast,
+        jfloatArray photographicArray,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
@@ -1709,6 +1722,7 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
     NativeRenderQualityConfig& quality = parameters.quality;
     quality.exposureGain = std::isfinite(exposureGain)
             ? std::clamp(static_cast<float>(exposureGain), 0.125f, 8.0f) : 1.0f;
+    quality.photographic = readPhotoPlan(env, photographicArray);
     quality.profileColorSaturation = sanitizeProfileSaturation(static_cast<float>(profileSaturation));
     quality.profileColorContrast = std::isfinite(profileContrast)
             ? std::clamp(static_cast<float>(profileContrast), -1.0f, 1.0f) : 0.0f;
@@ -2148,6 +2162,7 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
         jfloat profileYuvWbBlue,
         jfloat profileColorSaturation,
         jfloat profileColorContrast,
+        jfloatArray photographicArray,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
@@ -2190,6 +2205,7 @@ Java_com_bncam_core_engine_ImageUtils_processNativeYuv(
     yuvQuality.profileYuvWbRed = std::isfinite(profileYuvWbRed) ? std::clamp(profileYuvWbRed, 0.50f, 2.00f) : 1.0f;
     yuvQuality.profileYuvWbGreen = std::isfinite(profileYuvWbGreen) ? std::clamp(profileYuvWbGreen, 0.50f, 2.00f) : 1.0f;
     yuvQuality.profileYuvWbBlue = std::isfinite(profileYuvWbBlue) ? std::clamp(profileYuvWbBlue, 0.50f, 2.00f) : 1.0f;
+    yuvQuality.photographic = readPhotoPlan(env, photographicArray);
     yuvQuality.profileColorSaturation = sanitizeProfileSaturation(profileColorSaturation);
     yuvQuality.profileColorContrast = std::isfinite(profileColorContrast) ? std::clamp(profileColorContrast, -1.0f, 1.0f) : 0.0f;
     yuvQuality.profileDetailAmount = std::isfinite(profileDetailAmount) ? std::clamp(profileDetailAmount, -1.0f, 1.0f) : bncam::profile_defaults::kDetailAmount;
@@ -3194,6 +3210,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jfloat profileSpectraLowFrequency,
         jfloat profileColorSaturation,
         jfloat profileColorContrast,
+        jfloatArray photographicArray,
         jfloat profileDetailAmount,
         jfloat profileDetailRadius,
         jfloat profileDetailDetail,
@@ -3292,6 +3309,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             profileColorSaturation, profileColorContrast,
             profileDetailAmount, profileDetailRadius, profileDetailDetail, profileDetailMasking
     );
+    qualityConfig.photographic = readPhotoPlan(env, photographicArray);
     qualityConfig.ultraHdrGainmapEnabled = ultraHdrGainmapEnabled == JNI_TRUE;
     if (portraitEffectEnabledFlag == JNI_TRUE && portraitMaskBuffer != nullptr &&
         portraitMaskWidth > 1 && portraitMaskHeight > 1) {

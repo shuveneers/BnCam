@@ -768,6 +768,8 @@ vec3 applyToneLookLut(vec3 rgb) {
 // clipping is owned upstream in the source-RAW domain; no display-stage heuristic may infer it.
 // YUV retains its separate presentation heuristic because it has no RAW sensor-domain evidence.
 
+#define PHOTO_AT(i) toneLut[12289+(i)]
+#include "Photographic.glsl"
 void runTone(uvec2 gid) {
     if (gid.x >= pc.frameWidth || gid.y >= pc.frameHeight) return;
     uint base = (gid.y * pc.frameWidth + gid.x) * 3u;
@@ -856,6 +858,7 @@ void runTone(uvec2 gid) {
         rgb = applyProfileColor(rgb, ivec2(gid));
     }
 
+    rgb = photoLinear(rgb,(vec2(gid)+0.5)/vec2(pc.frameWidth,pc.frameHeight));
     workingRgb[base + 0u] = rgb.r;
     workingRgb[base + 1u] = rgb.g;
     workingRgb[base + 2u] = rgb.b;

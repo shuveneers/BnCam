@@ -1,3 +1,4 @@
+#include "../PhotographicProfile.h"
 #pragma once
 
 #include "VulkanVmaIntegration.h"
@@ -83,6 +84,7 @@ struct RawPreviewGpuRequest {
     std::size_t hueSatData2FloatCount = 0u;
     float hueSatWeightFirst = 1.0f;
     float hueSatWeightSecond = 0.0f;
+    bncam::photo::Plan photographic{};
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
     float profileDetailAmount = 0.40f;

@@ -1,3 +1,4 @@
+#include "PhotoOutput.h"
 #include "PhysicalChromaDenoise.h"
 #include "PhysicalLumaDenoise.h"
 // BEGIN_PHYSICAL_MODEL_ONLY
@@ -8217,6 +8218,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.perceptualDetailHardHaloLimit = perceptualDetailPlan.hardHaloLimit;
         request.perceptualDetailModelConfidence = perceptualDetailPlan.modelConfidence;
         request.isRawBayer = true;
+        request.photographic = uiConfig.photographic;
         request.profileColorSaturation = uiConfig.profileColorSaturation;
         request.profileColorContrast = uiConfig.profileColorContrast;
         request.toneLut = vulkanToneLut.data();
@@ -8344,6 +8346,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                             ? cv::Vec3f(softGamut.r,softGamut.g,softGamut.b)
                             : phase5CompressUnitGamutCpu(cv::Vec3f(r, g, b));
                     row[x] = mapped;
+                    bncam::photo::linear(uiConfig.photographic,row[x][0],row[x][1],row[x][2],
+                            (2.f*x+1)/linearRgb.cols-1.f,(2.f*y+1)/linearRgb.rows-1.f);
                 }
             }
         });
@@ -8662,6 +8666,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const std::vector<int> encodeParameters = bncam::jpeg444EncodingParameters(
             safeJpegQuality(uiConfig.jpegQuality));
     const auto jpegEncodeStart = IspClock::now();
+    bncam::photo::finish(bgr8,uiConfig.photographic);
     const bool encoded = cv::imencode(".jpg", bgr8, jpegData, encodeParameters);
     const float jpegEncodeMs = elapsedMs(jpegEncodeStart);
     // The JPEG encoder has now consumed all BGR8 pixels. Release the mapped publication lease
