@@ -7,6 +7,7 @@
 #include <array>
 #include <string>
 #include <vector>
+#include "FusionVarianceGrid.h"
 #include "NativeRenderQualityConfig.h" // NIEUW: Importeer de hardware overrides
 
 struct DngMergeStats {
@@ -151,6 +152,7 @@ struct DngMergeStats {
     std::array<int, 4> spectraRegressionBins{0, 0, 0, 0};
     double spectraObserverConfidence = 0.0;
     double spectraAverageSupportWeight = 0.0;
+    bncam::FusionVarianceGrid fusionGrid;
     double spectraFusionVarianceScale = 1.0;
     double spectraFusionVarianceP10 = 1.0;
     double spectraFusionVarianceP50 = 1.0;

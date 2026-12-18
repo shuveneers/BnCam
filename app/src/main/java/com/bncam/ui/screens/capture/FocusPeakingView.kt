@@ -1117,7 +1117,7 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
         GLES20.glUniform3fv(handles.color, 1, peakingColor, 0)
         // RAW preview already receives the frozen/effective profile + live color tuning from the
         // native preview ISP. Apply the display-only creative delta only to YUV to avoid doubling.
-        GLES20.glUniform1f(handles.liveSaturation, if (useRaw) 0f else liveSaturationOffset)
+        GLES20.glUniform1f(handles.liveSaturation, if (useRaw || !com.bncam.core.quality.PROFILE_SATURATION_ENABLED) 0f else liveSaturationOffset)
         GLES20.glUniform1f(handles.liveContrast, if (useRaw) 0f else liveContrastOffset)
         val wb = if (useRaw) neutralWhiteBalance else liveWhiteBalanceCompensation
         GLES20.glUniform3fv(handles.liveWhiteBalance, 1, wb, 0)

@@ -174,6 +174,10 @@ struct SpectraResidentColorTransformRequest {
 
 struct SpectraResidentColorTransformResult {
     bool baselinePhysicalLumaApplied = false;
+    double directionalSupport=0,crossScale=0,flatAuthority=0,textureAuthority=0;
+    double hfDelta=0,midDelta=0,rgDelta=0,bgDelta=0,bandRg=0,bandBg=0;
+    double bandAffected=0,bandRetention=1,detailReductionMs=0;
+    int executedLevels=0;
     double lumaHfAuthority=0,lumaMidAuthority=0,lumaStructure=0,lumaAffected=0;
     double lumaMaxRgError=0,lumaMaxBgError=0;
     double lumaNoisePressureMean=0,chromaNoisePressureMean=0;

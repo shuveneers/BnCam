@@ -123,6 +123,7 @@ fun OriginalSettingsScreen(lensId: String, profileIndex: Int, onNavigateBack: ()
             ProfileSignedSlider(
                 repo = repo, profileId = profileId,
                 key = ProfileIspKeys.PRESENCE_SATURATION,
+                enabled = com.bncam.core.quality.PROFILE_SATURATION_ENABLED,
                 title = "Saturation",
                 description = "Adjust color intensity. −1.00 preserves the original color, 0.00 applies the former +0.50 setting."
             )

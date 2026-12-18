@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "../FusionVarianceGrid.h"
 
 namespace bncam::vulkan {
 
@@ -117,6 +118,7 @@ struct RawMultiFrameResult {
     bool reusedSubmissionResources = false;
     std::uint32_t fusionDescriptorSetUpdates = 0u;
     std::uint32_t fusionDescriptorSetUpdateSkips = 0u;
+    bncam::FusionVarianceGrid fusionGrid;
     double spectraFusionVarianceScale = 1.0;
     double spectraFusionVarianceP10 = 1.0;
     double spectraFusionVarianceP50 = 1.0;

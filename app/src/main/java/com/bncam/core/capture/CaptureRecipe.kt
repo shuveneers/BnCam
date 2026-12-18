@@ -428,6 +428,8 @@ internal fun RenderQualityPreferencesSnapshot.detailProfileMap(): Map<String, Fl
 internal fun RenderQualityPreferencesSnapshot.colorProfileMap(): Map<String, Any> = linkedMapOf(
     "photographic" to photographic.parameters(),
     "nativeSaturation" to colorTuning.nativeSaturation,
+    "userSaturationEnabled" to com.bncam.core.quality.PROFILE_SATURATION_ENABLED,
+    "effectiveSaturation" to colorTuning.effectiveSaturation,
     "saturation" to colorTuning.saturation,
     "liveContrast" to colorTuning.contrast
 )

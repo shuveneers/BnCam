@@ -54,7 +54,10 @@ data class BnAutoObservation(
     val pointSourceFraction: Double = 0.0,
     val shadowFraction: Double = 0.0,
     val channelSamples: Array<DoubleArray>? = null,
-    val pointSourceMask: BooleanArray? = null
+    val pointSourceMask: BooleanArray? = null,
+    val candidateModel: ((Int) -> DoubleArray?)? = null,
+    val measuredSo: DoubleArray? = null,
+    val colorMatrixWb: DoubleArray? = null
 ) {
     fun valid(): Boolean = timestampNs > 0 && exposureNs > 0 && iso > 0 && sampleCount >= 128 &&
         listOf(p20, p80, p98, spatialHighlightFraction).all { it.isFinite() && it in 0.0..1.0 } &&
@@ -83,6 +86,11 @@ data class BnAutoExposureDecision(
 }
 
 /** No HAL exposure reference or display-domain target enters this controller. */
+internal fun analogPenalty(excessEv: Double, calibrated: Boolean): Double {
+    val ev = maxOf(0.0, excessEv)
+    return (if (calibrated) .055 else .12)*ev*ev/(1+ev*ev)
+}
+
 class BnAutoExposureEngine {
     private data class State(var decision: BnAutoExposureDecision, var lastTimestamp: Long = 0L,
         var observation: BnAutoObservation? = null, var stableSinceNs: Long = 0L,
@@ -92,6 +100,7 @@ class BnAutoExposureEngine {
         var nonMotionSinceNs: Long = 0L,
         var highlightRadianceCeiling: Double = 0.0,
         var highlightSceneRadiance: Double = 0.0,
+        val isoSamples: java.util.TreeMap<Int, DoubleArray> = java.util.TreeMap(),
         val recentSceneRadiance: java.util.ArrayDeque<Double> = java.util.ArrayDeque())
     private val states = linkedMapOf<String, State>()
 
@@ -335,15 +344,55 @@ class BnAutoExposureEngine {
         val conservative = requireNotNull(DefaultRawExposureAllocator.allocate(
             targetProduct, minOf(ceiling, limits.fallbackHandheldNs), bounds, flicker,
             preferHeldFlickerShutter = false))
-        fun predictedSnr(candidate: DefaultRawExposureAllocation): Double? {
-            if (noiseS == null || noiseO == null) return null
-            // Local gain-scaled noise projection; this is not an ISO read-noise calibration.
-            // Use textured scene-body signal rather than asking deep shadows to become visible.
-            val gain = candidate.sensitivityIso.toDouble() / o.iso
-            val signal = (diffuse50 * candidate.realizedExposureProduct / product).coerceAtLeast(1e-6)
-            return signal / sqrt(noiseS * gain * signal + noiseO * gain * gain + o.quantizationVariance)
+        // Measurements are scoped by generation, physical sensor and RAW format.
+        val samples = state.isoSamples
+        o.measuredSo?.takeIf { it.size == 8 && it.all { x -> x.isFinite() && x >= 0 } }?.let {
+            if (samples.size >= 48 && !samples.containsKey(o.iso)) samples.clear()
+            samples[o.iso] = it
         }
-        val snrShort = predictedSnr(conservative)
+        val limit = limits.analogLimitIso
+        fun excess(iso: Int) = if (limit > 0) maxOf(0.0, log2(iso.toDouble()/limit)) else 0.0
+        data class Prediction(val snr: Double, val chroma: Double, val source: String)
+        val predictions = HashMap<DefaultRawExposureAllocation, Prediction>()
+        fun predict(candidate: DefaultRawExposureAllocation): Prediction? {
+            predictions[candidate]?.let { return it }
+            val iso = candidate.sensitivityIso
+            val ratio = candidate.realizedExposureProduct / product
+            val signal = maxOf(1e-6, diffuse50 * ratio)
+            val shadow = (o.p20 * ratio).coerceIn(1e-6, signal)
+            val gain = iso.toDouble()/o.iso
+            val param = o.candidateModel?.invoke(iso)?.takeIf { it.size == 8 && it.all { x -> x.isFinite() && x >= 0 } }
+            val low = samples.floorEntry(iso)
+            val high = samples.ceilingEntry(iso)
+            val measured = low != null && high != null && high.key <= low.key*2.0 &&
+                !(limit > 0 && low.key <= limit && high.key > limit)
+            val left = param ?: if (measured) low!!.value else samples[o.iso]
+            val right = if (param == null && measured) high!!.value else left
+            val t = if (measured && low!!.key != high!!.key) (iso-low.key).toDouble()/(high.key-low.key) else 0.0
+            val calibrated = param != null || measured
+            val scale = if (calibrated) 1.0 else gain
+            if (left == null && (noiseS == null || noiseO == null)) return null
+            var yVar = 0.0
+            var chromaVar = 0.0
+            val m = o.colorMatrixWb?.takeIf { it.size == 9 }
+            for (k in 0..3) {
+                val col = if (k == 3) 2 else minOf(1,k)
+                val r = m?.get(col) ?: if (col == 0) 1.0 else 0.0
+                val g = m?.get(3+col) ?: if (col == 1) 1.0 else 0.0
+                val b = m?.get(6+col) ?: if (col == 2) 1.0 else 0.0
+                val y = .2126*r + .7152*g + .0722*b
+                val w2 = if (col == 1) .25 else 1.0
+                val s = (if (left == null) noiseS!! else left[2*k]*(1-t)+right!![2*k]*t)*scale
+                val offset = (if (left == null) noiseO!! else left[2*k+1]*(1-t)+right!![2*k+1]*t)*scale*scale + o.quantizationVariance
+                yVar += w2*y*y*(s*signal+offset)
+                chromaVar += w2*((r-g)*(r-g)+(b-g)*(b-g))*.5*(s*shadow+offset)
+            }
+            if (!yVar.isFinite() || !chromaVar.isFinite() || yVar <= 0 || chromaVar <= 0) return null
+            return Prediction(signal/sqrt(yVar), sqrt(chromaVar),
+                if (param != null) "PARAMETRIC" else if (measured) "OEM" else "LOCAL").also { predictions[candidate]=it }
+        }
+        val reference = predict(conservative)
+        val snrShort = reference?.snr
         val candidates = linkedMapOf<Pair<Long, Int>, DefaultRawExposureAllocation>()
         val attainableProduct = targetProduct.coerceIn(bounds.minExposureNs.toDouble() * bounds.minIso,
             ceiling.toDouble() * bounds.maxIso)
@@ -372,7 +421,8 @@ class BnAutoExposureEngine {
         val motionBound = minOf(scoreCameraBound, subjectCeiling ?: scoreCameraBound)
             .coerceAtLeast(bounds.minExposureNs)
         fun score(candidate: DefaultRawExposureAllocation): Double {
-            val snr = predictedSnr(candidate)
+            val prediction = predict(candidate)
+            val snr = prediction?.snr
             val gain = if (snr != null && snrShort != null && snrShort > 0) snr / snrShort else null
             val validatedLightPeriod = ceiling > originalCeiling &&
                 candidate.exposureTimeNs <= (flicker.periodNs ?: 0L) &&
@@ -393,7 +443,11 @@ class BnAutoExposureEngine {
                 if (flicker.isExposureAligned(candidate.exposureTimeNs)) 0.0
                 else abs(kotlin.math.sin(phase) / phase)
             } ?: 0.0
-            return ln(gain ?: 1.0) - 0.7 * (detailRisk - baseRisk) -
+            val ev = excess(candidate.sensitivityIso)
+            val analogCost = analogPenalty(ev, prediction != null && prediction.source != "LOCAL")
+            val chromaGain = if (reference != null && prediction != null)
+                ln(reference.chroma/prediction.chroma).coerceIn(-1.0,1.0) else 0.0
+            return .8*ln(gain ?: 1.0) + .2*chromaGain - analogCost - 0.7 * (detailRisk - baseRisk) -
                 0.08 * ln(latency / baseLatency) - 12 * candidateClip - naturalError -
                 0.8 * flickerResponse * flickerResponse
         }
@@ -417,7 +471,8 @@ class BnAutoExposureEngine {
                     score(it) >= score(best) - if (acquiringAlignedShutter) 0.0 else 0.04
             }
         val allocation = held ?: best
-        val snrLong = predictedSnr(allocation)
+        val selected = predict(allocation)
+        val snrLong = selected?.snr
         val snrGain = if (snrShort != null && snrLong != null && snrShort > 0) snrLong / snrShort else null
         val snrRejected = stabilityCeiling != null && ceiling > limits.fallbackHandheldNs &&
             candidates.values.none { it.exposureTimeNs > limits.fallbackHandheldNs && score(it).isFinite() }
@@ -433,11 +488,12 @@ class BnAutoExposureEngine {
                 subjectCeiling != null && ceiling == subjectCeiling -> "SUBJECT_MOTION"
                 cameraCeiling != null && ceiling == cameraCeiling -> "CAMERA_MOTION"
                 cameraCeiling == null && allocation.exposureTimeNs >= ceiling -> "LENS_STABILITY_FALLBACK"
-                allocation.sensitivityIso > limits.analogLimitIso -> "ABOVE_ANALOG_GAIN_LIMIT"
+                limit > 0 && allocation.sensitivityIso > limit -> "ABOVE_ANALOG_GAIN_LIMIT"
                 else -> allocation.limitingConstraint
             }, confidence.toFloat(),
             "natural_distribution;sceneClass=$sceneClass;contrastEv=$contrastEv;pointSources=${o.pointSourceFraction};" +
-                "candidateCount=${candidates.size};selectedUtility=${score(allocation)};held=${held != null};" +
+                "analogLimit=$limit;analogExcessEv=${excess(allocation.sensitivityIso)};candidateNoise=${selected?.source};" +
+                "lumaSnr=$snrLong;shadowChromaSigma=${selected?.chroma};candidateCount=${candidates.size};selectedUtility=${score(allocation)};held=${held != null};" +
                 "referenceExposureNs=${conservative.exposureTimeNs};referenceIso=${conservative.sensitivityIso};bounded_feedback;noiseModel=${noiseS != null && noiseO != null};motionEvidence=$motionEvidence;" +
                 "detailSafeCeilingNs=$stabilityCeiling;detailEvidence=$detailEvidence;flickerCeilingNs=$ceiling;originalCeilingNs=$originalCeiling;" +
                 "stabilitySpanNs=$stabilitySpan;longDetailEvidence=$longDetailEvidence;" +

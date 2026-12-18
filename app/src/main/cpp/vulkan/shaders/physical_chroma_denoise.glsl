@@ -132,7 +132,10 @@ vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
     float strength=min(0.90,v/(v+0.01*p.x*p.x));
     if(protect)delta*=vec2(1)-physicalChromaCoherence(xy,transform,p,m,s,sr,sb,rho,tail);
     if(strength<1e-6)return inputRgb;
-    vec2 chromaDelta=strength*vec2(sr*delta.x,sb*(rho*delta.x+tail*delta.y));
+    float conditional=sb*sb*tail*tail;
+    float excess=max(0.0,conditional-sr*sr)/(conditional+sr*sr);
+    float blue=strength+(.95-strength)*excess*sh*sh;
+    vec2 chromaDelta=vec2(strength*sr*delta.x,sb*(strength*rho*delta.x+blue*tail*delta.y));
     float gd=-0.2126*chromaDelta.x-0.0722*chromaDelta.y;
     vec3 correction=vec3(gd+chromaDelta.x,gd,gd+chromaDelta.y);
     vec3 result=inputRgb+inverse(transform)*correction;

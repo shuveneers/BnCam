@@ -3813,7 +3813,9 @@ private fun AssignedViewfinderSlider(
             contentAlignment = alignment
         ) {
             Box(modifier = padding) {
-                ExpandableVerticalSlider(
+                if (!com.bncam.core.quality.PROFILE_SATURATION_ENABLED) {
+                    Text("SAT off", color = Color.Gray)
+                } else ExpandableVerticalSlider(
                     value = saturationValue,
                     valueRange = -1f..1f,
                     onValueChange = onSaturationChange,

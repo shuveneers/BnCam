@@ -1018,7 +1018,10 @@ class SettingsRepository(private val context: Context) {
     )
 
     suspend fun resetPhotographic(profileId: String, page: com.bncam.core.quality.PhotoPage? = null) {
-        val fields = com.bncam.core.quality.PhotoControl.entries.filter { page == null || it.page == page }
+        val fields = com.bncam.core.quality.PhotoControl.entries.filter {
+            (page == null || it.page == page) &&
+                (com.bncam.core.quality.PROFILE_SATURATION_ENABLED || it.key != ProfileIspKeys.PRESENCE_SATURATION)
+        }
         clearProfileOverrideValues(profileId, fields.map { LibpatcherProfileResolver.byKey.getValue(it.key) })
     }
 
@@ -1026,7 +1029,8 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { preferences ->
             val saved = ProfilePreferences.read(preferences, profileId, LibpatcherProfileResolver.renderSpecs, false)
             ProfilePreferences.replace(preferences, profileId, ProfileSettingsSnapshot(
-                floatValues = saved.floatValues.filterKeys { it.startsWith("photo_v1_") }
+                floatValues = saved.floatValues.filterKeys { it.startsWith("photo_v1_") ||
+                    (!com.bncam.core.quality.PROFILE_SATURATION_ENABLED && it == ProfileIspKeys.PRESENCE_SATURATION) }
             ))
         }
         ProfileAwbCalibrationSettingsStore(context).get(profileId)

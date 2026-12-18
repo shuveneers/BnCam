@@ -42,6 +42,7 @@ struct FinalSensorCalibrationNative {
     int spectraProcessingMode = 0;
     int spectraMode = 0;
     float signalModelConfidence = 0.0f;
+    std::vector<float> fusionGrid;
     float physicalFusionVarianceScale = 1.0f;
     std::string noiseProfileNotAppliedReason = "none";
 

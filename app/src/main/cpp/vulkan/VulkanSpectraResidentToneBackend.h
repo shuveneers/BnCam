@@ -113,6 +113,7 @@ struct SpectraResidentToneRequest {
     // Mode-specific transport slots remain in the 128-byte shader ABI for the scene observer/YUV
     // compatibility path. RAW Phase 5 does not use them for automatic colour or display tone.
     float rawJpegBaseVibrance = 1.0f;
+    float baselineSigma = 0.f;
     float shoulderStart = 0.68f;
     float shoulderStrength = 1.0f;
     // Legacy YUV local-tone fields are source-compatible only; RAW uses the FLLF contract below.
@@ -187,6 +188,7 @@ struct SpectraResidentToneRequest {
 };
 
 struct SpectraResidentToneResult {
+    float baselineGain=1.f, sceneChroma=0.f, toneChroma=0.f, gamutChroma=0.f, renderedChroma=0.f;
     std::uint64_t defaultRawKhronosHighlightPixels = 0u;
     float defaultRawKhronosMaxLumaCompression = 0.0f;
     bool attempted = false;

@@ -1637,6 +1637,7 @@ void applyGpuRawMultiFrameStats(
     stats.alignmentMs = gpu.alignmentGpuMs;
     stats.mergeAccumulatorMs = gpu.fusionGpuMs;
     stats.mergeNormalizeMs = 0.0;
+    stats.fusionGrid = gpu.fusionGrid;
     stats.spectraFusionVarianceScale = gpu.spectraFusionVarianceScale;
     stats.spectraFusionVarianceP10 = gpu.spectraFusionVarianceP10;
     stats.spectraFusionVarianceP50 = gpu.spectraFusionVarianceP50;
@@ -2815,6 +2816,7 @@ jobject mergeRawToDngRaw16Internal(
                                     localCorrelation
                             );
                             const double localEffective = spectra_temporal::effectiveFrameCount(localScale);
+                            localStats.fusionGrid.add(x,y,accum32.cols,accum32.rows,localScale);
                             localVarianceScales.push_back(localScale);
                             localEffectiveFrames.push_back(localEffective);
                             varianceScaleSum += localScale;
@@ -2879,7 +2881,9 @@ jobject mergeRawToDngRaw16Internal(
                     double scaleSum=0; size_t samples=0;
                     for(int y=0;y<weight32.rows;y+=8) for(int x=0;x<weight32.cols;x+=8) {
                         const double w=weight32.at<float>(y,x);
-                        scaleSum+=std::clamp(double(weightSq32.at<float>(y,x))/(w*w),0.02,1.0);
+                        const double scale=std::clamp(double(weightSq32.at<float>(y,x))/(w*w),0.02,1.0);
+                        localStats.fusionGrid.add(x,y,weight32.cols,weight32.rows,scale);
+                        scaleSum+=scale;
                         ++samples;
                     }
                     localStats.spectraFusionVarianceScale=samples?scaleSum/samples:1.0;
@@ -3308,6 +3312,7 @@ std::string formatDngMergeStats(const DngMergeStats& stats) {
         << ";spectraObserverSamples=" << stats.spectraObserverSamples
         << ";spectraObserverConfidence=" << stats.spectraObserverConfidence
         << ";spectraAverageSupportWeight=" << stats.spectraAverageSupportWeight
+        << ";fusionGrid16x12=" << stats.fusionGrid.encode()
         << ";spectraFusionVarianceScale=" << stats.spectraFusionVarianceScale
         << ";spectraFusionVarianceP10=" << stats.spectraFusionVarianceP10
         << ";spectraFusionVarianceP50=" << stats.spectraFusionVarianceP50

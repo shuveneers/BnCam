@@ -3202,6 +3202,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jboolean colorMatrixFromMetadata,
         jboolean spectraProcessingEnabled,
         jdoubleArray physicalNoiseSoArray,
+        jfloatArray fusionGrid,
         jfloat physicalFusionVarianceScale,
         jint spectraPostRawSensitivityBoost,
         jfloat profileSpectraLuma,
@@ -3470,6 +3471,10 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             resolveSpectraProcessingMode(spectraRequested, meta.calibration);
     meta.calibration.spectraMode = meta.calibration.spectraProcessingMode;
     meta.calibration.signalModelConfidence = physicalNoiseReady ? 1.0f : 0.0f;
+    if(fusionGrid && env->GetArrayLength(fusionGrid)==192) {
+        meta.calibration.fusionGrid.resize(192);
+        env->GetFloatArrayRegion(fusionGrid,0,192,meta.calibration.fusionGrid.data());
+    }
     meta.calibration.physicalFusionVarianceScale = std::isfinite(physicalFusionVarianceScale) &&
         physicalFusionVarianceScale > 0.f && physicalFusionVarianceScale <= 1.f ? physicalFusionVarianceScale : 1.f;
     meta.calibration.postRawSensitivityBoost =

@@ -28,6 +28,23 @@ class BnAutoExposureEngineTest {
             sensorGradientY = DoubleArray(3072) { signal * -0.075 * sin(it / 64 * 0.9) })
     }
 
+    @Test fun calibratedNoiseUsesCandidateIsoAndFallsBackOnInvalidData() {
+        val seen = mutableSetOf<Int>()
+        val o = observation(p80 = .002).copy(noiseSlope = .00001, noiseOffset = .0000001,
+            candidateModel = { iso ->
+                seen += iso
+                DoubleArray(8) { if (it%2 == 0) iso*1e-7 else 1e-8 }
+            })
+        val d = BnAutoExposureEngine().observe("cal",limits,o)
+        assertTrue(d.summary(),d.targetISO in seen && "candidateNoise=PARAMETRIC" in d.reason)
+        val fallback = BnAutoExposureEngine().observe("local",limits.copy(analogLimitIso=0),
+            o.copy(candidateModel = { doubleArrayOf(Double.NaN) }))
+        assertTrue(fallback.summary(), "candidateNoise=LOCAL" in fallback.reason && "analogExcessEv=0.0" in fallback.reason)
+        assertEquals(0.0,analogPenalty(0.0,false),0.0)
+        assertTrue(analogPenalty(2.0,true) > analogPenalty(1.0,true))
+        assertTrue(analogPenalty(2.0,true) < analogPenalty(2.0,false))
+    }
+
     @Test fun seedIsIndependentAndInsidePhysicalBounds() {
         val d = BnAutoExposureEngine().current("main:1", limits)
         assertEquals(100, d.targetISO)

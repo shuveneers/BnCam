@@ -129,6 +129,8 @@ data class ProfileNoiseTuning(
 
 private fun Float.signedControl() = takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
 
+const val PROFILE_SATURATION_ENABLED = false
+
 data class ProfileColorTuning(
     val saturation: Float = 0f,
     // Temporary viewfinder offset only. Never read from a profile.
@@ -137,11 +139,12 @@ data class ProfileColorTuning(
     fun sanitized() = copy(saturation = saturation.signedControl(), contrast = contrast.signedControl())
 
     // UI and .bnc keep signed values. Only the renderer consumes the recalibrated scale.
+    val effectiveSaturation get() = if (PROFILE_SATURATION_ENABLED) nativeSaturation else 0f
     val nativeSaturation: Float get() = (saturation.signedControl() + 1f) * 0.5f
 
     fun debugPairs() = listOf(
         "Saturation (with live offset)" to saturation.toString(),
-        "Saturation (renderer)" to nativeSaturation.toString(),
+        "Saturation (renderer)" to effectiveSaturation.toString(),
         "Live contrast offset" to contrast.toString()
     )
 }

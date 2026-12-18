@@ -157,19 +157,15 @@ float profileColorRelativeSaturation(vec3 rgb) {
     return clamp((maximum - minimum) / max(abs(maximum), 1.0e-4), 0.0, 1.0);
 }
 
+#include "RawBaselineColor.glsl"
 vec3 applyProfileColor(vec3 rgb, ivec2 pixel) {
     float y = max(0.0, lumaOf(rgb));
     float saturation = profileColorRelativeSaturation(rgb);
 
-    // Default single-shot RAW opts out of automatic colour via the negative legacy carrier.
-    // Shared Spectra/merged RAW and YUV callers keep their existing behavior.
-    float toneLumaWeight = smoothstep(0.008, 0.07, y) * (1.0 - smoothstep(0.72, 0.98, y));
-    if (pc.isRawBayer != 0u && pc.rawJpegBaseVibrance >= 0.0) {
-        float saturationProtection = 1.0 - 0.45 * saturation;
-        float adaptiveSaturationBoost = 0.28 * toneLumaWeight * saturationProtection;
-        float adaptiveVibranceBoost = 0.14 * toneLumaWeight * (1.0 - 0.70 * saturation);
-        rgb = vec3(y) + (rgb - vec3(y)) *
-                (1.0 + adaptiveSaturationBoost + adaptiveVibranceBoost);
+    if (pc.isRawBayer != 0u) {
+        float gain=rawColorGain(rgb.r,rgb.g,rgb.b,y,pc.reservedColor);
+        if(((pixel.x|pixel.y)&31)==0)atomicAdd(telemetry[59],uint(round((gain-1.0)*4096.0)));
+        rgb=vec3(y)+(rgb-vec3(y))*gain;
     } else if (pc.isRawBayer == 0u) {
         float midtoneWeight = smoothstep(0.04, 0.22, y) * (1.0 - smoothstep(0.68, 0.98, y));
         float adaptiveVibranceLift = 0.125 * midtoneWeight * (1.0 - 0.65 * saturation);
@@ -770,11 +766,19 @@ vec3 applyToneLookLut(vec3 rgb) {
 
 #define PHOTO_AT(i) toneLut[12289+(i)]
 #include "Photographic.glsl"
+// Same scale-invariant opponent norm at each display pipeline boundary.
+uint chromaSample(vec3 p) {
+    return uint(round(4096.0*clamp(length(p.rb-p.gg)/max(.001,length(p)),0.0,2.0)));
+}
 void runTone(uvec2 gid) {
     if (gid.x >= pc.frameWidth || gid.y >= pc.frameHeight) return;
     uint base = (gid.y * pc.frameWidth + gid.x) * 3u;
     vec3 rgb = vec3(workingRgb[base + 0u], workingRgb[base + 1u], workingRgb[base + 2u]);
     if (pc.isRawBayer != 0u) {
+        if(((gid.x|gid.y)&31u)==0u){
+            atomicAdd(telemetry[58],1u);
+            atomicAdd(telemetry[60],chromaSample(rgb));
+        }
         // RAW production order:
         // calibrated scene-linear -> log2(Y) local FLLF ->
         // explicit profile Exposure -> shadow-neutral PBR Neutral -> explicit tonal ranges/curves ->
@@ -791,7 +795,9 @@ void runTone(uvec2 gid) {
         }
         rgb = applyToneLookLut(rgb);
         rgb = applyExplicitProfileToneContrast(rgb);
+        if(((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[61],chromaSample(rgb));
         rgb = applyProfileColor(rgb, ivec2(gid));
+        if(((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[62],chromaSample(rgb));
     } else {
         rgb *= pc.exposureGain;
         rgb = applyLocalTone(gid, rgb);
@@ -859,6 +865,7 @@ void runTone(uvec2 gid) {
     }
 
     rgb = photoLinear(rgb,(vec2(gid)+0.5)/vec2(pc.frameWidth,pc.frameHeight));
+    if(pc.isRawBayer!=0u&&((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[63],chromaSample(rgb));
     workingRgb[base + 0u] = rgb.r;
     workingRgb[base + 1u] = rgb.g;
     workingRgb[base + 2u] = rgb.b;

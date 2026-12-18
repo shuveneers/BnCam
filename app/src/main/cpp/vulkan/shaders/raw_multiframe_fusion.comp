@@ -108,6 +108,10 @@ float referenceVariance(int ch, float signalRef) {
     return max(1.0e-12, pF(P_S0 + uint(ch)) * signalRef + pF(P_O0 + uint(ch)));
 }
 
+// Sparse unscaled second moment for Kish count, separate from variance-weighted sum.
+uint momentIndex(uint x,uint y) {
+    return width()*height()+(y/32u)*((width()+31u)/32u)+x/32u;
+}
 void initPixel(uint x, uint y) {
     if (x >= width() || y >= height()) return;
     uint idx = y * width() + x;
@@ -123,6 +127,7 @@ void initPixel(uint x, uint y) {
     accumBuf.values[idx] = anchor * anchorWeight;
     weightBuf.values[idx] = anchorWeight;
     weightSqBuf.values[idx] = anchorWeight * anchorWeight;
+    if(((x|y)&31u)==0u) weightSqBuf.values[momentIndex(x,y)]=anchorWeight*anchorWeight;
     corrBuf.values[idx] = 0.0;
 }
 
@@ -234,6 +239,7 @@ bool fusePixel(uint x, uint y) {
     accumBuf.values[idx] += support * weight;
     weightBuf.values[idx] += weight;
     weightSqBuf.values[idx] += weight * weight * relativeVarianceRatio;
+    if(((x|y)&31u)==0u) weightSqBuf.values[momentIndex(x,y)]+=weight*weight;
     if (pU(P_SPECTRA) != 0u) {
         corrBuf.values[idx] += weight * pF(P_MEAN_CORRELATION) * localStatic;
     }
@@ -310,7 +316,7 @@ void sampleFusionStats(uint sx, uint sy) {
     }
     float rho = supportWeight > 1.0e-5 ? clamp(corrBuf.values[idx] / supportWeight, 0.0, 0.95) : 0.0;
     float localScale = clamp(independent + rho * (1.0 - independent), independent, 1.0);
-    float effective = 1.0 / max(0.02, localScale);
+    float effective = max(1.0,totalWeight*totalWeight/max(1e-12,weightSqBuf.values[momentIndex(x,y)]));
     uint outIdx = sy * sampleCols + sx;
     statsBuf.records[outIdx] = vec4(localScale, effective, supportWeight > 1.0e-5 ? 0.0 : 1.0, totalWeight);
 }

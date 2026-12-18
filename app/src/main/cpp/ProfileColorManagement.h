@@ -41,10 +41,10 @@ inline void applyBncamProfileColorManagement(
         float& g,
         float& b,
         const NativeRenderQualityConfig& cfg,
-        bool finalizeGamut = true
+        bool finalizeGamut = true, bool applyContrast = true
 ) {
     const float saturationControl = std::clamp(cfg.profileColorSaturation, 0.0f, 1.0f);
-    const float contrastControl = std::clamp(cfg.profileColorContrast, -1.0f, 1.0f);
+    const float contrastControl = applyContrast ? std::clamp(cfg.profileColorContrast, -1.0f, 1.0f) : 0.f;
     if (std::abs(saturationControl) < 1.0e-4f &&
         std::abs(contrastControl) < 1.0e-4f) {
         if (finalizeGamut) bncamCompressToUnitGamutPreserveLuma(r, g, b);

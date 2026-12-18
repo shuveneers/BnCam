@@ -34,11 +34,12 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
                             persist = { repo.setProfileFloatOverride(id, control.key, it) }
                         )
                         SettingSliderRow(
+                            enabled = control != PhotoControl.SATURATION || com.bncam.core.quality.PROFILE_SATURATION_ENABLED,
                             title = control.title, description = control.hint,
                             value = binding.value, valueRange = control.minimum..1f,
                             valueFormatter = { String.format(Locale.US, if (control.gain) "%.2f" else "%+.2f", it) },
                             onValueChange = { binding.update((control.safe(it) * 100f).roundToInt() / 100f) },
-                            onResetValue = { binding.update(0f) }
+                            onResetValue = if (control == PhotoControl.SATURATION && !com.bncam.core.quality.PROFILE_SATURATION_ENABLED) null else ({ binding.update(0f) })
                         )
                     }
                 }
@@ -46,7 +47,7 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
         ResetPageToDefaultValuesButton { scope.launch { repo.resetPhotographic(id, page) } }
         SettingValueRow(
             title = "Reset all photographic adjustments",
-            description = "Light, Color, Detail and Effects, including shared Saturation.",
+            description = "Reset Light, Color, Detail and Effects.",
             value = "Reset", onClick = { confirm = true }
         )
     }

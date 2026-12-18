@@ -5,6 +5,7 @@ import com.bncam.BnCamProcessContext
 import com.bncam.core.quality.NoiseModelCfaPattern
 import com.bncam.core.quality.NoiseModelSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
@@ -32,6 +33,48 @@ object PhysicalNoiseModelRuntimeRegistry {
 
     fun invalidateAll() {
         cache.clear()
+    }
+
+    // Never block the metering thread on DataStore. First frames use Camera2 while warming.
+    private val warming = ConcurrentHashMap.newKeySet<String>()
+    private val io = kotlinx.coroutines.CoroutineScope(Dispatchers.IO)
+    fun exposureModel(lensId: String): ((Int) -> DoubleArray?)? {
+        val key = SettingsRepository.safeLensKeyPart(lensId)
+        val loaded = cache[key]
+        if (loaded == null) {
+            val context = BnCamProcessContext.getOrNull() ?: return null
+            if (warming.add(key)) io.launch {
+                try { loadBlocking(context, lensId)?.let { cache.putIfAbsent(key, it) } }
+                finally { warming.remove(key) }
+            }
+            return null
+        }
+        val s = loaded.settings.sanitized()
+        val model = when (s.source) {
+            NoiseModelSource.SYSTEM -> s.systemModel
+            NoiseModelSource.MANUAL -> s.manualModel
+            NoiseModelSource.PRESET -> s.selectedPresetId?.let { NoiseModelPresetCatalog.resolve(it, loaded.userPresets)?.model }
+            else -> null
+        } ?: return null
+        val core = runCatching { model.toCoreModel() }.getOrNull() ?: return null
+        val a = core.a
+        val b = core.b
+        val c = core.c
+        val d = core.d
+        val so = DoubleArray(8)
+        return model@{ iso ->
+            val x = runCatching { com.bncam.core.quality.NoiseModelResolver.resolveParametricIso(
+                iso, s.dynamicIsoEnabled, s.dynamicIsoCoefficient) }.getOrNull() ?: return@model null
+            val digital = maxOf(1.0, x / core.isoStep)
+            for (k in 0..3) {
+                val shot = a[k]*x + b[k]
+                val read = c[k]*x*x + d[k]*digital*digital
+                if (!shot.isFinite() || !read.isFinite() || shot <= 0 || read < 0) return@model null
+                so[k*2] = shot
+                so[k*2+1] = read
+            }
+            so
+        }
     }
 
     fun resolve(

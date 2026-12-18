@@ -901,9 +901,24 @@ void writeResidualCandidate(uvec2 sampleGid, bool postColourDomain) {
 }
 
 #include "highlight_reconstruction.glsl"
+// One stratified observation per workgroup, varying Bayer phase.
+// Partial groups use their first lane. No extra shared memory or barriers.
+uint detailBase(){
+    return 44u*(gl_WorkGroupID.y*((pc.frameWidth+15u)/16u)+gl_WorkGroupID.x);
+}
+bool detailSample(){
+    bool partialGroup=any(greaterThan((gl_WorkGroupID.xy+1u)*16u,uvec2(pc.frameWidth,pc.frameHeight)));
+    uint lane=partialGroup?0u:(gl_WorkGroupID.x*73u+gl_WorkGroupID.y*151u)%256u;
+    return gl_LocalInvocationIndex==lane;
+}
+#include "ResidualChroma.glsl"
 
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
+    if(pc.mode>=14u) {
+        residualPass(int(pc.mode),int(gid.x),int(gid.y),int(pc.frameWidth),int(pc.frameHeight),int(pc.residualColumns));
+        return;
+    }
     if (pc.mode == 13u) {
         if(gid.x>=pc.frameWidth || gid.y>=pc.frameHeight) return;
         vec3 recovered=gradientHighlightAt(ivec2(gid));
@@ -1034,9 +1049,19 @@ void main() {
         chromaStats0[localIndex]=vec4(chromaAuthority,any(notEqual(rawForWb,rawInput))?1.0:0.0,ye);
         chromaStats1[localIndex]=vec4(ye,ye*ye,ci.yz);
         chromaStats2[localIndex]=vec4(dot(ci.yz,ci.yz),co.yz,dot(co.yz,co.yz));
-        vec3 lumaTelemetry;
+        vec3 lumaTelemetry; vec4 detail;
         vec3 postChroma=rawForWb;
-        rawForWb=physicalLumaDenoise(ivec2(gid),postChroma,lumaTelemetry);
+        rawForWb=physicalLumaDenoise(ivec2(gid),postChroma,lumaTelemetry,detail);
+        if(detailSample()){
+            uint base=detailBase();
+            for(uint k=0u;k<4u;k++)colorStats[base+32u+k]=detail[k];
+            colorStats[base+36u]=lumaTelemetry.x+lumaTelemetry.y;
+            colorStats[base+37u]=lumaTelemetry.z;
+            vec2 change=abs(opponentAtRgb(chromaAnalysisTransform*(postChroma-rawInput)).yz);
+            colorStats[base+38u]=change.x;
+            colorStats[base+39u]=change.y;
+            for(uint k=40u;k<44u;k++)colorStats[base+k]=0.0;
+        }
         lumaStats0[localIndex]=vec4(lumaTelemetry,any(notEqual(rawForWb,postChroma))?1.0:0.0);
         lumaStats1[localIndex].xy=abs(opponentAtRgb(rawForWb).yz-co.yz);
         float localSigma=physicalChromaShape(ivec2(gid));
@@ -1146,7 +1171,7 @@ void main() {
     if (localIndex == 0u) {
         uint groupsX = (pc.frameWidth + 15u) / 16u;
         uint groupIndex = gl_WorkGroupID.y * groupsX + gl_WorkGroupID.x;
-        uint base = groupIndex * 32u;
+        uint base = groupIndex * 44u;
         for(uint k=0u;k<4u;++k)colorStats[base+24u+k]=lumaStats0[0][k];
         colorStats[base+28u]=lumaStats1[0].x;colorStats[base+29u]=lumaStats1[0].y;
         colorStats[base+30u]=lumaStats1[0].z;colorStats[base+31u]=lumaStats1[0].w;

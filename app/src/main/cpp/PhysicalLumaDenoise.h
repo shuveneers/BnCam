@@ -18,7 +18,8 @@ inline Model fromNoiseState(const spectra2::NoiseState& state, bool available) {
     Model m{float(state.varianceY), float(state.confidence)};
     return available && m.valid() ? m : Model{};
 }
-struct Result { Pixel pixel; float hf=0, mid=0, structure=0, pressure=0; };
+struct Result { Pixel pixel; float hf=0, mid=0, structure=0, pressure=0, support=0, agreement=0, hfDelta=0, midDelta=0; };
+#include "vulkan/shaders/luma_reconstruction.glsl"
 // Redundant directional lifting residuals at spacing 1 and 2. Each prediction
 // reproduces affine illumination exactly; no coarse/DC band is attenuated.
 // Five parallel residuals provide noise-normalized continuity evidence, including
@@ -35,68 +36,61 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
     // Dimensionless SNR knee sqrt(1000), independent of ISO and camera identity.
     const float physical=model.confidence*v/(v+0.001f*center*center);
     const float pressure=adaptive ? bncam::physical::noisePressure(v,center) : 0.f;
-    float correction=0, authority[2]{}, structure=0;
+    float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
+    float authority[2],applied[2],previous[4],priorSupport[4];
+    // [1,-1/2,-1/2] energy. Use the independent upper estimate for
+    // positive, decaying demosaic correlations when no lag model exists.
+    float noise=1.5f*v;
     const int dx[4]={1,0,1,1}, dy[4]={0,1,1,-1};
-    for(int band=0;band<2;++band) {
-        const int radius=band+1;
-        float residuals[4]{}, likelihood[4]{}, bandStructure=0;
-        for(int dir=0;dir<4;++dir) {
-            float sum=0, power=0, noise=0, runningMean=0, scatter=0;
-            for(int k=-2;k<=2;++k) {
+    bool adaptiveCoherentLuma=model.adaptiveCoherentLuma;
+    for(int dir=0;dir<4;++dir){
+        previous[dir]=0.f;
+        priorSupport[dir]=0.f;
+    }
+    for(int band=0;band<2;++band){
+        int radius=band+1;
+        float delta=0.f,weight=0.f,veto=0.f;
+        for(int dir=0;dir<4;++dir){
+            float left=0.f,right=0.f,residual=0.f,power=0.f;
+            for(int k=-2;k<=2;++k){
                 int xx=x-k*dy[dir], yy=y+k*dx[dir];
                 int ax=xx-radius*dx[dir], ay=yy-radius*dy[dir];
                 int bx=xx+radius*dx[dir], by=yy+radius*dy[dir];
                 float c=chroma::opponent(read(xx,yy))[0];
                 float a=chroma::opponent(read(ax,ay))[0];
                 float b=chroma::opponent(read(bx,by))[0];
-                float s=shape(xx,yy), sa=shape(ax,ay), sb=shape(bx,by);
-                float n=model.varianceY*(s*s+0.25f*(sa*sa+sb*sb));
-                float d=c-0.5f*(a+b);
-                if(!std::isfinite(d) || !std::isfinite(n) || !(n>0)) return {postChroma};
-                if(k==0) residuals[dir]=d;
-                sum+=d; power+=d*d; noise+=n;
-                if (model.adaptiveCoherentLuma) {
-                    // Welford scatter over the five parallel residuals. Only
-                    // coherent repeated structure gets protection; no extra reads.
-                    const float delta=d-runningMean;
-                    runningMean+=delta/static_cast<float>(k+3);
-                    scatter+=delta*(d-runningMean);
-                }
+                float r=c-.5f*(a+b);
+                if(!std::isfinite(r))return {postChroma};
+                if(k<0)left+=.5f*r;
+                else if(k>0)right+=.5f*r;
+                else residual=r;
+                power+=r*r;
             }
-            power*=0.2f; noise*=0.2f;
-            const float mean=sum*0.2f;
-            // Independent parallel stencils: variance(mean)=noise/5. Coherence
-            // is continuous, not an amplitude threshold on the centre coefficient.
-            const float coherent=std::max(0.f,mean*mean-noise*0.2f);
-            const float signal=std::max(0.f,power-noise);
-            const float confidence=coherent/(coherent+noise*0.2f);
-            float evidence=0.f;
-            if (model.adaptiveCoherentLuma) {
-                // Conservative F(1,4) threshold, nominal 0.1% family error
-                // only for independent Gaussian residuals. Demosaic covariance
-                // makes it a protective heuristic, NOT a calibrated p-value.
-                const float signal=runningMean*runningMean;
-                const float varianceMean=std::max(0.f,scatter)*0.05f;
-                const float threshold=264.99796f*varianceMean;
-                if(signal>1.0e-10f) evidence=std::max(0.f,
-                    (signal-threshold)/(signal+threshold));
-            }
-            bandStructure=std::max(bandStructure,std::max(confidence,evidence));
-            likelihood[dir]=noise/(noise+4.f*signal);
+            DirectionResult q=lumaDirection(left,right,residual,.2f*power,
+                    noise,previous[dir],priorSupport[dir]);
+            previous[dir]=residual;
+            priorSupport[dir]=q.support;
+            support+=.125f*q.support;
+            agreement+=.25f*q.agreement;
+            // Only a strong repeatable response vetoes unrelated axes.
+            // Across-edge weights vanish first, leaving tangent filtering.
+            veto=max(veto,lumaRamp((q.support-.62f)/.32f));
+            structure+=.125f*q.structure;
+            delta+=q.weight*residual;
+            weight+=q.weight;
         }
-        structure=std::max(structure,bandStructure);
-        float available=band==0 ? 0.28f+0.32f*pressure : 0.16f+0.20f*pressure;
-        // Bounded adaptive increase only where repeatability/structure does
-        // not support a real feature. The source mosaic and profile are untouched.
-        if (model.adaptiveCoherentLuma) available*=1.f+0.20f*(1.f-bandStructure);
-        float a=physical*(1.f-bandStructure)*available;
-        for(int dir=0;dir<4;++dir) {
-            correction+=0.25f*a*likelihood[dir]*residuals[dir];
-            authority[band]+=0.25f*a*likelihood[dir];
-        }
+        float cap=band==0?.28f+.32f*pressure:.16f+.20f*pressure;
+        if(adaptiveCoherentLuma)cap*=1.f+.20f*(1.f-veto);
+        // Both predictors share the centre. Spend only remaining authority
+        // on the parent and keep the sum a convex interpolation.
+        float gain=.25f*physical*cap*(1.f-veto);
+        if(band==1)gain*=1.f-authority[0];
+        authority[band]=gain*weight;
+        applied[band]=gain*delta;
+        correction+=applied[band];
     }
     Pixel out{postChroma[0]-correction,postChroma[1]-correction,postChroma[2]-correction};
     if(!chroma::finite(out)) return {postChroma};
-    return {out,authority[0],authority[1],structure,pressure};
+    return {out,authority[0],authority[1],structure,pressure,support,agreement,applied[0],applied[1]};
 }
 } // namespace bncam::luma

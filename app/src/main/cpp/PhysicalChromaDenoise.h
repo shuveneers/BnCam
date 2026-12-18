@@ -20,7 +20,12 @@ struct Model {
     std::array<float,9> transform{1,0,0,0,1,0,0,0,1};
     std::array<float,9> inverse{1,0,0,0,1,0,0,0,1};
     bool colorDomain = false;
-    // Enabled only for Single Frame / Spectra OFF by the render owner.
+    // Estimate visible residual pressure in linear opponent units.
+    int residualLevels(int w,int h,float peakShape) const {
+        if(!valid() || !colorDomain || w<8 || h<8) return 0;
+        float v=.5f*(rg+bg)*peakShape*peakShape;
+        return v>1.6e-5f ? 2 : v>2.25e-6f ? 1 : 0;
+    }
     bool adaptiveSpatialNoise = false;
     bool protectCoherentDetail = false;
     bool valid() const {
@@ -193,7 +198,12 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true)
         dr*=1-protection[0];db*=1-protection[1];
     }
     if(authority<1e-6f)return {in};
-    float cr=p[1]+authority*sr*dr,cb=p[2]+authority*sb*(rho*dr+tail*db);
+    // Only the conditional BG innovation is independent of RG. Its variance
+    // already includes WB, matrix and spatial gain. Fade out at colour edges.
+    float conditional=sb*sb*tail*tail;
+    float excess=std::max(0.f,conditional-sr*sr)/(conditional+sr*sr);
+    float blue=authority+(.95f-authority)*excess*sh*sh;
+    float cr=p[1]+authority*sr*dr,cb=p[2]+sb*(authority*rho*dr+blue*tail*db);
     Pixel delta=rgb({0,cr-p[1],cb-p[2]});
     if(m.colorDomain)delta=transformPixel(m.inverse,delta);
     Pixel out{in[0]+delta[0],in[1]+delta[1],in[2]+delta[2]};

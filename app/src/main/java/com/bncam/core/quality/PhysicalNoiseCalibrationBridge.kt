@@ -114,6 +114,9 @@ fun FinalSensorCalibration.withPhysicalMergeStats(stats: String): FinalSensorCal
         "effectiveFrames=$effectiveFrames; frozenPhysicalSoUnchanged=true; SPECTRA fit coefficients ignored"
 
     return copy(
+        fusionGrid16x12 = values["fusionGrid16x12"]?.takeIf { grid ->
+            grid.length == 384 && grid.all { it.digitToIntOrNull(16) != null }
+        }.orEmpty(),
         physicalFusionVarianceScale = fusionVarianceScale,
         physicalEffectiveFrameCount = effectiveFrames,
         pipelineWarnings = pipelineWarnings

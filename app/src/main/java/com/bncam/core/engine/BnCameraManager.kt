@@ -2760,7 +2760,7 @@ class BnCameraManager(private val context: Context) {
                         quality.cfaPattern, calibrationResult, quality.finalCalibration
                     ),
                     focusDetailPriority = calibrationResult?.let { rawPreviewFocusDetailPriority(it) } ?: 0f,
-                    profileSaturation = quality.profileColorTuning.nativeSaturation,
+                    profileSaturation = quality.profileColorTuning.effectiveSaturation,
                     profileContrast = quality.profileColorTuning.contrast,
                     photographic = quality.photographic,
                     // Capture sharpening remains separate from the RAW live view. RAW preview
@@ -4459,7 +4459,8 @@ class BnCameraManager(private val context: Context) {
         }
         handleDefaultRawWarmFrameMotion(image, generation, image.format)
         val plane = image.planes.firstOrNull() ?: return
-        val sensorWhite = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)?.toDouble() ?: return
+        val sensorWhite = (result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL))?.takeIf { it > 0 }?.toDouble() ?: return
         val raw10 = image.format == ImageFormat.RAW10
         val scale = if (raw10) 1023.0 / sensorWhite else 1.0
         val dynamicBlack = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
@@ -4469,11 +4470,29 @@ class BnCameraManager(private val context: Context) {
         }
         val noise = result.get(CaptureResult.SENSOR_NOISE_PROFILE)
         val motion = latestDefaultRawMotion?.takeIf { latestDefaultRawMotionGeneration == generation }
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?.let { com.bncam.core.quality.NoiseModelCfaPattern.entries.getOrNull(it) }
+        val measured = if (noise?.size == 4 && cfa != null) DoubleArray(8).also { so ->
+            cfa.mosaicOrder.forEachIndexed { index, channel ->
+                so[2*channel.ordinal] = noise[index].first
+                so[2*channel.ordinal+1] = noise[index].second
+            }
+        }.takeIf { it.all { x -> x.isFinite() && x >= 0 } && it.any { x -> x > 0 } } else null
+        val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val matrix = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        val transform = gains?.let {
+            val wb = floatArrayOf(it.red, (it.greenEven+it.greenOdd)*.5f, it.blue)
+            DoubleArray(9) { n ->
+                val coefficient = matrix?.getElement(n%3,n/3)?.toDouble() ?: if (n%4 == 0) 1.0 else 0.0
+                coefficient * wb[n%3]
+            }.takeIf { values -> values.all(Double::isFinite) }
+        }
         val observation = com.bncam.core.capture.BnAutoRawMeter.sample(
             plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride,
             raw10, blacks, if (raw10) 1023.0 else sensorWhite, image.timestamp, exposure, iso,
             noise?.map { it.first }?.average(), noise?.map { it.second }?.average(), motion
-        ) ?: return
+        )?.copy(measuredSo = measured, colorMatrixWb = transform,
+            candidateModel = com.bncam.data.settings.PhysicalNoiseModelRuntimeRegistry.exposureModel(identity.selectedLensId)) ?: return
         val meteredNs = android.os.SystemClock.elapsedRealtimeNanos()
         val previous = bnAutoDecision
         val flickerConstraint = resolveDefaultRawFlickerConstraint()
@@ -13379,7 +13398,7 @@ class BnCameraManager(private val context: Context) {
                 }?.takeIf { it > 0L } ?: time.lower
                 val limits = com.bncam.core.capture.BnAutoSensorLimits(
                     ExposureBounds(iso.lower, iso.upper, time.lower, time.upper), maxFrame,
-                    maxOf(time.lower, streamMin), profile.maxHandheldShutterNs, profile.analogGainLimitIso)
+                    maxOf(time.lower, streamMin), profile.maxHandheldShutterNs, sensorCharacteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY) ?: 0)
                 val key = "$pipelineGeneration:$physicalSensorId:$activeZslFormat"
                 val target = if (bnAutoControlKey == key) bnAutoDecision ?: bnAutoEngine.current(key, limits)
                     else bnAutoEngine.current(key, limits)

@@ -199,6 +199,7 @@ data class FinalSensorCalibration(
 
     // Residual-noise propagation after temporal fusion. These values describe the fused RAW
     // product only; they never rewrite the immutable shutter-time PhysicalNoiseState S/O.
+    val fusionGrid16x12: String = "",
     val physicalFusionVarianceScale: Double = 1.0,
     val physicalEffectiveFrameCount: Double = 1.0
 ) {

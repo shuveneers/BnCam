@@ -1113,7 +1113,7 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     push.shoulderStrength = std::clamp(request.shoulderStrength, 0.50f, 2.50f);
     push.profileSaturation = boundedSaturation(request.profileColorSaturation);
     push.profileContrast = std::clamp(request.profileColorContrast, -1.0f, 1.0f);
-    push.reservedColor = 0.0f;
+    push.reservedColor = request.baselineSigma;
     push.ultraHdrSourceMapWidth = sourceMapWidth;
     push.ultraHdrSourceMapHeight = sourceMapHeight;
     push.ultraHdrOutputMapWidth = outputMapWidth;
@@ -1659,6 +1659,14 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     result.fllfPhysicalNoiseSigmaY = std::clamp(
             request.fllfPhysicalNoiseSigmaY, 0.0f, 0.50f);
     result.fllfApplied = fllfRequested && result.fllfAdjustedPixels > 0u;
+    if(telemetry[58]){
+        const float unit=1.f/(4096.f*telemetry[58]);
+        result.baselineGain=1.f+telemetry[59]*unit;
+        result.sceneChroma=telemetry[60]*unit;
+        result.toneChroma=telemetry[61]*unit;
+        result.gamutChroma=telemetry[62]*unit;
+        result.renderedChroma=telemetry[63]*unit;
+    }
     result.defaultRawKhronosHighlightPixels = telemetry[56];
     std::memcpy(&result.defaultRawKhronosMaxLumaCompression, &telemetry[57], sizeof(float));
     result.linearDetailEvaluatedPixels = telemetry[31];
