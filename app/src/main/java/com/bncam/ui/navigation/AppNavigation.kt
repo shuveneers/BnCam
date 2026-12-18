@@ -475,7 +475,7 @@ fun AppNavigation() {
                 }
                 SettingsScreen(
                     activeProfileName = activeProfile.name,
-                    activeCaptureMode = activeProfile.captureStrategy.name,
+                    activeCaptureMode = activeProfile.captureStrategy.label,
                     onNavigateBack = {
                         logNavigationEvent("BACK_REQUEST", Routes.SETTINGS_MAIN)
                         navController.popBackStack()

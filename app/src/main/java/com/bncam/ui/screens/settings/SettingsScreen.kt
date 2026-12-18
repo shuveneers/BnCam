@@ -1,10 +1,8 @@
 package com.bncam.ui.screens.settings
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowRight
@@ -17,6 +15,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bncam.ui.components.SettingLabel
+import com.bncam.ui.components.SettingsInfoRow
+import com.bncam.ui.components.SettingsRowShape
 
 @Composable
 fun SettingsScreen(
@@ -32,14 +33,7 @@ fun SettingsScreen(
 ) {
     val scrollState = rememberScrollState()
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .verticalScroll(scrollState)
-            .systemBarsPadding()
-            .padding(bottom = 32.dp)
-    ) {
+    Column(Modifier.settingsPage().verticalScroll(scrollState).padding(bottom = 32.dp)) {
         // ==========================================
         // HEADER: Windows Phone Stijl Titel
         // ==========================================
@@ -47,7 +41,7 @@ fun SettingsScreen(
             text = "Settings",
             color = Color.White,
             fontWeight = FontWeight.Light,
-            fontSize = 56.sp, // Extreem groot en dun voor die Metro UI look
+            fontSize = 56.sp, lineHeight = 62.sp,
             letterSpacing = (-1).sp,
             modifier = Modifier.padding(horizontal = 24.dp, vertical = 32.dp)
         )
@@ -59,8 +53,8 @@ fun SettingsScreen(
             title = "Current setup",
             description = "Quick status only. Detailed controls stay inside their own pages."
         ) {
-            StatusRow(label = "Active profile", value = activeProfileName)
-            StatusRow(label = "Capture mode", value = activeCaptureMode)
+            SettingsInfoRow(label = "Active profile", value = activeProfileName)
+            SettingsInfoRow(label = "Capture mode", value = activeCaptureMode)
         }
 
         // ==========================================
@@ -68,7 +62,7 @@ fun SettingsScreen(
         // ==========================================
         SettingsCard(
             title = "Camera setup",
-            description = "App behavior, preview behavior, lens id behavior and developer lab."
+            description = "App preferences, viewfinder controls and lens configuration."
         ) {
             SettingsSubsectionItem(
                 title = "App Settings",
@@ -77,12 +71,12 @@ fun SettingsScreen(
             )
             SettingsSubsectionItem(
                 title = "Viewfinder Settings",
-                description = "Preview aids and viewfinder-only settings. These do not affect image processing.",
+                description = "Preview, composition guides, focus and exposure controls.",
                 onClick = onNavigateToViewfinderSettings
             )
             SettingsSubsectionItem(
                 title = "Lens Settings",
-                description = "Visible lens ID's and per-lens configuration lab.",
+                description = "Visible lens IDs and per-lens configuration.",
                 onClick = onNavigateToLensSettings
             )
         }
@@ -92,16 +86,16 @@ fun SettingsScreen(
         // ==========================================
         SettingsCard(
             title = "Library",
-            description = "Config creation, import and watermark settings."
+            description = "Profile transfer and watermark settings."
         ) {
             SettingsSubsectionItem(
                 title = "Config settings",
-                description = "Save a config or import a config.",
+                description = "Save or import a profile.",
                 onClick = onNavigateToConfigSettings
             )
             SettingsSubsectionItem(
                 title = "Watermark",
-                description = "Watermark options to get your signature on your photo's.",
+                description = "Signature and watermark options.",
                 onClick = onNavigateToWatermarkSettings
             )
         }
@@ -111,54 +105,14 @@ fun SettingsScreen(
         // ==========================================
         SettingsCard(
             title = "About",
-            description = "All information about the app, developper and settings."
+            description = "Application information."
         ) {
             SettingsSubsectionItem(
                 title = "Info",
-                description = "Settings summary library and info.",
+                description = "BnCam version and description.",
                 onClick = onNavigateToInfo
             )
         }
-    }
-}
-
-// ============================================================================
-// HERBRUIKBARE COMPONENTEN (Voor een strakke, consistente UI)
-// ============================================================================
-
-/**
- * De hoofdkaart container met een subtiele achtergrondkleur en afgeronde hoeken.
- */
-@Composable
-fun SettingsCard(
-    title: String,
-    description: String,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(24.dp)) // Mooie afgeronde hoeken
-            .background(Color.DarkGray.copy(alpha = 0.3f))
-            .padding(16.dp) // Interne padding van de kaart
-    ) {
-        Text(
-            text = title,
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 4.dp)
-        )
-        Text(
-            text = description,
-            color = Color.Gray,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
-        
-        // Hier worden de rijen/subsecties ingeladen
-        content()
     }
 }
 
@@ -174,38 +128,18 @@ fun SettingsSubsectionItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp)) // Pill-shape hint bij het indrukken
+            .clip(SettingsRowShape)
             .clickable { onClick() }
             .padding(vertical = 12.dp, horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            Text(text = description, color = Color.Gray, fontSize = 12.sp, lineHeight = 16.sp)
-        }
+        SettingLabel(title, description, Modifier.weight(1f))
         Icon(
             imageVector = Icons.Default.KeyboardArrowRight,
-            contentDescription = "Ga naar $title",
+            contentDescription = null,
             tint = Color.Gray,
             modifier = Modifier.padding(start = 16.dp)
         )
-    }
-}
-
-/**
- * Een niet-klikbare rij om puur status informatie weer te geven (voor Kaart 1).
- */
-@Composable
-fun StatusRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp, horizontal = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(text = label, color = Color.LightGray, fontSize = 14.sp)
-        Text(text = value, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
     }
 }

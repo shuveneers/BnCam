@@ -1,39 +1,38 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
-import com.bncam.core.engine.rawSizes
+import android.content.Context
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import android.graphics.ImageFormat
-import android.content.Context
 import android.util.Size
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.bncam.core.engine.CaptureStrategy
-import com.bncam.data.settings.SettingsRepository
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bncam.core.capture.FrameCapacityPolicy
-import com.bncam.ui.components.SettingValueRow
-import com.bncam.ui.screens.settings.SettingsCard
-import java.util.Locale
+import com.bncam.core.engine.CaptureStrategy
+import com.bncam.core.engine.rawSizes
+import com.bncam.data.settings.SettingsRepository
 import com.bncam.ui.components.AccentPistachio
+import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsOption
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import com.bncam.ui.screens.settings.settingsFieldColors
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
 
 @Composable
 fun ProfileEditScreen(
@@ -86,103 +85,59 @@ fun ProfileEditScreen(
     var showModeDialog by remember { mutableStateOf(false) }
     var showFrameSourceDialog by remember { mutableStateOf(false) }
 
-    Scaffold(
-        topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color.Black)
-                    .systemBarsPadding()
-                    .padding(vertical = 8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .size(32.dp)
-                        .clickable {
-                            onNavigateBack()
-                        }
-                )
-                Text(
-                    text = "Profile Settings",
-                    color = Color.White,
-                    fontWeight = FontWeight.Light,
-                    fontSize = 38.sp,
-                    letterSpacing = (-1).sp,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                )
-            }
-        },
-        containerColor = Color.Black
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(overviewScrollState)
-                .padding(bottom = 32.dp)
-        ) {
-            SettingsCard(title = profileName, description = "Linked to lens ID: $lensId") {
-                SettingValueRow(
-                    title = "Profile title",
-                    description = "Rename for the UI.",
-                    value = "Edit",
-                    onClick = { showNameDialog = true }
-                )
-                SettingValueRow(
-                    title = "Capture mode",
-                    description = "Select core shooting behavior.",
-                    value = captureMode.label,
-                    onClick = { showModeDialog = true }
-                )
-                SettingValueRow(
-                    title = "Buffer Type / Pipeline",
-                    description = resolvedFrameSourceSupport.summaryForUi(),
-                    value = activeFrameSource,
-                    onClick = { showFrameSourceDialog = true }
-                )
+    SettingsTopicScaffold("Profile Settings", onNavigateBack, overviewScrollState) {
+        SettingsCard(title = profileName, description = "Linked to lens ID: $lensId") {
+            SettingValueRow(
+                title = "Profile title",
+                description = "Rename for the UI.",
+                value = "Edit",
+                onClick = { showNameDialog = true }
+            )
+            SettingValueRow(
+                title = "Capture mode",
+                description = "Select core shooting behavior.",
+                value = captureMode.label,
+                onClick = { showModeDialog = true }
+            )
+            SettingValueRow(
+                title = "Buffer Type / Pipeline",
+                description = resolvedFrameSourceSupport.summaryForUi(),
+                value = activeFrameSource,
+                onClick = { showFrameSourceDialog = true }
+            )
 
+            SettingValueRow(
+                title = "Original settings",
+                description = "Capture, image processing and JPEG output.",
+                value = "Open",
+                onClick = onNavigateToOriginalSettings
+            )
+            com.bncam.core.quality.PhotoPage.entries.forEach { page ->
                 SettingValueRow(
-                    title = "Original settings",
-                    description = "Capture, image processing and JPEG output.",
-                    value = "Open",
-                    onClick = onNavigateToOriginalSettings
-                )
-                com.bncam.core.quality.PhotoPage.entries.forEach { page ->
-                    SettingValueRow(
-                        title = page.title, description = page.hint, value = "Open",
-                        onClick = { onNavigateToPhoto(page) }
-                    )
-                }
-                SettingValueRow(
-                    title = "Profile export/import",
-                    description = "Save or load a .bnc profile.",
-                    value = "Open",
-                    onClick = onNavigateToProfileTransfer
+                    title = page.title, description = page.hint, value = "Open",
+                    onClick = { onNavigateToPhoto(page) }
                 )
             }
+            SettingValueRow(
+                title = "Profile export/import",
+                description = "Save or load a .bnc profile.",
+                value = "Open",
+                onClick = onNavigateToProfileTransfer
+            )
         }
     }
 
     if (showNameDialog) {
         var tempName by remember { mutableStateOf(profileName) }
-        AlertDialog(
+        SettingsDialog(
             onDismissRequest = { showNameDialog = false },
-            containerColor = Color(0xFF222222),
             title = { Text("Edit Profile Title", color = Color.White) },
             text = {
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = tempName,
                     onValueChange = { tempName = it },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = AccentPistachio,
-                        unfocusedBorderColor = Color(0xFF555555)
-                    ),
+                    colors = settingsFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             },
@@ -205,37 +160,19 @@ fun ProfileEditScreen(
     }
 
     if (showModeDialog) {
-        AlertDialog(
+        SettingsDialog(
             onDismissRequest = { showModeDialog = false },
-            containerColor = Color(0xFF1E1E1E),
             title = { Text("Capture Mode", color = Color.White) },
             text = {
                 Column {
                     CaptureStrategy.entries
                         .filter { it != CaptureStrategy.HDR_ENHANCED }
                         .forEach { strategy ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onSaveMode(strategy)
-                                    showModeDialog = false
-                                }
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = (captureMode == strategy),
-                                onClick = null,
-                                colors = RadioButtonDefaults.colors(selectedColor = AccentPistachio)
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text(strategy.label, color = Color.White, fontSize = 16.sp)
-                                Text(strategy.description, color = Color.Gray, fontSize = 12.sp)
+                            SettingsOption(strategy.label, captureMode == strategy, description = strategy.description) {
+                                onSaveMode(strategy)
+                                showModeDialog = false
                             }
                         }
-                    }
                 }
             },
             confirmButton = {
@@ -246,9 +183,8 @@ fun ProfileEditScreen(
 
     if (showFrameSourceDialog) {
         val options = resolvedFrameSourceSupport.options()
-        AlertDialog(
+        SettingsDialog(
             onDismissRequest = { showFrameSourceDialog = false },
-            containerColor = Color(0xFF1E1E1E),
             title = { Text("Buffer Type / Pipeline", color = Color.White) },
             text = {
                 Column {
@@ -260,38 +196,11 @@ fun ProfileEditScreen(
                         modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
                     )
                     options.forEach { option ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = option.supported) {
-                                    preferredFrameUi = option.key
-                                    pendingPreferredFrameUi = option.key
-                                    scope.launch { repo.setProfileFrameSource(profileId, option.key) }
-                                    showFrameSourceDialog = false
-                                }
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = (activeFrameSource == option.key),
-                                onClick = null,
-                                enabled = option.supported,
-                                colors = RadioButtonDefaults.colors(selectedColor = AccentPistachio)
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    option.key,
-                                    color = if (option.supported) Color.White else Color.Gray,
-                                    fontSize = 16.sp
-                                )
-                                Text(
-                                    option.description,
-                                    color = if (option.supported) Color.Gray else Color(0xFF777777),
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp
-                                )
-                            }
+                        SettingsOption(option.key, activeFrameSource == option.key, option.supported, option.description) {
+                            preferredFrameUi = option.key
+                            pendingPreferredFrameUi = option.key
+                            scope.launch { repo.setProfileFrameSource(profileId, option.key) }
+                            showFrameSourceDialog = false
                         }
                     }
                 }

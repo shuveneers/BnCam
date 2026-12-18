@@ -4,51 +4,41 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bncam.core.quality.AwbCalibrationImportParser
+import com.bncam.data.settings.AwbCoefficientUiMapping
 import com.bncam.data.settings.BnCamAwbPreset
 import com.bncam.data.settings.BnCamAwbPresetCatalog
 import com.bncam.data.settings.BnCamAwbPresetGroup
-import com.bncam.data.settings.AwbCoefficientUiMapping
 import com.bncam.data.settings.LensAwbCalibrationModes
 import com.bncam.data.settings.LensAwbCalibrationSettings
-import com.bncam.data.settings.ProfileAwbCalibrationSettingsStore
 import com.bncam.data.settings.LensAwbGreenSplitModes
-import com.bncam.ui.components.AccentPistachio
+import com.bncam.data.settings.ProfileAwbCalibrationSettingsStore
 import com.bncam.ui.components.SettingSliderRow
 import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.screens.settings.SettingsActionButton
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsOption
+import com.bncam.ui.screens.settings.SettingsOptionGroup
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 @Composable
 fun ProfileAwbSection(profileId: String) {
@@ -185,14 +175,9 @@ fun ProfileAwbSection(profileId: String) {
                 } else "Not configured",
                 onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) }
             )
-            Button(
+            SettingsActionButton("Import AWB calibration",
                 onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C))
-            ) {
-                Text("Import AWB calibration", color = AccentPistachio, fontWeight = FontWeight.Medium)
-            }
+            )
         }
     }
 
@@ -221,7 +206,7 @@ fun ProfileAwbSection(profileId: String) {
                 title = "Green-site source",
                 description = "Auto uses exact-frame Camera2 green gains unless an imported calibration provides a valid ratio.",
                 value = settings.importedGrGbRatio?.let { String.format(Locale.US, "%.4f", it) } ?: "Frame metadata",
-                onClick = {}
+                onClick = null
             )
         }
     }
@@ -244,21 +229,19 @@ private fun AwbPresetPickerDialog(
     onDismiss: () -> Unit,
     onSelected: (BnCamAwbPreset) -> Unit
 ) {
-    AlertDialog(
+    SettingsDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1E1E1E),
         title = { Text("AWB preset", color = Color.White) },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+            Column(Modifier.fillMaxWidth()) {
                 BnCamAwbPresetGroup.entries.forEach { group ->
-                    AwbPresetSectionHeader(group.sectionTitle)
+                    SettingsOptionGroup(group.sectionTitle)
                     BnCamAwbPresetCatalog.inGroup(group).forEach { preset ->
-                        AwbPresetPickerRow(preset, preset.id == selectedPresetId, onSelected)
+                        SettingsOption(
+                            label = preset.name,
+                            selected = preset.id == selectedPresetId,
+                            description = preset.description
+                        ) { onSelected(preset) }
                     }
                 }
             }
@@ -267,35 +250,4 @@ private fun AwbPresetPickerDialog(
             TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) }
         }
     )
-}
-
-@Composable
-private fun AwbPresetSectionHeader(title: String) {
-    Text(
-        text = title,
-        color = AccentPistachio,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp)
-    )
-}
-
-@Composable
-private fun AwbPresetPickerRow(
-    preset: BnCamAwbPreset,
-    selected: Boolean,
-    onSelected: (BnCamAwbPreset) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onSelected(preset) }
-            .padding(horizontal = 12.dp, vertical = 11.dp)
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(preset.name, color = Color.White, fontSize = 14.sp)
-            Text(preset.description, color = Color.Gray, fontSize = 11.sp)
-        }
-        if (selected) Text("Selected", color = AccentPistachio, fontSize = 12.sp)
-    }
 }

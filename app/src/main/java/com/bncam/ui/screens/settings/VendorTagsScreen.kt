@@ -5,30 +5,28 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,9 +34,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.ScrollableTabRow
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults.SecondaryIndicator
@@ -51,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -67,25 +64,15 @@ import com.bncam.data.settings.VendorTagConfig
 import com.bncam.data.settings.VendorTagSource
 import com.bncam.data.settings.VendorTagTarget
 import com.bncam.data.settings.VendorValueOrigin
-import com.bncam.ui.screens.capture.AccentPistachio
+import com.bncam.ui.components.AccentPistachio
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.components.SettingsSwitch
+import com.bncam.ui.components.settingsRow
 import com.bncam.vendor.DynamicVendorTag
 import com.bncam.vendor.VendorScanner
-import kotlinx.coroutines.launch
-import androidx.compose.runtime.produceState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-@Composable
-fun getBnCamTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = Color.White,
-    unfocusedTextColor = Color.White,
-    focusedContainerColor = Color.Transparent,
-    unfocusedContainerColor = Color.Transparent,
-    cursorColor = AccentPistachio,
-    focusedBorderColor = AccentPistachio,
-    focusedLabelColor = AccentPistachio,
-    unfocusedLabelColor = Color.Gray
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,41 +129,18 @@ fun VendorTagsScreen(onNavigateBack: () -> Unit) {
         configuredTags.filter { it.lensId == activeLensId }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .systemBarsPadding()
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(16.dp)
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White,
-                    modifier = Modifier.clickable { onNavigateBack() }
-                )
-                Spacer(modifier = Modifier.width(16.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "Vendor Engine",
-                        color = Color.White,
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.Light
-                    )
-                    Text(
-                        if (activeLensId.isBlank()) "No active lens slot" else "$activeLensLabel • lens $activeLensId",
-                        color = Color.Gray,
-                        fontSize = 12.sp
-                    )
-                }
+    BoxWithConstraints(Modifier.settingsPage()) {
+        val headerLimit = maxHeight * 0.35f
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
+                SettingsPageHeader("Vendor Engine", onNavigateBack)
             }
+            Text(
+                modifier = Modifier.padding(horizontal = 24.dp),
+                text = if (activeLensId.isBlank()) "No active lens slot" else "$activeLensLabel • lens $activeLensId",
+                color = Color.Gray,
+                fontSize = 12.sp
+            )
 
             TabRow(
                 selectedTabIndex = topTabIndex,
@@ -192,12 +156,12 @@ fun VendorTagsScreen(onNavigateBack: () -> Unit) {
                 Tab(
                     selected = topTabIndex == 0,
                     onClick = { topTabIndex = 0 },
-                    text = { Text("FEATURES") }
+                    text = { Text("Features") }
                 )
                 Tab(
                     selected = topTabIndex == 1,
                     onClick = { topTabIndex = 1 },
-                    text = { Text("TAGS") }
+                    text = { Text("Tags") }
                 )
             }
 
@@ -335,11 +299,9 @@ fun VendorTagsScreen(onNavigateBack: () -> Unit) {
                     )
                     showAddDialog = true
                 },
-                containerColor = AccentPistachio,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(24.dp)
-                    .navigationBarsPadding()
+                containerColor = Color.DarkGray,
+                contentColor = Color.White,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
             ) {
                 Icon(Icons.Default.Add, contentDescription = "Add vendor tag")
             }
@@ -410,8 +372,7 @@ private fun FeatureDashboard(
     onDisableFeature: (com.bncam.vendor.CameraFeature) -> Unit
 ) {
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(bottom = 32.dp)
     ) {
         items(com.bncam.vendor.FeatureRegistry.ALL_FEATURES, key = { it.id }) { feature ->
 
@@ -430,14 +391,7 @@ private fun FeatureDashboard(
             val recipeStored = configuredTags.any { it.recipeId == feature.id }
             val hasMatches = selectedRecipeTags.isNotEmpty()
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF171717))
-                    .clickable(enabled = hasMatches) { isExpanded = !isExpanded }
-                    .padding(16.dp)
-            ) {
+            SettingsCard(interaction = Modifier.clickable(enabled = hasMatches) { isExpanded = !isExpanded }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // FIX VOOR LAG: Bolletje is nu statisch AccentPistachio of DarkGray
                     val statusColor = if (hasMatches) AccentPistachio else Color.DarkGray
@@ -462,7 +416,7 @@ private fun FeatureDashboard(
                         }
                     }
 
-                    Switch(
+                    SettingsSwitch(
                         checked = recipeStored,
                         enabled = hasMatches,
                         onCheckedChange = { enabled ->
@@ -473,7 +427,7 @@ private fun FeatureDashboard(
 
                 if (isExpanded && hasMatches) {
                     Spacer(modifier = Modifier.size(12.dp))
-                    androidx.compose.material3.Divider(color = Color.DarkGray)
+                    androidx.compose.material3.HorizontalDivider(color = Color.DarkGray)
                     Spacer(modifier = Modifier.size(8.dp))
                     Text("Recipe will inject:", color = AccentPistachio, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     selectedRecipeTags.forEach { tag ->
@@ -488,7 +442,7 @@ private fun FeatureDashboard(
                             .filterNot { selected -> selectedRecipeTags.any { it.name == selected.name } }
                             .take(12)
                             .forEach { tag ->
-                                Text("• ${tag.name}", color = Color.DarkGray, fontSize = 10.sp)
+                                Text("• ${tag.name}", color = Color.Gray, fontSize = 12.sp)
                             }
                     }
                 }
@@ -536,35 +490,21 @@ private fun RawTagConsole(
     }
 
     LazyColumn(
-        contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 96.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(bottom = 96.dp)
     ) {
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF151515))
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("Lens $lensId", color = Color.White, fontWeight = FontWeight.Bold)
-                Text(
-                    "Scanned tags: ${allLensTags.size} • Configured: ${configuredTags.size}",
-                    color = Color.Gray,
-                    fontSize = 12.sp
-                )
-
+            SettingsCard("Lens $lensId", "Scanned tags: ${allLensTags.size} • Configured: ${configuredTags.size}") {
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = searchQuery,
                     onValueChange = onSearchChange,
                     label = { Text("Search vendor key") },
                     singleLine = true,
-                    colors = getBnCamTextFieldColors(),
+                    colors = settingsFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AssistChip(
                         onClick = { onConfiguredOnlyChange(!showConfiguredOnly) },
                         label = { Text(if (showConfiguredOnly) "Configured only: ON" else "Configured only: OFF") }
@@ -585,9 +525,10 @@ private fun RawTagConsole(
             item {
                 Text(
                     "Configured tags",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp
+                    fontSize = 20.sp
                 )
             }
 
@@ -604,9 +545,10 @@ private fun RawTagConsole(
         item {
             Text(
                 "Scanned vendor keys",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = 18.sp
+                fontSize = 20.sp
             )
         }
 
@@ -630,20 +572,14 @@ private fun ConfiguredTagCard(
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF1E1E1E))
-            .padding(14.dp)
-    ) {
+    SettingsCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(config.keyName.substringAfterLast("."), color = AccentPistachio, fontWeight = FontWeight.Bold)
                 Text(config.keyName, color = Color.Gray, fontSize = 11.sp)
             }
 
-            Switch(checked = config.enabled, onCheckedChange = onToggle)
+            SettingsSwitch(checked = config.enabled, onCheckedChange = onToggle)
 
             IconButton(onClick = onDelete) {
                 Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFF7676))
@@ -697,21 +633,16 @@ private fun ExpandableVendorGroup(
 ) {
     var expanded by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF121212))
-    ) {
+    SettingsCard {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { expanded = !expanded }
-                .padding(14.dp),
+            .padding(vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+        Column(Modifier.weight(1f)) {
                 Text(groupName, color = Color.White, fontWeight = FontWeight.Bold)
                 Text("${tags.size} keys", color = Color.Gray, fontSize = 11.sp)
             }
@@ -751,9 +682,7 @@ private fun VendorTagRow(
 
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = tag.injectable) { onActivate() }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .settingsRow(Modifier.clickable(enabled = tag.injectable) { onActivate() }),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -775,8 +704,8 @@ private fun VendorTagRow(
             Text(tag.name, color = Color.Gray, fontSize = 10.sp)
             Text(
                 "target=${tag.target} • type=${tag.typeName} • source=${tag.source} • confidence=${tag.confidence}",
-                color = Color.DarkGray,
-                fontSize = 10.sp
+                color = Color.Gray,
+                fontSize = 12.sp
             )
         }
 
@@ -843,45 +772,48 @@ private fun VendorTagEditDialog(
         VendorTagTarget.REQUEST_BOTH
     )
 
-    AlertDialog(
+    SettingsDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF151515),
         title = {
             Text("Vendor tag", color = Color.White)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = slotName,
                     onValueChange = { slotName = it },
                     label = { Text("Slot / group name") },
                     singleLine = true,
-                    colors = getBnCamTextFieldColors(),
+                    colors = settingsFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = keyName,
                     onValueChange = { keyName = it },
                     label = { Text("Full key name") },
                     singleLine = false,
-                    colors = getBnCamTextFieldColors(),
+                    colors = settingsFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 Box {
                     OutlinedTextField(
+                        shape = SettingsRowShape,
                         value = type,
                         onValueChange = { type = it },
                         label = { Text("Type") },
                         singleLine = true,
-                        colors = getBnCamTextFieldColors(),
+                        colors = settingsFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { typeMenuOpen = true }
                     )
 
                     DropdownMenu(
+                        modifier = Modifier.background(SettingsDialogColor),
                         expanded = typeMenuOpen,
                         onDismissRequest = { typeMenuOpen = false }
                     ) {
@@ -899,27 +831,30 @@ private fun VendorTagEditDialog(
                 }
 
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = value,
                     onValueChange = { value = it },
                     label = { Text("Value") },
                     singleLine = true,
-                    colors = getBnCamTextFieldColors(),
+                    colors = settingsFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 Box {
                     OutlinedTextField(
+                        shape = SettingsRowShape,
                         value = target.name,
                         onValueChange = {},
                         label = { Text("Target") },
                         readOnly = true,
-                        colors = getBnCamTextFieldColors(),
+                        colors = settingsFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { targetMenuOpen = true }
                     )
 
                     DropdownMenu(
+                        modifier = Modifier.background(SettingsDialogColor),
                         expanded = targetMenuOpen,
                         onDismissRequest = { targetMenuOpen = false }
                     ) {
@@ -943,7 +878,7 @@ private fun VendorTagEditDialog(
             }
         },
         confirmButton = {
-            Button(
+            TextButton(
                 enabled = keyName.isNotBlank() && type.isNotBlank(),
                 onClick = {
                     onSave(
@@ -964,12 +899,12 @@ private fun VendorTagEditDialog(
                     )
                 }
             ) {
-                Text("Save")
+                Text("Save", color = AccentPistachio)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("Cancel", color = Color.Gray)
             }
         }
     )
@@ -977,18 +912,7 @@ private fun VendorTagEditDialog(
 
 @Composable
 private fun EmptyStateCard(title: String, message: String) {
-    Column(
-        modifier = Modifier
-            .padding(16.dp)
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF151515))
-            .padding(18.dp)
-    ) {
-        Text(title, color = Color.White, fontWeight = FontWeight.Bold)
-        Spacer(modifier = Modifier.size(8.dp))
-        Text(message, color = Color.Gray, fontSize = 13.sp)
-    }
+    SettingsCard(title, message)
 }
 
 private fun looksLikeReadOnlyOrCapabilityKey(keyName: String): Boolean {

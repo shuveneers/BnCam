@@ -1,20 +1,11 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.List
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -22,9 +13,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bncam.core.engine.LensInfo
 import com.bncam.data.settings.SettingsRepository
+import com.bncam.ui.components.AccentPistachio
+import com.bncam.ui.components.SettingLabel
+import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.components.settingsRow
+import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import com.bncam.ui.screens.settings.settingsFieldColors
 import kotlinx.coroutines.launch
-
-val AccentPistachio = Color(0xFFB2D3A8)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,100 +60,33 @@ fun LensListScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .systemBarsPadding()
-        ) {
-            // ==========================================
-            // TOP BAR (Grote 'Viewfinder' Stijl)
-            // ==========================================
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                tint = Color.White,
-                modifier = Modifier
-                    .padding(16.dp)
-                    .clickable { onNavigateBack() }
+        SettingsTopicScaffold("Lens Configuration", onNavigateBack) {
+            // KAART 1: PRIMARY LENSES
+            SlotCardSection(
+                title = "Primary Lenses",
+                description = "The most important cameras. Link the physical lenses to the viewfinder here.",
+                slots = SettingsRepository.PRIMARY_SLOTS,
+                settingsRepo = settingsRepo,
+                allLenses = allLenses,
+                onOpenPicker = { showLensPickerForSlot = it },
+                onOpenNaming = { showNamingForSlot = it },
+                onRowClick = { lensId -> onNavigateToLensDetail(lensId) }
             )
 
-            Text(
-                text = "Lens Configuration",
-                color = Color.White,
-                fontWeight = FontWeight.Light,
-                fontSize = 48.sp,
-                letterSpacing = (-1).sp,
-                modifier = Modifier.padding(horizontal = 24.dp).padding(bottom = 16.dp)
+            // KAART 2: EXTRA LENSES
+            SlotCardSection(
+                title = "Extra Slots",
+                description = "Optional extra slots for specific sensor routes or hidden cameras.",
+                slots = SettingsRepository.EXTRA_SLOTS,
+                settingsRepo = settingsRepo,
+                allLenses = allLenses,
+                onOpenPicker = { showLensPickerForSlot = it },
+                onOpenNaming = { showNamingForSlot = it },
+                onRowClick = { lensId -> onNavigateToLensDetail(lensId) }
             )
 
-            // ==========================================
-            // SCROLLBARE INHOUD (DE 3 KAARTEN)
-            // ==========================================
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp)
-            ) {
-
-                // KAART 1: PRIMARY LENSES
-                SlotCardSection(
-                    title = "Primary Lenses",
-                    description = "The most important cameras. Link the physical lenses to the viewfinder here.",
-                    slots = SettingsRepository.PRIMARY_SLOTS,
-                    settingsRepo = settingsRepo,
-                    allLenses = allLenses,
-                    onOpenPicker = { showLensPickerForSlot = it },
-                    onOpenNaming = { showNamingForSlot = it },
-                    onRowClick = { lensId -> onNavigateToLensDetail(lensId) }
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // KAART 2: EXTRA LENSES
-                SlotCardSection(
-                    title = "Extra Slots",
-                    description = "Optional extra slots for specific sensor routes or hidden cameras.",
-                    slots = SettingsRepository.EXTRA_SLOTS,
-                    settingsRepo = settingsRepo,
-                    allLenses = allLenses,
-                    onOpenPicker = { showLensPickerForSlot = it },
-                    onOpenNaming = { showNamingForSlot = it },
-                    onRowClick = { lensId -> onNavigateToLensDetail(lensId) }
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // KAART 3: VENDOR TAGS
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xFF1E1E1E))
-                        .padding(vertical = 16.dp)
-                ) {
-                    Text(text = "Vendor Tags & OpModes", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-                    Text(text = "Manage hardware injections and custom OpModes for your assigned lenses.", color = Color.Gray, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp).padding(bottom = 8.dp))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onNavigateToVendorTags() }
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(text = "Configured Vendor Tags", color = Color.White, fontSize = 16.sp)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(text = "See and configure the list of all assigned Vendor Tags.", color = Color.Gray, fontSize = 12.sp)
-                        }
-                        Text(text = "Configure", color = AccentPistachio, fontSize = 14.sp, modifier = Modifier.padding(start = 16.dp))
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(48.dp))
+            SettingsCard("Vendor Tags & OpModes", "Manage hardware injections and custom OpModes for your assigned lenses.") {
+                SettingValueRow("Configured Vendor Tags", "See and configure the list of all assigned Vendor Tags.", "Configure", onClick = onNavigateToVendorTags)
             }
         }
 
@@ -164,18 +95,11 @@ fun LensListScreen(
         // ==========================================
         if (showLensPickerForSlot != null) {
             val slotName = showLensPickerForSlot!!
-            AlertDialog(
+            SettingsDialog(
                 onDismissRequest = { showLensPickerForSlot = null },
-                containerColor = Color(0xFF1E1E1E),
-                titleContentColor = Color.White,
                 title = { Text("Assign Lens to $slotName") },
                 text = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 400.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
+                    Column(Modifier.fillMaxWidth()) {
                         // Optie om leeg te maken
                         Row(
                             modifier = Modifier
@@ -184,12 +108,12 @@ fun LensListScreen(
                                     coroutineScope.launch { settingsRepo.setSlotLensId(slotName, null) }
                                     showLensPickerForSlot = null
                                 }
-                                .padding(vertical = 12.dp),
+                                .heightIn(min = 48.dp).padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(text = "None (Unassigned)", color = Color.Red.copy(alpha = 0.8f), fontSize = 16.sp)
+                            Text(text = "None (Unassigned)", color = Color(0xFFFF6B6B), fontSize = 16.sp)
                         }
-                        Divider(color = Color.DarkGray)
+                        HorizontalDivider(color = Color.DarkGray)
 
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
@@ -207,6 +131,7 @@ fun LensListScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         OutlinedTextField(
+                            shape = SettingsRowShape,
                             value = manualLensIdInput,
                             onValueChange = {
                                 manualLensIdInput = it
@@ -216,23 +141,11 @@ fun LensListScreen(
                             singleLine = true,
                             enabled = !manualResolveRunning,
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = AccentPistachio,
-                                unfocusedBorderColor = Color.DarkGray,
-                                focusedLabelColor = AccentPistachio,
-                                cursorColor = AccentPistachio
-                            )
+                            colors = settingsFieldColors()
                         )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
                             TextButton(
+                                modifier = Modifier.fillMaxWidth(),
                                 enabled = manualLensIdInput.isNotBlank() && !manualResolveRunning,
                                 onClick = {
                                     val requestedId = manualLensIdInput.trim()
@@ -255,6 +168,7 @@ fun LensListScreen(
                                 Text(if (manualResolveRunning) "Validating..." else "Validate & assign", color = AccentPistachio)
                             }
                             TextButton(
+                                modifier = Modifier.fillMaxWidth(),
                                 enabled = !manualDiscoveryRunning,
                                 onClick = {
                                     coroutineScope.launch {
@@ -293,7 +207,7 @@ fun LensListScreen(
                             )
                         }
 
-                        Divider(color = Color.DarkGray)
+                        HorizontalDivider(color = Color.DarkGray)
                         Spacer(modifier = Modifier.height(4.dp))
 
                         // Camera2-exposed, physical, probed and manually discovered lenses.
@@ -305,11 +219,11 @@ fun LensListScreen(
                                         coroutineScope.launch { settingsRepo.setSlotLensId(slotName, lens.id) }
                                         showLensPickerForSlot = null
                                     }
-                                    .padding(vertical = 12.dp),
+                                    .heightIn(min = 48.dp).padding(vertical = 12.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(Modifier.weight(1f)) {
                                     Text(text = lens.listTitle, color = Color.White, fontSize = 16.sp)
                                     Text(text = lens.listDescription, color = Color.Gray, fontSize = 12.sp)
                                 }
@@ -335,22 +249,17 @@ fun LensListScreen(
             val currentCustomName by settingsRepo.getSlotCustomNameFlow(slotName).collectAsState(initial = slotName)
             var inputName by remember { mutableStateOf(currentCustomName) }
 
-            AlertDialog(
+            SettingsDialog(
                 onDismissRequest = { showNamingForSlot = null },
-                containerColor = Color(0xFF1E1E1E),
-                titleContentColor = Color.White,
                 title = { Text("Rename $slotName") },
                 text = {
                     OutlinedTextField(
+                        shape = SettingsRowShape,
                         value = inputName,
                         onValueChange = { inputName = it },
                         label = { Text("Display Name", color = Color.Gray) },
                         singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                            focusedBorderColor = AccentPistachio, unfocusedBorderColor = Color.DarkGray,
-                            focusedLabelColor = AccentPistachio, cursorColor = AccentPistachio
-                        ),
+                        colors = settingsFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                 },
@@ -388,74 +297,22 @@ fun SlotCardSection(
     onOpenNaming: (String) -> Unit,
     onRowClick: (String) -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
-            .background(Color(0xFF1E1E1E))
-            .padding(vertical = 16.dp)
-    ) {
-        Text(text = title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-        Text(text = description, color = Color.Gray, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp).padding(bottom = 8.dp))
-
+    SettingsCard(title, description) {
         slots.forEach { slotName ->
             val assignedLensId by settingsRepo.getSlotLensIdFlow(slotName).collectAsState(initial = null)
             val customName by settingsRepo.getSlotCustomNameFlow(slotName).collectAsState(initial = slotName)
 
             val assignedLens = allLenses.find { it.id == assignedLensId }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // Alleen klikbaar als er een lens is toegewezen
-                    .then(if (assignedLensId != null) Modifier.clickable { onRowClick(assignedLensId!!) } else Modifier)
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Linker gedeelte: Naam en ID
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = customName,
-                        color = if (assignedLensId != null) Color.White else Color.Gray.copy(alpha = 0.5f),
-                        fontSize = 16.sp
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = assignedLens?.listTitle ?: "Unassigned",
-                        color = if (assignedLensId != null) AccentPistachio else Color.DarkGray,
-                        fontSize = 12.sp
-                    )
-                }
-
-                // Rechter gedeelte: De actie knoppen
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Lens ID Picker Knop
-                    Surface(
-                        color = Color.DarkGray.copy(alpha = 0.4f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.clickable { onOpenPicker(slotName) }
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                            Icon(Icons.Default.List, contentDescription = "ID", tint = Color.White, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Lens ID", color = Color.White, fontSize = 12.sp)
-                        }
+            val openLens = assignedLensId?.let { id -> Modifier.clickable { onRowClick(id) } } ?: Modifier
+            Column(Modifier.settingsRow(openLens)) {
+                SettingLabel(customName, assignedLens?.listTitle ?: "Unassigned", enabled = assignedLensId != null)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { onOpenPicker(slotName) }, modifier = Modifier.weight(1f)) {
+                        Text("Lens ID", color = Color.White)
                     }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    // Naming Knop
-                    Surface(
-                        color = Color.DarkGray.copy(alpha = 0.4f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.clickable { onOpenNaming(slotName) }
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                            Icon(Icons.Default.Edit, contentDescription = "Name", tint = Color.White, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Naming", color = Color.White, fontSize = 12.sp)
-                        }
+                    TextButton(onClick = { onOpenNaming(slotName) }, modifier = Modifier.weight(1f)) {
+                        Text("Naming", color = Color.White)
                     }
                 }
             }

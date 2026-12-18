@@ -4,25 +4,13 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,22 +32,30 @@ import com.bncam.core.quality.NoiseModelSource
 import com.bncam.data.settings.LensPhysicalNoiseModelSettings
 import com.bncam.data.settings.NoiseModelPreset
 import com.bncam.data.settings.NoiseModelPresetCatalog
-import com.bncam.data.settings.NoiseModelPresetImportParser
 import com.bncam.data.settings.NoiseModelPresetGroup
+import com.bncam.data.settings.NoiseModelPresetImportParser
 import com.bncam.data.settings.NoiseModelPresetOrigin
 import com.bncam.data.settings.PersistedParametricNoiseModel
-import com.bncam.data.settings.PhysicalNoiseModelSettingsStore
 import com.bncam.data.settings.PhysicalNoiseModelPresetStore
+import com.bncam.data.settings.PhysicalNoiseModelSettingsStore
 import com.bncam.data.settings.PhysicalNoiseModelUiPolicy
 import com.bncam.data.settings.sanitizePhysicalDynamicIsoCoefficient
 import com.bncam.ui.components.AccentPistachio
 import com.bncam.ui.components.SettingSliderRow
 import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.components.settingsRow
+import com.bncam.ui.screens.settings.SettingsActionButton
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsOption
+import com.bncam.ui.screens.settings.SettingsOptionGroup
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import com.bncam.ui.screens.settings.settingsFieldColors
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 private val PHYSICAL_NOISE_CHANNEL_LABELS = listOf("R", "Gr", "Gb", "B")
 
@@ -162,7 +158,6 @@ fun NoiseModelSettingsScreen(
     }
 }
 
-
 @Composable
 private fun ManualNoiseModelCard(
     lensId: String,
@@ -181,7 +176,7 @@ private fun ManualNoiseModelCard(
             title = "Manual model status",
             description = "All 16 coefficients plus ISO step must be valid before the model is persisted.",
             value = if (settings.manualModel == null) "Incomplete" else "Configured",
-            onClick = {}
+            onClick = null
         )
 
         ManualCoefficientGroup(
@@ -217,24 +212,11 @@ private fun ManualNoiseModelCard(
         )
 
         val parsedModel = draft.toModelOrNull()
-        Button(
-            onClick = { parsedModel?.let(onSave) },
+        SettingsActionButton(
+            text = if (settings.manualModel == null) "Save manual model" else "Save manual model changes",
             enabled = parsedModel != null,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF2C2C2C),
-                disabledContainerColor = Color(0xFF1F1F1F)
-            )
-        ) {
-            Text(
-                text = if (settings.manualModel == null) "Save manual model" else "Save manual model changes",
-                color = if (parsedModel != null) AccentPistachio else Color.Gray,
-                fontWeight = FontWeight.Medium
-            )
-        }
+            onClick = { parsedModel?.let(onSave) }
+        )
     }
 }
 
@@ -303,16 +285,9 @@ private fun PresetNoiseModelCard(
             onClick = { showPresetPicker = true }
         )
 
-        Button(
+        SettingsActionButton("Import noise model",
             onClick = { importLauncher.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C))
-        ) {
-            Text("Import noise model", color = AccentPistachio, fontWeight = FontWeight.Medium)
-        }
+        )
 
         if (selectedPreset != null) {
             PresetModelBlock(selectedPreset)
@@ -321,7 +296,7 @@ private fun PresetNoiseModelCard(
                 text = "Select a preset to make the Preset source configuration-complete.",
                 color = Color(0xFFFFC38A),
                 fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                modifier = Modifier.padding(vertical = 12.dp)
             )
         }
     }
@@ -348,27 +323,29 @@ private fun PresetPickerDialog(
 ) {
     val userPresets = presets.filter { it.origin == NoiseModelPresetOrigin.USER }
     val builtinPresets = presets.filter { it.origin == NoiseModelPresetOrigin.BNCAM }
-    AlertDialog(
+    SettingsDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1E1E1E),
         title = { Text("Noise model preset", color = Color.White) },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+            Column(Modifier.fillMaxWidth()) {
                 if (userPresets.isNotEmpty()) {
-                    PresetSectionHeader("Imported presets")
+                    SettingsOptionGroup("Imported presets")
                     userPresets.forEach { preset ->
-                        PresetPickerRow(preset, preset.id == selectedPresetId, onSelected)
+                        SettingsOption(
+                            label = preset.displayName,
+                            selected = preset.id == selectedPresetId,
+                            description = "Imported"
+                        ) { onSelected(preset) }
                     }
                 }
                 NoiseModelPresetGroup.entries.forEach { group ->
-                    PresetSectionHeader(group.sectionTitle)
+                    SettingsOptionGroup(group.sectionTitle)
                     builtinPresets.filter { it.group == group }.forEach { preset ->
-                        PresetPickerRow(preset, preset.id == selectedPresetId, onSelected)
+                        SettingsOption(
+                            label = preset.displayName,
+                            selected = preset.id == selectedPresetId,
+                            description = preset.description
+                        ) { onSelected(preset) }
                     }
                 }
             }
@@ -377,43 +354,6 @@ private fun PresetPickerDialog(
             TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) }
         }
     )
-}
-
-@Composable
-private fun PresetSectionHeader(title: String) {
-    Text(
-        text = title,
-        color = AccentPistachio,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp)
-    )
-}
-
-@Composable
-private fun PresetPickerRow(
-    preset: NoiseModelPreset,
-    selected: Boolean,
-    onSelected: (NoiseModelPreset) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onSelected(preset) }
-            .padding(horizontal = 12.dp, vertical = 11.dp)
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(preset.displayName, color = Color.White, fontSize = 14.sp)
-            Text(
-                text = if (preset.origin == NoiseModelPresetOrigin.USER) "Imported" else preset.description,
-                color = Color.Gray,
-                fontSize = 11.sp
-            )
-        }
-        if (selected) {
-            Text("Selected", color = AccentPistachio, fontSize = 12.sp)
-        }
-    }
 }
 
 @Composable
@@ -486,7 +426,7 @@ private fun ManualCoefficientGroup(
         color = AccentPistachio,
         fontSize = 13.sp,
         fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 2.dp)
+        modifier = Modifier.padding(top = 16.dp, bottom = 2.dp)
     )
     PHYSICAL_NOISE_CHANNEL_LABELS.forEachIndexed { channel, channelLabel ->
         ManualDraftField(
@@ -510,9 +450,10 @@ private fun ManualDraftField(
         parsed == null || !parsed.isFinite() || (requirePositive && parsed <= 0.0)
     )
     OutlinedTextField(
+        shape = SettingsRowShape,
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label, color = Color.Gray) },
+        label = { Text(label) },
         supportingText = if (invalid) {
             {
                 Text(
@@ -524,16 +465,10 @@ private fun ManualDraftField(
         isError = invalid,
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            focusedBorderColor = AccentPistachio,
-            unfocusedBorderColor = Color.DarkGray,
-            errorBorderColor = Color(0xFFFF7777)
-        ),
+        colors = settingsFieldColors(),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 6.dp)
+            .padding(vertical = 6.dp)
     )
 }
 
@@ -550,13 +485,7 @@ private fun ReadOnlyValueBlock(
     subtitle: String,
     value: String
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-            .background(Color(0xFF242424), RoundedCornerShape(20.dp))
-            .padding(16.dp)
-    ) {
+    Column(Modifier.settingsRow()) {
         Text(title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
         Text(
             subtitle,
@@ -568,31 +497,17 @@ private fun ReadOnlyValueBlock(
     }
 }
 
-
 @Composable
 private fun NoiseModelResetButton(onReset: () -> Unit) {
     var showResetConfirm by remember { mutableStateOf(false) }
 
-    Button(
-        onClick = { showResetConfirm = true },
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .height(54.dp),
-        shape = RoundedCornerShape(28.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8B1A1A))
-    ) {
-        Text(
-            text = "Reset page to default values",
-            color = Color.White,
-            fontWeight = FontWeight.Bold
-        )
+    SettingsActionButton("Reset page to default values", standalone = true, destructive = true) {
+        showResetConfirm = true
     }
 
     if (showResetConfirm) {
-        AlertDialog(
+        SettingsDialog(
             onDismissRequest = { showResetConfirm = false },
-            containerColor = Color(0xFF1E1E1E),
             title = { Text("Reset Noise Model?", color = Color.White) },
             text = {
                 Text(

@@ -1,40 +1,40 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
 import android.widget.Toast
-import com.bncam.BuildConfig
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bncam.BuildConfig
 import com.bncam.core.capture.FrameCapacityPolicy
 import com.bncam.core.capture.FrameOrigin
 import com.bncam.core.engine.CaptureStrategy
-import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.DemosaicMode
+import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.SpectraProfileCharacterValues
 import com.bncam.core.quality.SpectraProfileCharacters
 import com.bncam.core.quality.SpectraProfileDefaults
 import com.bncam.data.profile.BncProfileCodec
 import com.bncam.data.profile.BncProfileDeviceCapabilities
 import com.bncam.data.settings.CaptureSettingKeys
-import com.bncam.data.settings.ProfileIspKeys
 import com.bncam.data.settings.ProfileDetailDefaults
+import com.bncam.data.settings.ProfileIspKeys
 import com.bncam.data.settings.SettingsRepository
 import com.bncam.ui.components.SettingSliderRow
 import com.bncam.ui.components.SettingValueRow
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
-import kotlin.math.roundToInt
-
 
 @Composable
 fun OriginalSettingsScreen(lensId: String, profileIndex: Int, onNavigateBack: () -> Unit) {

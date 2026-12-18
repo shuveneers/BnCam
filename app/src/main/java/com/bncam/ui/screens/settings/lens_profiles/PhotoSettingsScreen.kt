@@ -2,17 +2,20 @@ package com.bncam.ui.screens.settings.lens_profiles
 
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bncam.core.quality.PhotoControl
 import com.bncam.core.quality.PhotoPage
 import com.bncam.data.settings.SettingsRepository
 import com.bncam.ui.components.SettingSliderRow
-import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.screens.settings.SettingsActionButton
 import com.bncam.ui.screens.settings.SettingsCard
-import kotlinx.coroutines.launch
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 @Composable
 fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNavigateBack: () -> Unit) {
@@ -45,20 +48,18 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
                 }
         }
         ResetPageToDefaultValuesButton { scope.launch { repo.resetPhotographic(id, page) } }
-        SettingValueRow(
-            title = "Reset all photographic adjustments",
-            description = "Reset Light, Color, Detail and Effects.",
-            value = "Reset", onClick = { confirm = true }
-        )
+        SettingsActionButton("Reset all photographic adjustments", standalone = true, destructive = true) {
+            confirm = true
+        }
     }
-    if (confirm) AlertDialog(
+    if (confirm) SettingsDialog(
         onDismissRequest = { confirm = false },
         title = { Text("Reset all photographic adjustments?") },
-        text = { Text("This resets all four pages for this profile. Capture and calibration are preserved.") },
+        text = { Text("This resets Light, Color, Detail and Effects for this profile. Capture and calibration are preserved.") },
         confirmButton = { TextButton(onClick = {
             confirm = false
             scope.launch { repo.resetPhotographic(id) }
-        }) { Text("Reset") } },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } }
+        }) { Text("Reset", color = Color(0xFFFF6B6B)) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel", color = Color.Gray) } }
     )
 }

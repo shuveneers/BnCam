@@ -1,6 +1,5 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -15,6 +14,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bncam.data.settings.SettingsRepository
 import com.bncam.ui.components.SettingValueRow
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
 import kotlinx.coroutines.launch
 
 @Composable
@@ -54,7 +54,7 @@ fun ColorMatrixSettingsScreen(lensId: String, onNavigateBack: () -> Unit) {
             ) {
                 val labels = listOf("RR", "RG", "RB", "GR", "GG", "GB", "BR", "BG", "BB")
                 repeat(3) { row ->
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
                         repeat(3) { column ->
                             val index = row * 3 + column
                             PersistedDecimalField(
@@ -67,7 +67,7 @@ fun ColorMatrixSettingsScreen(lensId: String, onNavigateBack: () -> Unit) {
                                     val updated = values.toMutableList().also { it[index] = next }
                                     scope.launch { repo.setColorMatrixManual(lensId, updated.map { it.toString() }) }
                                 },
-                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 4.dp)
+                                modifier = Modifier.weight(1f).padding(vertical = 4.dp)
                             )
                         }
                     }

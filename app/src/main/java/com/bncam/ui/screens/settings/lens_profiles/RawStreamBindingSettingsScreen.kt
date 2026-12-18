@@ -1,40 +1,38 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bncam.data.settings.RawPreviewFormatCompatibility
 import com.bncam.data.settings.SettingsRepository
 import com.bncam.data.settings.parseCameraFormatCode
 import com.bncam.data.settings.rawPreviewFormatCompatibility
-import com.bncam.data.settings.RawPreviewFormatCompatibility
 import com.bncam.ui.components.AccentPistachio
 import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.components.settingsRow
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsDialog
+import com.bncam.ui.screens.settings.SettingsOption
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import com.bncam.ui.screens.settings.settingsFieldColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -104,20 +102,14 @@ fun RawStreamBindingSettingsScreen(lensId: String, onNavigateBack: () -> Unit) {
 
 @Composable
 private fun StreamCodeInfoRow(option: CameraStreamCodeOption) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 5.dp)
-            .background(Color(0xFF222222), androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
+    Column(Modifier.settingsRow()) {
         Text(option.formatName, color = Color.White)
         Text(option.summary(), color = Color.Gray, modifier = Modifier.padding(top = 3.dp))
         if (option.sizes.isNotEmpty()) {
             Text(
                 option.sizes.take(6).joinToString(" · ") { "${it.width}×${it.height}" } +
                     if (option.sizes.size > 6) " · …" else "",
-                color = Color(0xFFB2D3A8),
+                color = AccentPistachio,
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
@@ -135,17 +127,16 @@ private fun StreamCodeDialog(
 ) {
     var manual by remember(title) { mutableStateOf("") }
     val currentCode = parseCameraFormatCode(current)
-    AlertDialog(
+    SettingsDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1E1E1E),
         title = { Text(title, color = Color.White) },
         text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                StreamCodeChoice("Auto (canonical format)", currentCode == null) { onSelected("AUTO") }
+            Column {
+                SettingsOption("Auto (canonical format)", currentCode == null) { onSelected("AUTO") }
                 options.forEach { option ->
                     val compatibility = rawPreviewFormatCompatibility(source, option.formatCode)
                     val enabled = compatibility != RawPreviewFormatCompatibility.INCOMPATIBLE_STANDARD
-                    StreamCodeChoice(
+                    SettingsOption(
                         label = buildString {
                             append("${option.formatName} · ${option.formatCode} (${option.codeHex})")
                             if (!enabled) append(" · incompatible RAW layout")
@@ -155,9 +146,11 @@ private fun StreamCodeDialog(
                     ) { onSelected(option.formatCode.toString()) }
                 }
                 OutlinedTextField(
+                    shape = SettingsRowShape,
                     value = manual,
                     onValueChange = { manual = it },
-                    label = { Text("Manual decimal or 0xHEX code") },
+                    colors = settingsFieldColors(),
+                label = { Text("Manual decimal or 0xHEX code") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
@@ -190,30 +183,8 @@ private fun StreamCodeDialog(
                 onClick = { parsedManual?.let { onSelected(it.toString()) } }
             ) { Text("Use code") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) } }
     )
-}
-
-@Composable
-private fun StreamCodeChoice(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 7.dp)
-    ) {
-        RadioButton(
-            selected = selected,
-            onClick = null,
-            enabled = enabled,
-            colors = RadioButtonDefaults.colors(selectedColor = AccentPistachio)
-        )
-        Text(
-            label,
-            color = if (enabled) Color.White else Color.Gray,
-            modifier = Modifier.padding(start = 8.dp, top = 11.dp)
-        )
-    }
 }
 
 private fun bindingLabel(encoded: String, source: String): String {

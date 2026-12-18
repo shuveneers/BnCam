@@ -3,32 +3,11 @@ package com.bncam.ui.screens.settings.lens_profiles
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,84 +17,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.bncam.core.quality.CfaArrangementDescriptor
 import com.bncam.core.quality.ColorPlane
-import com.bncam.ui.components.AccentPistachio
 import com.bncam.ui.components.SettingValueRow
+import com.bncam.ui.components.SettingsRowShape
+import com.bncam.ui.screens.settings.SettingsActionButton
+import com.bncam.ui.screens.settings.SettingsSelectionDialog
+import com.bncam.ui.screens.settings.settingsFieldColors
 import java.util.Locale
-
-@Composable
-internal fun SettingsTopicScaffold(
-    title: String,
-    onNavigateBack: () -> Unit,
-    content: @Composable () -> Unit
-) {
-    Scaffold(
-        containerColor = Color.Black,
-        topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color.Black)
-                    .systemBarsPadding()
-                    .padding(vertical = 8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White,
-                    modifier = Modifier.padding(16.dp).size(32.dp).clickable(onClick = onNavigateBack)
-                )
-                Text(
-                    text = title,
-                    color = Color.White,
-                    fontWeight = FontWeight.Light,
-                    fontSize = 34.sp,
-                    letterSpacing = (-1).sp,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-                )
-            }
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(top = 8.dp, bottom = 32.dp)
-        ) { content() }
-    }
-}
-
 
 @Composable
 internal fun ResetPageToDefaultValuesButton(
     enabled: Boolean = true,
     onReset: () -> Unit
 ) {
-    Button(
-        onClick = onReset,
-        enabled = enabled,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = Color(0xFF2C2C2C),
-            disabledContainerColor = Color(0xFF1F1F1F)
-        )
-    ) {
-        Text(
-            text = "Reset page to default values",
-            color = if (enabled) AccentPistachio else Color.Gray,
-            fontWeight = FontWeight.Medium
-        )
-    }
+    SettingsActionButton("Reset page to default values", standalone = true, destructive = true,
+        enabled = enabled, onClick = onReset)
 }
 
 @Composable
@@ -136,38 +55,7 @@ internal fun ChoiceSettingRow(
         }
     }
     if (open) {
-        AlertDialog(
-            onDismissRequest = { open = false },
-            containerColor = Color(0xFF1E1E1E),
-            title = { Text(title, color = Color.White) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    options.forEach { option ->
-                        androidx.compose.foundation.layout.Row(
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                onSelected(option)
-                                open = false
-                            }.padding(12.dp)
-                        ) {
-                            RadioButton(
-                                selected = option == value,
-                                onClick = null,
-                                colors = RadioButtonDefaults.colors(selectedColor = AccentPistachio)
-                            )
-                            Text(option, color = Color.White, modifier = Modifier.padding(start = 12.dp, top = 12.dp))
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { open = false }) { Text("Cancel", color = Color.Gray) }
-            }
-        )
+        SettingsSelectionDialog(title, options, value, { it }, { open = false }, onSelected)
     }
 }
 
@@ -179,7 +67,7 @@ internal fun PersistedDecimalField(
     minimum: Double,
     maximum: Double,
     onValidValue: (Double) -> Unit,
-    modifier: Modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
+    modifier: Modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
 ) {
     var draft by remember(stableKey) { mutableStateOf("") }
     var editing by remember(stableKey) { mutableStateOf(false) }
@@ -192,6 +80,7 @@ internal fun PersistedDecimalField(
         }
     }
     OutlinedTextField(
+        shape = SettingsRowShape,
         value = if (editing) draft else formatted,
         onValueChange = { next ->
             draft = next
@@ -199,20 +88,14 @@ internal fun PersistedDecimalField(
             invalid = parsed == null || !parsed.isFinite() || parsed < minimum || parsed > maximum
             if (!invalid) onValidValue(parsed!!)
         },
-        label = { Text(label, color = Color.Gray) },
+        label = { Text(label) },
         supportingText = if (invalid) {
             { Text("Enter a finite value from ${formatExact(minimum)} to ${formatExact(maximum)}", color = Color(0xFFFF7777)) }
         } else null,
         isError = invalid,
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            focusedBorderColor = AccentPistachio,
-            unfocusedBorderColor = Color.DarkGray,
-            errorBorderColor = Color(0xFFFF7777)
-        ),
+        colors = settingsFieldColors(),
         modifier = modifier.onFocusChanged { state ->
             if (state.isFocused && !editing) draft = formatted
             editing = state.isFocused
@@ -299,8 +182,6 @@ internal fun enumerateRawStreamsForLens(context: Context, lensId: String): List<
     }
     return result
 }
-
-
 
 internal data class CameraStreamCodeOption(
     val formatCode: Int,

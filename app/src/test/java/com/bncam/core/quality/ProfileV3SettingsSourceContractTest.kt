@@ -70,7 +70,7 @@ class ProfileV3SettingsSourceContractTest {
 
     @Test
     fun longChoiceDialogsStillScroll() {
-        val components = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/TuningScreenComponents.kt")
+        val components = source("src/main/java/com/bncam/ui/screens/settings/SettingsLayout.kt")
         assertTrue(components.contains(".heightIn(max = 420.dp)"))
         assertTrue(components.contains(".verticalScroll(rememberScrollState())"))
     }

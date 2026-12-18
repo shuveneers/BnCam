@@ -4,8 +4,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -19,9 +19,10 @@ import com.bncam.data.settings.LensBlackLevelControlSettings
 import com.bncam.data.settings.sanitizeBlackLevelDynamicStrength
 import com.bncam.ui.components.SettingSliderRow
 import com.bncam.ui.screens.settings.SettingsCard
+import com.bncam.ui.screens.settings.SettingsTopicScaffold
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 @Composable
 fun BlackLevelSettingsScreen(lensId: String, onNavigateBack: () -> Unit) {
@@ -135,7 +136,7 @@ fun BlackLevelSettingsScreen(lensId: String, onNavigateBack: () -> Unit) {
                         text = cfa.rejectionReason + ". Manual values are not silently remapped to RGGB.",
                         color = Color(0xFFFFA0A0),
                         fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                        modifier = Modifier.padding(vertical = 12.dp)
                     )
                 }
             }

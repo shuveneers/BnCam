@@ -4,26 +4,18 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.bncam.BuildConfig
 import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.data.profile.BncProfileCodec
 import com.bncam.data.profile.BncProfileDeviceCapabilities
 import com.bncam.data.settings.SettingsRepository
+import com.bncam.ui.components.AccentPistachio
 import com.bncam.ui.components.SettingValueRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,123 +73,91 @@ fun ConfigScreen(
         }
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .systemBarsPadding()
-    ) {
-        Icon(
-            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-            contentDescription = "Back",
-            tint = Color.White,
-            modifier = Modifier
-                .padding(16.dp)
-                .clickable(enabled = !busy) { onNavigateBack() }
-        )
-
-        Text(
-            text = "Config library",
-            color = Color.White,
-            fontWeight = FontWeight.Light,
-            fontSize = 48.sp,
-            letterSpacing = (-1).sp,
-            modifier = Modifier.padding(horizontal = 24.dp).padding(bottom = 16.dp)
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            SettingsCard(title = "Profile transfer") {
-                SettingValueRow(
-                    title = "Export active profile",
-                    description = "Exports $activeProfileName with every portable Profile Setting. Sensor calibration and black levels remain lens-owned.",
-                    value = if (busy) "Busy" else "Save .bnc",
-                    onClick = {
-                        if (!busy) {
-                            scope.launch {
-                                busy = true
-                                runCatching {
-                                    val sourceCapabilities = withContext(Dispatchers.IO) {
-                                        BncProfileDeviceCapabilities.inspect(context, activeLensId)
-                                    }
-                                    repo.exportProfileBnc(
-                                        profileId = activeProfileId,
-                                        sourceStableLensKey = activeLensId,
-                                        defaultProfileName = activeProfileName,
-                                        bncamVersion = BuildConfig.VERSION_NAME,
-                                        specs = specs,
-                                        sourceFrameSources = sourceCapabilities.supportedFrameSources
-                                    )
-                                }.onSuccess { result ->
-                                    pendingExportBnc = result.contents
-                                    exportLauncher.launch(result.suggestedFileName)
-                                }.onFailure { error ->
-                                    Toast.makeText(context, "Export failed: ${error.message}", Toast.LENGTH_LONG).show()
+    SettingsTopicScaffold("Config library", onNavigateBack, backEnabled = !busy) {
+        SettingsCard("Profile transfer") {
+            SettingValueRow(
+                title = "Export active profile",
+                description = "Exports $activeProfileName with every portable Profile Setting. Sensor calibration and black levels remain lens-owned.",
+                value = if (busy) "Busy" else "Save .bnc",
+                onClick = {
+                    if (!busy) {
+                        scope.launch {
+                            busy = true
+                            runCatching {
+                                val sourceCapabilities = withContext(Dispatchers.IO) {
+                                    BncProfileDeviceCapabilities.inspect(context, activeLensId)
                                 }
-                                busy = false
-                            }
-                        }
-                    }
-                )
-
-                SettingValueRow(
-                    title = "Import into active profile",
-                    description = "Loads a BnCam .bnc into $activeProfileName. Older BnCam profile JSON is accepted and migrated for backwards compatibility.",
-                    value = if (busy) "Busy" else "Load .bnc",
-                    onClick = {
-                        if (!busy) {
-                            importLauncher.launch(
-                                arrayOf(
-                                    BncProfileCodec.MIME_TYPE,
-                                    "application/json",
-                                    "text/json",
-                                    "text/*",
-                                    "application/octet-stream"
+                                repo.exportProfileBnc(
+                                    profileId = activeProfileId,
+                                    sourceStableLensKey = activeLensId,
+                                    defaultProfileName = activeProfileName,
+                                    bncamVersion = BuildConfig.VERSION_NAME,
+                                    specs = specs,
+                                    sourceFrameSources = sourceCapabilities.supportedFrameSources
                                 )
-                            )
+                            }.onSuccess { result ->
+                                pendingExportBnc = result.contents
+                                exportLauncher.launch(result.suggestedFileName)
+                            }.onFailure { error ->
+                                Toast.makeText(context, "Export failed: ${error.message}", Toast.LENGTH_LONG).show()
+                            }
+                            busy = false
                         }
                     }
-                )
-            }
+                }
+            )
 
-            SettingsCard(title = "Scope") {
-                SettingValueRow(
-                    title = "Active profile",
-                    description = activeProfileId,
-                    value = activeProfileName,
-                    onClick = {}
-                )
-                SettingValueRow(
-                    title = "Saved content",
-                    description = "Profile UUID/name, capture mode, preferred frame source, curves, color, sharpness, Neural Denoise, JPEG, frame-selection and multi-frame settings. AWB is owned by Lens ID hardware calibration.",
-                    value = ".bnc",
-                    onClick = {}
-                )
-                SettingValueRow(
-                    title = "Target ownership",
-                    description = "Import changes only the selected profile. The target lens keeps its own black levels, sensor calibration and physical hardware properties.",
-                    value = "Portable",
-                    onClick = {}
-                )
-                SettingValueRow(
-                    title = "Configured slots",
-                    description = "Profile transfer is intentionally one profile per .bnc file; choose another profile slot before importing there.",
-                    value = activeProfileCount.coerceIn(1, 12).toString(),
-                    onClick = {}
-                )
-            }
+            SettingValueRow(
+                title = "Import into active profile",
+                description = "Loads a BnCam .bnc into $activeProfileName. Older BnCam profile JSON is accepted and migrated for backwards compatibility.",
+                value = if (busy) "Busy" else "Load .bnc",
+                onClick = {
+                    if (!busy) {
+                        importLauncher.launch(
+                            arrayOf(
+                                BncProfileCodec.MIME_TYPE,
+                                "application/json",
+                                "text/json",
+                                "text/*",
+                                "application/octet-stream"
+                            )
+                        )
+                    }
+                }
+            )
+        }
+
+        SettingsCard("Scope", "Review the active profile and what the transfer includes.") {
+            SettingValueRow(
+                title = "Active profile",
+                description = activeProfileId,
+                value = activeProfileName,
+                onClick = null
+            )
+            SettingValueRow(
+                title = "Saved content",
+                description = "Profile UUID/name, capture mode, preferred frame source, curves, color, sharpness, Neural Denoise, JPEG, frame-selection and multi-frame settings. AWB is owned by Lens ID hardware calibration.",
+                value = ".bnc",
+                onClick = null
+            )
+            SettingValueRow(
+                title = "Target ownership",
+                description = "Import changes only the selected profile. The target lens keeps its own black levels, sensor calibration and physical hardware properties.",
+                value = "Portable",
+                onClick = null
+            )
+            SettingValueRow(
+                title = "Configured slots",
+                description = "Profile transfer is intentionally one profile per .bnc file; choose another profile slot before importing there.",
+                value = activeProfileCount.coerceIn(1, 12).toString(),
+                onClick = null
+            )
         }
     }
 
     showImportConfirm?.let { uri ->
-        AlertDialog(
+        SettingsDialog(
             onDismissRequest = { if (!busy) showImportConfirm = null },
-            containerColor = Color(0xFF1E1E1E),
             title = { Text("Import profile?", color = Color.White) },
             text = {
                 Text(
