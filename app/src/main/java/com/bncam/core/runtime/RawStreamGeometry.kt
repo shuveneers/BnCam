@@ -96,7 +96,9 @@ data class PreviewRawGeometry(
     val displayRotation: Int,
     val previewOutputWidth: Int,
     val previewOutputHeight: Int,
-    val previewAspectRatio: Float
+    val previewAspectRatio: Float,
+    val maxWidth: Int = RawPreviewResolutionPolicy.QUALITY_MAX_WIDTH,
+    val maxHeight: Int = RawPreviewResolutionPolicy.QUALITY_MAX_HEIGHT
 ) {
     companion object {
         fun create(
@@ -106,22 +108,19 @@ data class PreviewRawGeometry(
             targetPreviewMaxHeight: Int = RawPreviewResolutionPolicy.QUALITY_MAX_HEIGHT
         ): PreviewRawGeometry {
             val aspect = captureGeometry.captureAspectRatio
-            val targetW: Int
-            val targetH: Int
-            if (aspect >= 1.0f) {
-                targetW = targetPreviewMaxWidth
-                targetH = (targetPreviewMaxWidth / aspect).toInt().coerceAtLeast(2) and 0xFFFE
-            } else {
-                targetH = targetPreviewMaxHeight
-                targetW = (targetPreviewMaxHeight * aspect).toInt().coerceAtLeast(2) and 0xFFFE
-            }
+            val w=captureGeometry.cropWidth.coerceAtLeast(2)
+            val h=captureGeometry.cropHeight.coerceAtLeast(2)
+            val d=1+maxOf((w-1)/targetPreviewMaxWidth.coerceAtLeast(1),
+                (h-1)/targetPreviewMaxHeight.coerceAtLeast(1))
+            val targetW=((w/d) and -2).coerceAtLeast(2)
+            val targetH=((h/d) and -2).coerceAtLeast(2)
 
             return PreviewRawGeometry(
                 captureGeometry = captureGeometry,
                 displayRotation = displayRotation,
                 previewOutputWidth = targetW,
                 previewOutputHeight = targetH,
-                previewAspectRatio = aspect
+                previewAspectRatio = aspect, maxWidth = targetPreviewMaxWidth, maxHeight = targetPreviewMaxHeight
             )
         }
     }
@@ -174,8 +173,8 @@ data class RawStreamGeometry(
         val updatedPreview = PreviewRawGeometry.create(
             captureGeometry = updatedCapture,
             displayRotation = previewGeometry.displayRotation,
-            targetPreviewMaxWidth = RawPreviewResolutionPolicy.QUALITY_MAX_WIDTH,
-            targetPreviewMaxHeight = RawPreviewResolutionPolicy.QUALITY_MAX_HEIGHT
+            targetPreviewMaxWidth = previewGeometry.maxWidth,
+            targetPreviewMaxHeight = previewGeometry.maxHeight
         )
         return RawStreamGeometry(updatedCapture, updatedPreview)
     }

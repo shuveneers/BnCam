@@ -25,8 +25,7 @@ namespace {
 
 // Kotlin owns the product RAW-preview resolution. Native keeps only a higher hard safety
 // ceiling so a stale or malformed caller can never request an unbounded preview allocation.
-constexpr int PREVIEW_HARD_MAX_WIDTH = 2048;
-constexpr int PREVIEW_HARD_MAX_HEIGHT = 1536;
+
 constexpr int RAW10_FORMAT = 37;
 constexpr int RAW_SENSOR_FORMAT = 32;
 
@@ -371,6 +370,15 @@ RawPreviewResult renderRawPreviewRgba(
             ? parameters.sourceWidth : static_cast<int>(inputDesc.width);
     const int fullHeight = parameters.sourceHeight > 0
             ? parameters.sourceHeight : static_cast<int>(inputDesc.height);
+    if (fullWidth != static_cast<int>(inputDesc.width) || fullHeight != static_cast<int>(inputDesc.height) ||
+        parameters.sourceCropLeft < 0 || parameters.sourceCropTop < 0 ||
+        parameters.sourceCropWidth < 0 || parameters.sourceCropHeight < 0 ||
+        parameters.sourceCropLeft > fullWidth - 2 || parameters.sourceCropTop > fullHeight - 2 ||
+        parameters.sourceCropWidth > fullWidth - parameters.sourceCropLeft ||
+        parameters.sourceCropHeight > fullHeight - parameters.sourceCropTop) {
+        logPreviewFailure("raw_source_geometry_mismatch");
+        return result;
+    }
     int sourceRowStrideBytes = parameters.sourceRowStrideBytes;
     if (sourceRowStrideBytes <= 0) {
         if (inputDesc.stride > 0) {
@@ -393,8 +401,8 @@ RawPreviewResult renderRawPreviewRgba(
         return result;
     }
 
-    const int boundedMaxWidth = std::clamp(parameters.maxWidth, 64, PREVIEW_HARD_MAX_WIDTH);
-    const int boundedMaxHeight = std::clamp(parameters.maxHeight, 64, PREVIEW_HARD_MAX_HEIGHT);
+    const int boundedMaxWidth = std::clamp(parameters.maxWidth, 2, fullWidth);
+    const int boundedMaxHeight = std::clamp(parameters.maxHeight, 2, fullHeight);
     int cropLeft = std::clamp(parameters.sourceCropLeft, 0, std::max(0, fullWidth - 2));
     int cropTop = std::clamp(parameters.sourceCropTop, 0, std::max(0, fullHeight - 2));
     int cropWidth = parameters.sourceCropWidth > 0
@@ -461,10 +469,13 @@ RawPreviewResult renderRawPreviewRgba(
     const float safeGreenOdd = std::max(1.0e-4f, parameters.quality.wbGreenOdd);
     const float previewGreen = std::max(1.0e-4f, 0.5f * (safeGreenEven + safeGreenOdd));
     previewRequest.greenEvenOddRatio = std::clamp(safeGreenEven / safeGreenOdd, 0.50f, 2.0f);
+    previewRequest.postRawGain = std::clamp(parameters.quality.exposureGain, 1.f, 8.f);
+    // Exact Camera2 pairs retain their common WB scale in IspCore as well.
+    const float wbScale = parameters.preserveExactWb ? 1.f : previewGreen;
     previewRequest.wbRgb = {
-            parameters.quality.wbRed / previewGreen,
-            1.0f,
-            parameters.quality.wbBlue / previewGreen};
+            parameters.quality.wbRed / wbScale,
+            previewGreen / wbScale,
+            parameters.quality.wbBlue / wbScale};
 
     // RAW preview consumes the same physical DNG camera characterization as capture. Resolve the
     // registered profile against the unmodified effective Camera2 CCM + current physical WB, then
@@ -682,7 +693,8 @@ RawPreviewResult renderRawPreviewRgba(
         result.queueSubmitCallMicroseconds = static_cast<int>(std::lround(previewGpu.queueSubmitCallMs * 1000.0f));
         result.fenceWaitMicroseconds = static_cast<int>(std::lround(previewGpu.fenceWaitMs * 1000.0f));
 
-        if (!previewGpu.gpuResidentOutputUsed && outputRgba != nullptr) {
+        if (!previewGpu.gpuResidentOutputUsed && outputRgba != nullptr &&
+            outputCapacityBytes >= requiredPreviewBytes) {
             int minimum = 255;
             int maximum = 0;
             std::uint64_t sum = 0u;

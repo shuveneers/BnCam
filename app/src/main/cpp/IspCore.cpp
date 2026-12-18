@@ -4853,6 +4853,20 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const auto& sensor=workingRaw.info;
     const auto planeMap=bncam::raw::mosaicToCanonicalPlaneMap(sensor.effectiveCfaPattern);
     auto& localCalibration=workingMeta.calibration;
+    static bncam::raw::RecentRefinement recent;
+    const bool calibrated=meta.refinementSource=="SYSTEM" || meta.refinementSource=="MANUAL" ||
+                          meta.refinementSource=="PRESET";
+    std::ostringstream identity;
+    if(!meta.refinementSensor.empty() && meta.refinementSensor!="unknown" &&
+       meta.refinementSource=="OEM" && meta.captureSensitivityIso>0 && meta.refinementTimestamp>0){
+        identity << std::setprecision(17) << meta.refinementSensor << ':' << localCalibration.lensId
+                 << ':' << meta.isRaw10 << ':' << rawWidth << ':' << rawHeight << ':' << meta.captureSensitivityIso
+                 << ':' << sensor.masterStorageScale << ':' << sensor.effectiveWhiteLevelInMasterUnits
+                 << ':' << sensor.effectiveCfaPattern << ':' << meta.requestedDemosaicMode;
+        for(int i=0;i<4;i++) identity << ':' << localCalibration.effectiveS[i] << ':'
+            << localCalibration.effectiveO[i] << ':' << sensor.effectiveBlackLevelPatternInMasterUnits[i];
+    }
+    const auto historyKey=identity.str();
     if(meta.singleShotRaw && localCalibration.physicalNoiseModelAvailable() &&
        localCalibration.physicalFusionVarianceScale==1.f && localCalibration.fusionGrid.empty() &&
        localCalibration.spectraProcessingMode==0 && sensor.masterStorageScale>0 &&
@@ -4871,6 +4885,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     return residentEntry ? residentInput->sampleView.sample(x,y)
                                          : workingRaw.mosaic.at<float>(y,x);
                 });
+            recent.resolve(ch,estimate,historyKey,meta.refinementTimestamp,calibrated);
             if(estimate.confidence>0){
                 localCalibration.effectiveS[ch]*=estimate.shot;
                 localCalibration.effectiveO[ch]=std::max(floorVariance,
@@ -4880,7 +4895,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     }
     const float refinementMs=elapsedMs(spectraProcessingStart);
     std::ostringstream refinementLog;
-    refinementLog << "; rawRefineMs=" << refinementMs << "; mosaicToRGrGbB=";
+    refinementLog << "; originalNoiseSource=" << meta.refinementSource << "; rawRefineMs=" << refinementMs << "; mosaicToRGrGbB=";
     for(int plane:planeMap)refinementLog << plane;
     for(int ch=0;ch<4;++ch){
         const auto& r=refinement[ch];
@@ -4888,7 +4903,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << ",residualSigma=" << r.observedSigma << ",shotScale=" << r.shot
             << ",readScale=" << r.read << ",confidence=" << r.confidence
             << ",acceptedTiles=" << r.accepted << ",rejectedTiles=" << r.rejected
-            << ",status=" << r.status << "}";
+            << ",source=" << r.source << ",effectiveVarianceScale=" << r.effective
+            << ",fallbackAgeMs=" << r.ageMs << ",status=" << r.status << "}";
     }
     // RAW color render: normal resident success never constructs a full-frame CPU float RAW. This helper
     // is reachable only after an explicit Vulkan stage failure and uses the already-published
@@ -7899,6 +7915,20 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const float postRawGain = std::clamp(
             static_cast<float>(isoState.postRawSensitivityBoost) / 100.0f, 1.0f, 16.0f);
     const float exposureGain = postRawGain;
+    // Robust peak occupancy ignores isolated hot pixels. Require coherent slopes
+    // across three grid cells for extra gradient weight, rejecting sharp edges.
+    float rampSupport = 0.f;
+    for (int i=0; i<displayGridWidth*displayGridHeight; ++i) {
+        const float y=displayGrid[i];
+        if (!(y*exposureGain>.25f)) continue;
+        for (int step : {1,displayGridWidth}) {
+            const int pos = step==1 ? i%displayGridWidth : i/displayGridWidth;
+            if (pos==0 || pos+1>=(step==1 ? displayGridWidth : displayGridHeight)) continue;
+            rampSupport += bncam::tone::rawRampEvidence(displayGrid[i-step]*exposureGain,
+                    y*exposureGain, displayGrid[i+step]*exposureGain);
+        }
+    }
+    const float rawReserve = bncam::tone::rawSceneReserve(p99Maximum*exposureGain,sceneChromaP90,rampSupport);
     const float baselineSigma = baselinePhysicalChroma.valid()
             ? std::min(0.05f, exposureGain * std::sqrt(0.5f*(baselinePhysicalChroma.rg+baselinePhysicalChroma.bg)))
             : 0.f;
@@ -8289,6 +8319,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         // scene-linear scalar. The shader applies it after FLLF and before PBR Neutral.
         request.exposureGain = exposureGain;
         request.rawJpegBaseVibrance = neutralDefaultRaw ? -1.0f : 1.0f;
+        request.highlightReserve = neutralDefaultRaw ? rawReserve : 0.f;
         request.baselineSigma = baselineSigma;
         request.shoulderStart = 0.68f;
         request.shoulderStrength = 1.0f;
@@ -8408,7 +8439,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                             ? bncam::color::mapSceneToKhronosInput({preKhronos[0],preKhronos[1],preKhronos[2]})
                             : bncam::highlight::Rgb{preKhronos[0],preKhronos[1],preKhronos[2]};
                     const auto softPbr = neutralDefaultRaw
-                            ? bncam::tone::softHighlightTone(displayInput) : displayInput;
+                            ? bncam::tone::softHighlightTone(displayInput,rawReserve) : displayInput;
                     const cv::Vec3f pbr = neutralDefaultRaw
                             ? cv::Vec3f(softPbr.r,softPbr.g,softPbr.b)
                             : phase5PbrNeutralCpu({displayInput.r,displayInput.g,displayInput.b});
@@ -10490,8 +10521,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase9HighlightColorPolicy=PRE_WB_CONFIDENCE_POST_CCM_NEUTRAL_LUMA_MIX"
             << "; partialHighlightRadiancePolicy=" << (neutralDefaultRaw
                     ? "PRE_WB_MULTISCALE_EDGE_AWARE_CHANNEL_GRADIENT_RECONSTRUCTION" : "DISABLED")
+            << "; rawReserve=" << rawReserve << "; rampSupport=" << rampSupport
             << "; rawHighlightShoulderStart=" << (neutralDefaultRaw ? 0.60f : 0.76f)
-            << "; rawHighlightDetailShoulder=" << (neutralDefaultRaw ? "C1_SLOPE_0_12_FROM_1_1_TO_2_4" : "LEGACY")
+            << "; rawHighlightDetailShoulder=" << (neutralDefaultRaw ? "C1_LUMA_PEAK_SECANT" : "LEGACY")
             << "; phase9WbAboveUnityWithoutSensorClipPixels="
             << phase9ColorDebug.wbAboveUnityWithoutSensorClipPixels
             << "; phase9WbOverUnityPreserved=true"

@@ -8,12 +8,12 @@
 // - RAW10 + RAW_SENSOR support;
 // - CFA-preserving preview decimation;
 // - edge-aware Malvar-style demosaic;
-// - WB + CCM + automatic display exposure + profile saturation and live contrast;
+// - WB + CCM + paired DNG colour + camera post-RAW gain + live contrast;
 // - compact display/AWB statistics required by the existing Kotlin/JNI consumers;
 // - direct rgba8 storage-image output for AHardwareBuffer -> EGL presentation.
 //
 // Deliberately omitted from this live kernel: capture-grade spatial exposure solving,
-// profile HSM, multi-pass FLLF construction and capture-oriented residual analysis. Those
+// multi-pass FLLF construction and capture-oriented residual analysis. Those
 // operations made the first VkComputePipeline creation disproportionally expensive. The live
 // viewfinder keeps black/white calibration, WB/CCM and stable display mapping; capture remains
 // completely unchanged.
@@ -28,7 +28,7 @@ layout(binding = 1, rgba8) writeonly uniform image2D outputImage;
 #endif
 layout(std430, binding = 2) buffer Statistics { uint statsBuffer[]; };
 layout(std430, binding = 3) readonly buffer ToneLut { float toneLut[]; };
-// Keep descriptor ABI intact. The fast image kernel intentionally does not consume these tables.
+// The same paired DNG profile and lens grid are used by both output transports.
 layout(std430, binding = 4) buffer LocalToneBase { float localToneBase[]; };
 layout(std430, binding = 5) readonly buffer HueSatProfile { float hueSatProfile[]; };
 layout(std430, binding = 6) readonly buffer LensShadingMap { float lensMapData[]; };
@@ -63,7 +63,7 @@ layout(push_constant) uniform Params {
     float ccm6; float ccm7; float ccm8;
     float profileSaturation;
     float profileContrast;
-    float reservedColor;
+    float postRawGain;
 } pc;
 
 const uint RAW_SENSOR_FORMAT = 32u;
@@ -128,8 +128,9 @@ float focusPriority() { return float((pc.cfaAndMode >> 24u) & 0xffu) / 255.0; }
 uint sourceCropLeft() { return pc.sourceCropPacked & 0xffffu; }
 uint sourceCropTop() { return pc.sourceCropPacked >> 16u; }
 bool compactNv21Enabled() { return pc.histogramStride < 0.0; }
-uint compactNv21Width() { return (pc.previewWidth / 4u) & ~1u; }
-uint compactNv21Height() { return (pc.previewHeight / 4u) & ~1u; }
+uint analysisStep() { return max(4u,uint(abs(pc.histogramStride)) >> 1u); }
+uint compactNv21Width() { return (pc.previewWidth / analysisStep()) & ~1u; }
+uint compactNv21Height() { return (pc.previewHeight / analysisStep()) & ~1u; }
 
 uint loadByte(uint address) {
     uint word = inputWords[address >> 2u];
@@ -146,6 +147,8 @@ uint readRaw(uint x, uint y) {
         return (high << 2u) | ((packedLow >> (lane * 2u)) & 3u);
     }
     uint address = row + x * sourcePixelStride();
+    if ((address & 1u)==0u)
+        return (inputWords[address>>2u] >> ((address&2u)*8u)) & 65535u;
     return loadByte(address) | (loadByte(address + 1u) << 8u);
 }
 
@@ -177,7 +180,7 @@ float lensGain(uint sx, uint sy, uint site) {
     float v = clamp((float(sy) - lensMapData[3]) / max(1.0, lensMapData[5] - 1.0), 0.0, 1.0) * float(rows - 1u);
     uint x0 = uint(floor(u)); uint y0 = uint(floor(v));
     uint x1 = min(x0 + 1u, columns - 1u); uint y1 = min(y0 + 1u, rows - 1u);
-    uint channel = lensChannel(site, sy);
+    uint channel = lensChannel(site, sourceCropTop() + (site >> 1u));
     float g00 = safeLensGain(lensMapData[6u + (y0 * columns + x0) * 4u + channel]);
     float g10 = safeLensGain(lensMapData[6u + (y0 * columns + x1) * 4u + channel]);
     float g01 = safeLensGain(lensMapData[6u + (y1 * columns + x0) * 4u + channel]);
@@ -185,12 +188,12 @@ float lensGain(uint sx, uint sy, uint site) {
     return safeLensGain(mix(mix(g00, g10, fract(u)), mix(g01, g11, fract(u)), fract(v)));
 }
 
-int mirrorCoord(int p, int extent) {
-    if (extent <= 1) return 0;
-    int period = 2 * (extent - 1);
-    int q = p % period;
-    if (q < 0) q += period;
-    return q < extent ? q : period - q;
+// Replicate the closest real sample on the same CFA plane. Reflecting
+// a two-pixel radius at a border creates a false edge on the missing side.
+int phaseCoord(int p, int extent) {
+    if (p<0) return p&1;
+    if (p>=extent) return extent-2+(p&1);
+    return p;
 }
 
 bool isGreenSite(uint pattern, uint localX, uint localY) {
@@ -201,40 +204,58 @@ bool isGreenSite(uint pattern, uint localX, uint localY) {
     return xm == ym;                          // GRBG / GBRG
 }
 
-float rawNormalizedLocal(int localX, int localY) {
-    int lx = clamp(localX, 0, int(max(2u, pc.previewWidth * max(1u, pc.cfaCellDecimation))) - 1);
-    int ly = clamp(localY, 0, int(max(2u, pc.previewHeight * max(1u, pc.cfaCellDecimation))) - 1);
-    uint sx = min(pc.sourceWidth - 1u, sourceCropLeft() + uint(lx));
-    uint sy = min(pc.sourceHeight - 1u, sourceCropTop() + uint(ly));
-    uint site = ((uint(ly) & 1u) << 1u) | (uint(lx) & 1u);
-    float black = clamp(siteBlack(site), 0.0, max(0.0, pc.whiteLevel - 1.0));
-    float normalized = clamp((float(readRaw(sx, sy)) - black) /
-            max(1.0, pc.whiteLevel - black), 0.0, 1.0);
-    if (isGreenSite(cfaPattern(), uint(lx), uint(ly))) {
-        normalized = clamp(normalized * greenRowCalibrationScale(uint(ly)), 0.0, 1.0);
-    }
-    return normalized;
+// All taps of a reduced sample have identical CFA phase, row parity,
+// black offset and calibration. Compute their transform once per site.
+float rawTap(int x,int y,float black,float scale,float cap) {
+    return clamp((float(readRaw(uint(x),uint(y)))-black)*scale,0.0,cap);
 }
 
 float normalizedAtUncached(int previewX, int previewY) {
-    uint x = uint(mirrorCoord(previewX, int(pc.previewWidth)));
-    uint y = uint(mirrorCoord(previewY, int(pc.previewHeight)));
+    uint x = uint(phaseCoord(previewX, int(pc.previewWidth)));
+    uint y = uint(phaseCoord(previewY, int(pc.previewHeight)));
     uint d = max(1u, pc.cfaCellDecimation);
     int baseX = int((x >> 1u) * 2u * d + (x & 1u));
     int baseY = int((y >> 1u) * 2u * d + (y & 1u));
-    float sampleValue;
-    // RAW zero-denoise preview contract: decimation is point-sampled on the same CFA site.
-    // Do not prefilter or average neighbouring sensels here; aliasing is preferable to silently
-    // destroying sensor grain/detail while the denoise baseline is being rebuilt from zero.
-    sampleValue = rawNormalizedLocal(baseX, baseY);
+    if (d==1u) {
+        uint sx=x+sourceCropLeft(), sy=y+sourceCropTop();
+        uint site=((y & 1u)<<1u)|(x & 1u);
+        float black=clamp(siteBlack(site),0.0,max(0.0,pc.whiteLevel-1.0));
+        float value=clamp((float(readRaw(sx,sy))-black)/max(1.0,pc.whiteLevel-black),0.0,1.0);
+        if(isGreenSite(cfaPattern(),x,y)) value=min(1.0,value*greenRowCalibrationScale(sy));
+        return value*lensGain(sx,sy,site);
+    }
+    // A reduced pixel represents the centre of its own d-by-d footprint.
+    // Mirror the same-phase taps for odd sites. For d=3 the four CFA sites
+    // are centred at (1,1), (4,1), (1,4), (4,4), not at (2,2)..(3,3).
+    // At 4x the outer 4-pixel span skips the middle of the
+    // footprint. Use the two in-footprint sites centred at 1.5/5.5.
+    int span = d==4u ? 2 : 2*int(d/2u);
+    int dx = (x&1u)==0u ? span : -span;
+    int dy = (y&1u)==0u ? span : -span;
+    if ((x&1u)!=0u) baseX += 2*int(d-1u);
+    if ((y&1u)!=0u) baseY += 2*int(d-1u);
+    uint site=((y & 1u)<<1u)|(x & 1u);
+    float black=clamp(siteBlack(site),0.0,max(0.0,pc.whiteLevel-1.0));
+    float scale=1.0/max(1.0,pc.whiteLevel-black);
+    float greenScale=isGreenSite(cfaPattern(),x,y) ? greenRowCalibrationScale(sourceCropTop()+y) : 1.0;
+    scale*=greenScale;
+    // Above-white samples clip before green calibration, just as on capture.
+    float cap=min(1.0,greenScale);
+    baseX+=int(sourceCropLeft());
+    baseY+=int(sourceCropTop());
+    float sampleValue=rawTap(baseX,baseY,black,scale,cap);
+    if (d>1u) {
+        float w=float(d-1u)/(2.0*float(span));
+        sampleValue=mix(mix(sampleValue,rawTap(baseX+dx,baseY,black,scale,cap),w),
+            mix(rawTap(baseX,baseY+dy,black,scale,cap),rawTap(baseX+dx,baseY+dy,black,scale,cap),w),w);
+    }
     // The map is low frequency. Correct the CFA-preserving decimated sample once, before
     // demosaic, rather than expanding four bilinear map fetches into every 5-tap RAW read.
-    uint localX = uint(clamp(baseX, 0, int(pc.sourceWidth) - 1));
-    uint localY = uint(clamp(baseY, 0, int(pc.sourceHeight) - 1));
+    uint localX = x*d + (d-1u)/2u;
+    uint localY = y*d + (d-1u)/2u;
     uint sx = min(pc.sourceWidth - 1u, sourceCropLeft() + localX);
     uint sy = min(pc.sourceHeight - 1u, sourceCropTop() + localY);
-    uint site = ((y & 1u) << 1u) | (x & 1u);
-    return clamp(sampleValue * lensGain(sx, sy, site), 0.0, 1.0);
+    return sampleValue * lensGain(sx, sy, site);
 }
 
 void prepareRenderBayerTile() {
@@ -252,17 +273,24 @@ void prepareRenderBayerTile() {
     barrier();
 }
 
-float normalizedAt(int previewX, int previewY) {
-    if (dispatchMode() == 2u) {
-        int originX = int(gl_WorkGroupID.x * gl_WorkGroupSize.x) - RENDER_TILE_HALO;
-        int originY = int(gl_WorkGroupID.y * gl_WorkGroupSize.y) - RENDER_TILE_HALO;
-        int tileX = previewX - originX;
-        int tileY = previewY - originY;
-        if (tileX >= 0 && tileX < RENDER_TILE_WIDTH && tileY >= 0 && tileY < RENDER_TILE_WIDTH) {
-            return renderBayerTile[tileY * RENDER_TILE_WIDTH + tileX];
-        }
+// Statistics dispatches sample isolated points. Gather their neighbourhood
+// once so lens correction and RAW unpack are not repeated for each stencil.
+// The full display pass always reads from the shared 20x20 workgroup tile.
+float observerSamples[25];
+ivec2 observerOrigin;
+void prepareObserver(int x,int y,int radius) {
+    observerOrigin=ivec2(x,y)-ivec2(2);
+    for(int j=-radius;j<=radius;++j) for(int i=-radius;i<=radius;++i)
+        observerSamples[(j+2)*5+(i+2)]=normalizedAtUncached(x+i,y+j);
+}
+float normalizedAt(bool render,int previewX, int previewY) {
+    if (render) {
+        ivec2 origin=ivec2(gl_WorkGroupID.xy*gl_WorkGroupSize.xy)-ivec2(RENDER_TILE_HALO);
+        ivec2 at=ivec2(previewX,previewY)-origin;
+        return renderBayerTile[at.y*RENDER_TILE_WIDTH+at.x];
     }
-    return normalizedAtUncached(previewX, previewY);
+    ivec2 offset=ivec2(previewX,previewY)-observerOrigin;
+    return observerSamples[offset.y*5+offset.x];
 }
 
 uint cfaColorAt(int x, int y) {
@@ -275,76 +303,197 @@ uint cfaColorAt(int x, int y) {
     return ym == 0 ? (xm == 0 ? 2u : 1u) : (xm == 0 ? 1u : 0u);              // BGGR
 }
 
-vec3 demosaicAt(int x, int y) {
+vec3 demosaicAt(int x, int y, bool render) {
     uint color = cfaColorAt(x, y);
-    float c = normalizedAt(x, y);
-    float n1 = normalizedAt(x, y - 1);
-    float s1 = normalizedAt(x, y + 1);
-    float w1 = normalizedAt(x - 1, y);
-    float e1 = normalizedAt(x + 1, y);
-    float n2 = normalizedAt(x, y - 2);
-    float s2 = normalizedAt(x, y + 2);
-    float w2 = normalizedAt(x - 2, y);
-    float e2 = normalizedAt(x + 2, y);
-    float nw = normalizedAt(x - 1, y - 1);
-    float ne = normalizedAt(x + 1, y - 1);
-    float sw = normalizedAt(x - 1, y + 1);
-    float se = normalizedAt(x + 1, y + 1);
+    float c = normalizedAt(render,x, y);
+    float n1 = normalizedAt(render,x, y - 1);
+    float s1 = normalizedAt(render,x, y + 1);
+    float w1 = normalizedAt(render,x - 1, y);
+    float e1 = normalizedAt(render,x + 1, y);
+    float n2 = normalizedAt(render,x, y - 2);
+    float s2 = normalizedAt(render,x, y + 2);
+    float w2 = normalizedAt(render,x - 2, y);
+    float e2 = normalizedAt(render,x + 2, y);
+    float nw = normalizedAt(render,x - 1, y - 1);
+    float ne = normalizedAt(render,x + 1, y - 1);
+    float sw = normalizedAt(render,x - 1, y + 1);
+    float se = normalizedAt(render,x + 1, y + 1);
 
+    // Estimate direction from both slopes and same-phase curvature. A
+    // stripe crest has zero first derivative even across the stripe.
+    vec2 neg = abs(vec2(w2,n2) - c);
+    vec2 pos = abs(vec2(e2,s2) - c);
+    vec2 cost = abs(vec2(w1-e1,n1-s1)) + 0.5*(neg+pos);
+    float alongY = (cost.x+0.0025)/(cost.x+cost.y+0.005);
+    float confidence = smoothstep(0.25,0.85,abs(2.0*alongY-1.0));
+    vec2 pair = vec2(w1+e1,n1+s1)*0.5;
+    float crossMean = (nw+ne+sw+se)*0.25;
+    vec2 curvature = vec2(c)-0.5*vec2(w2+e2,n2+s2);
     float r, g, b;
-    if (color == 0u) {
-        r = c;
-        g = 0.25 * (n1 + s1 + w1 + e1) + 0.5 * c - 0.125 * (n2 + s2 + w2 + e2);
-        b = 0.25 * (nw + ne + sw + se) + 0.75 * c - 0.15 * (n2 + s2 + w2 + e2);
-    } else if (color == 2u) {
-        b = c;
-        g = 0.25 * (n1 + s1 + w1 + e1) + 0.5 * c - 0.125 * (n2 + s2 + w2 + e2);
-        r = 0.25 * (nw + ne + sw + se) + 0.75 * c - 0.15 * (n2 + s2 + w2 + e2);
+    if (color==1u) {
+        // For a one-dimensional texture the diagonal greens measure the
+        // signal at the same offset as the missing colour. Interpolate
+        // colour differences there, leaving the central green untouched.
+        vec2 chroma = mix(0.25*curvature,vec2(c-crossMean)*step(vec2(0.5),vec2(alongY,1.0-alongY)),confidence);
+        vec2 rb = pair+chroma;
+        bool redX = cfaColorAt(x-1,y)==0u;
+        r=redX ? rb.x : rb.y;
+        g=c;
+        b=redX ? rb.y : rb.x;
     } else {
-        g = c;
-        bool horizontalRed = cfaColorAt(x - 1, y) == 0u || cfaColorAt(x + 1, y) == 0u;
-        if (horizontalRed) {
-            r = 0.5 * (w1 + e1) + 0.25 * c - 0.125 * (w2 + e2);
-            b = 0.5 * (n1 + s1) + 0.25 * c - 0.125 * (n2 + s2);
-        } else {
-            r = 0.5 * (n1 + s1) + 0.25 * c - 0.125 * (n2 + s2);
-            b = 0.5 * (w1 + e1) + 0.25 * c - 0.125 * (w2 + e2);
-        }
+        float directional=mix(pair.x,pair.y,alongY);
+        float malvar=0.5*(pair.x+pair.y)+0.25*(curvature.x+curvature.y);
+        g=mix(malvar,directional,0.3+0.7*confidence);
+        float across=mix(pair.y,pair.x,alongY);
+        float opposite=crossMean+mix(0.375*(curvature.x+curvature.y),g-across,confidence);
+        r=color==0u ? c : opposite;
+        b=color==0u ? opposite : c;
     }
 
-    // Strongly suppress Malvar zippering only where the directional green estimate disagrees.
-    if (color != 1u) {
-        float hg = abs(w1 - e1) + 0.25 * abs(w2 - e2);
-        float vg = abs(n1 - s1) + 0.25 * abs(n2 - s2);
-        float hw = 1.0 / (0.0025 + hg);
-        float vw = 1.0 / (0.0025 + vg);
-        float directional = (0.5 * (w1 + e1) * hw + 0.5 * (n1 + s1) * vw) / max(1.0e-6, hw + vw);
-        float a = smoothstep(0.004, 0.030, abs(g - directional));
-        g = mix(g, directional, mix(0.55, 0.88, a));
+    // One-sided steps do not support cross-edge interpolation.
+    vec2 stepContrast = max(neg,pos) - 2.0*min(neg,pos);
+    float threshold = 0.012 + 0.025*c;
+    if (max(stepContrast.x,stepContrast.y)>threshold) {
+        vec2 authority = smoothstep(vec2(threshold),vec2(4.0*threshold),stepContrast);
+        vec2 side = 0.5 + 0.5*sign(neg-pos)*authority;
+        float horizontal = mix(w1,e1,side.x);
+        float vertical = mix(n1,s1,side.y);
+        if (color == 1u) {
+            bool horizontalRed = cfaColorAt(x-1,y)==0u;
+            r = mix(r,horizontalRed ? horizontal : vertical,horizontalRed ? authority.x : authority.y);
+            b = mix(b,horizontalRed ? vertical : horizontal,horizontalRed ? authority.y : authority.x);
+        } else {
+            float strength = max(authority.x,authority.y);
+            float across = mix(mix(nw,ne,side.x),mix(sw,se,side.x),side.y);
+            if (color==0u) b=mix(b,across,strength);
+            else r=mix(r,across,strength);
+            g=mix(g,mix(horizontal,vertical,0.5+0.5*(authority.x-authority.y)),strength);
+        }
+    }
+    // Estimate fractional coverage of a diagonal in the measured plane.
+    // Sample all other colours along that same direction, so a red-to-blue
+    // edge can have opposite signs in the two channels.
+    float diagonal = min(abs(w2-e2),abs(n2-s2));
+    if (diagonal>2.0*threshold) {
+        int dx = e2>w2 ? 1 : -1;
+        int dy = s2>n2 ? 1 : -1;
+        float low=normalizedAt(render,x-2*dx,y-2*dy);
+        float high=normalizedAt(render,x+2*dx,y+2*dy);
+        float mismatch=max(abs(w2-e2),abs(n2-s2))-diagonal;
+        float weight=smoothstep(2.0*threshold,6.0*threshold,min(diagonal,high-low));
+        weight*=1.0-smoothstep(0.25,0.70,mismatch/max(high-low,threshold));
+        float coverage=clamp((c-low)/max(high-low,threshold),0.0,1.0);
+        float h=mix(normalizedAt(render,x-dx,y-2*dy),normalizedAt(render,x+dx,y+2*dy),coverage);
+        float v=mix(normalizedAt(render,x-2*dx,y-dy),normalizedAt(render,x+2*dx,y+dy),coverage);
+        if (color==1u) {
+            bool redX=cfaColorAt(x-1,y)==0u;
+            r=mix(r,redX?h:v,weight);
+            b=mix(b,redX?v:h,weight);
+        } else {
+            float opposite=mix(normalizedAt(render,x-dx,y-dy),normalizedAt(render,x+dx,y+dy),coverage);
+            if(color==0u) b=mix(b,opposite,weight);
+            else r=mix(r,opposite,weight);
+            g=mix(g,(h+v)*0.5,weight);
+        }
+    }
+    // Check strong steps, including corners that reach just one of the
+    // four CFA phases after even-sized decimation.
+    bool border=x<2 || y<2 || x+2>=int(pc.previewWidth) || y+2>=int(pc.previewHeight);
+    float corner=max(max(nw,ne),max(sw,se))-min(min(nw,ne),min(sw,se));
+    float stepSize=max(max(neg.x,pos.x),max(neg.y,pos.y));
+    bool mixedPhase=(pc.cfaCellDecimation&1u)==0u && (diagonal>threshold || corner>threshold);
+    if ((border || mixedPhase) && max(stepSize,corner)>threshold) {
+        // Reduce the four phase ranges in parallel. Each vector holds
+        // centre, horizontal, vertical and diagonal phase, respectively.
+        // Reuse the 13 taps already gathered by the demosaic.
+        vec4 a0=vec4(w2,w1,n1,nw), a1=vec4(e2,e1,s1,ne);
+        vec4 a2=vec4(n2,normalizedAt(render,x-1,y-2),normalizedAt(render,x-2,y-1),sw);
+        vec4 a3=vec4(s2,normalizedAt(render,x+1,y+2),normalizedAt(render,x+2,y+1),se);
+        vec3 a4=vec3(normalizedAt(render,x-2,y-2),normalizedAt(render,x+1,y-2),normalizedAt(render,x+2,y-1));
+        vec3 a5=vec3(normalizedAt(render,x+2,y+2),normalizedAt(render,x-1,y+2),normalizedAt(render,x-2,y+1));
+        vec3 outer=vec3(c,normalizedAt(render,x-2,y+2),normalizedAt(render,x+2,y-2));
+        vec4 lo=min(min(a0,a1),min(a2,a3));
+        vec4 hi=max(max(a0,a1),max(a2,a3));
+        lo.xyz=min(lo.xyz,min(a4,a5));
+        hi.xyz=max(hi.xyz,max(a4,a5));
+        lo.x=min(lo.x,min(outer.x,min(outer.y,outer.z)));
+        hi.x=max(hi.x,max(outer.x,max(outer.y,outer.z)));
+        vec3 lower,upper;
+        if(color==1u) {
+            bool redX=cfaColorAt(x-1,y)==0u;
+            lower=vec3(redX?lo.y:lo.z,min(lo.x,lo.w),redX?lo.z:lo.y);
+            upper=vec3(redX?hi.y:hi.z,max(hi.x,hi.w),redX?hi.z:hi.y);
+        } else {
+            lower=vec3(color==0u?lo.x:lo.w,min(lo.y,lo.z),color==0u?lo.w:lo.x);
+            upper=vec3(color==0u?hi.x:hi.w,max(hi.y,hi.z),color==0u?hi.w:hi.x);
+        }
+        // At a physical boundary extend along the edge, never across it.
+        // On even reductions the opposite diagonal phase may itself be
+        // a mixture. Check the next samples on either side.
+        if (render && (border || (diagonal>2.0*threshold && color!=1u))) {
+            int dx=e2>w2 ? 1 : -1;
+            int dy=s2>n2 ? 1 : -1;
+            if (border) {
+                if (y<2 || y+2>=int(pc.previewHeight)) dy=0;
+                else dx=0;
+            }
+            // The interior only needs the two missing opposite-colour
+            // taps. The outer two rows/columns need complete endpoints.
+            for(int k=0;k<(border ? 8 : 2);++k) {
+                int side=(k&1)==0 ? -1 : 1;
+                int u=border ? clamp(x+side*6*dx,0,int(pc.previewWidth)-2)+((k>>1)&1) : x+side*3*dx;
+                int v=border ? clamp(y+side*6*dy,0,int(pc.previewHeight)-2)+((k>>2)&1) : y+side*3*dy;
+                uint channel=cfaColorAt(u,v);
+                float tap=normalizedAtUncached(u,v);
+                lower[channel]=min(lower[channel],tap);
+                upper[channel]=max(upper[channel],tap);
+            }
+        }
+        vec3 gains=max(vec3(pc.wbR,pc.wbG,pc.wbB),vec3(1e-4));
+        lower*=gains;
+        upper*=gains;
+        float spreadLow=max(lower.r,max(lower.g,lower.b))-min(lower.r,min(lower.g,lower.b));
+        float spreadHigh=max(upper.r,max(upper.g,upper.b))-min(upper.r,min(upper.g,upper.b));
+        // The far endpoint may be outside the window. It is irrelevant
+        // for samples sitting entirely on the near surface. For an
+        // intermediate sample require agreement at both endpoints.
+        float span=upper[color]-lower[color];
+        float f=clamp((c*gains[color]-lower[color])/max(span,1e-5),0.0,1.0);
+        float spread=max(spreadLow*smoothstep(0.0,0.10,1.0-f),spreadHigh*smoothstep(0.0,0.10,f));
+        float agreement=1.0-smoothstep(0.006,0.03,spread/max(upper.g,0.02));
+        if (stepSize<threshold) {
+            vec3 wb=vec3(r,g,b)*gains;
+            float tint=max(wb.r,max(wb.g,wb.b))-min(wb.r,min(wb.g,wb.b));
+            agreement*=1.0-smoothstep(0.15,0.30,tint/max(upper.g,0.02));
+        }
+        return max(vec3(0.0),mix(vec3(r,g,b),vec3(c*gains[color])/gains,agreement));
     }
     return max(vec3(0.0), vec3(r, g, b));
 }
 
 float sensorGreenAt(int x, int y) {
     uint c = cfaColorAt(x, y);
-    if (c == 1u) return normalizedAt(x, y);
-    float n = normalizedAt(x, y - 1);
-    float s = normalizedAt(x, y + 1);
-    float w = normalizedAt(x - 1, y);
-    float e = normalizedAt(x + 1, y);
+    if (c == 1u) return normalizedAt(false,x, y);
+    float n = normalizedAt(false,x, y - 1);
+    float s = normalizedAt(false,x, y + 1);
+    float w = normalizedAt(false,x - 1, y);
+    float e = normalizedAt(false,x + 1, y);
     float hw = 1.0 / (0.0025 + abs(w - e));
     float vw = 1.0 / (0.0025 + abs(n - s));
     return (0.5 * (w + e) * hw + 0.5 * (n + s) * vw) / max(1.0e-6, hw + vw);
 }
 
+#include "RawDngHueSat.glsl"
 vec3 colorTransform(vec3 sensorRgb) {
     // Keep the established preview/capture WB contract: the CPU already resolves the complete
     // per-channel sensor gains. Do not renormalize them a second time in the shader.
     vec3 v = sensorRgb * vec3(pc.wbR, pc.wbG, pc.wbB);
-    return max(vec3(0.0), vec3(
+    vec3 signedCcm = vec3(
         pc.ccm0 * v.r + pc.ccm1 * v.g + pc.ccm2 * v.b,
         pc.ccm3 * v.r + pc.ccm4 * v.g + pc.ccm5 * v.b,
-        pc.ccm6 * v.r + pc.ccm7 * v.g + pc.ccm8 * v.b));
+        pc.ccm6 * v.r + pc.ccm7 * v.g + pc.ccm8 * v.b);
+    bool applied;
+    return applyCalibratedDngHueSatMap(signedCcm,applied);
 }
 
 float toneLutSample(float x) {
@@ -354,38 +503,8 @@ float toneLutSample(float x) {
     return mix(toneLut[i0], toneLut[i1], fract(p));
 }
 
-float autoExposureMultiplier() {
-    float g = uintBitsToFloat(statsBuffer[EXPOSURE_INDEX]);
-    if (isnan(g) || isinf(g) || g <= 0.0) return 1.0;
-    return clamp(g, 1.0, sourceFormat() == RAW10_FORMAT ? 2.30 : 2.50);
-}
-
-vec3 logSceneShape(vec3 rgb) {
-    float y = max(0.0, dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
-    if (y <= 1.0e-6) return rgb;
-    // Lightweight global log stage: lift lower mids without creating a grey black floor.
-    float shaped = log2(1.0 + 3.0 * y) / 2.0;
-    float shadowAuthority = 1.0 - smoothstep(0.30, 0.72, y);
-    float mapped = mix(y, shaped, 0.30 * shadowAuthority);
-    return rgb * (mapped / y);
-}
-
-vec3 khronosNeutral(vec3 color) {
-    const float startCompression = 0.60;
-    const float desaturation = 0.15;
-    color = max(color, vec3(0.0));
-    float inputPeak = max(color.r, max(color.g, color.b));
-    float x = min(color.r, min(color.g, color.b));
-    float offset = (x < 0.08 ? x - 6.25*x*x : 0.04) * smoothstep(0.44, startCompression, inputPeak);
-    color -= vec3(offset);
-    float peak = max(color.r, max(color.g, color.b));
-    if (peak < startCompression) return color;
-    const float d = 1.0 - startCompression;
-    float newPeak = 1.0 - d * d / (peak + d - startCompression);
-    color *= newPeak / max(peak, 1.0e-8);
-    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
-    return mix(color, vec3(newPeak), g);
-}
+#include "RawShoulder.glsl"
+#include "RawBaselineColor.glsl"
 
 #define PHOTO_AT(i) toneLut[4096+(i)]
 #include "Photographic.glsl"
@@ -397,32 +516,25 @@ vec3 applyProfileLook(vec3 rgb) {
         y = max(0.0, dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
     }
     if (abs(pc.profileContrast) > 0.0001 && y > 1.0e-6) {
-        float factor = exp2(clamp(pc.profileContrast, -1.0, 1.0) * 0.65);
+        float factor = exp2(clamp(pc.profileContrast, -1.0, 1.0) * 0.75);
         float mapped = y < 0.5
                 ? 0.5 * pow(max(0.0, 2.0 * y), factor)
                 : 1.0 - 0.5 * pow(max(0.0, 2.0 * (1.0 - y)), factor);
         rgb *= mapped / y;
         y = mapped;
     }
-    // Same scalar and exponent as RAW/YUV JPEG and the CPU reference.
-    if (pc.profileSaturation > 0.0001) {
-        rgb = vec3(y) + (rgb - vec3(y)) * exp2(clamp(pc.profileSaturation, 0.0, 1.0) * 0.85);
-    }
     return rgb;
 }
 
 vec3 gamutCompress(vec3 rgb) {
-    rgb = max(rgb, vec3(0.0));
-    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-    if (!(y > 1.0e-8)) return vec3(0.0);
-    if (y > 1.0) { rgb /= y; y = 1.0; }
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    float mn = min(rgb.r, min(rgb.g, rgb.b));
-    if (mx <= 1.0 && mn >= 0.0) return rgb;
-    float a = 1.0;
-    if (mx > y + 1.0e-6) a = min(a, (1.0 - y) / (mx - y));
-    if (mn < y - 1.0e-6) a = min(a, y / (y - mn));
-    return clamp(vec3(y) + (rgb - vec3(y)) * clamp(a, 0.0, 1.0), vec3(0.0), vec3(1.0));
+    float y=dot(rgb,vec3(0.2126,0.7152,0.0722));
+    if (!(y>0.0)) return vec3(0.0);
+    if (y>=1.0) return vec3(1.0);
+    float ratio=max((max(rgb.r,max(rgb.g,rgb.b))-y)/max(1e-8,1.0-y),
+                    (y-min(rgb.r,min(rgb.g,rgb.b)))/max(1e-8,y));
+    if (ratio<=0.85) return rgb;
+    float t=ratio-0.85;
+    return vec3(y)+(rgb-vec3(y))*((0.85+0.15*t/(0.15+t))/ratio);
 }
 
 vec3 srgbEncode(vec3 x) {
@@ -433,10 +545,11 @@ vec3 srgbEncode(vec3 x) {
 
 void histogramPass() {
     uvec2 g = gl_GlobalInvocationID.xy;
-    uint stride = 8u;
+    uint stride = uint(abs(pc.histogramStride));
     uint x = g.x * stride;
     uint y = g.y * stride;
     if (x >= pc.previewWidth || y >= pc.previewHeight) return;
+    prepareObserver(int(x),int(y),1);
     float v = clamp(sensorGreenAt(int(x), int(y)), 0.0, 1.0);
     uint bin = min(255u, uint(v * 255.0 + 0.5));
     atomicAdd(statsBuffer[bin], 1u);
@@ -464,31 +577,11 @@ void exposurePass() {
     for (uint i = 0u; i < 256u; ++i) total += statsBuffer[i];
     float p50 = histogramPercentile(total, 0.50);
     float p75 = histogramPercentile(total, 0.75);
-    float p95 = histogramPercentile(total, 0.95);
-    float midtone = max(0.001, 0.35 * p50 + 0.65 * p75);
-    bool lowLight = (pc.captureIso >= 700.0) ||
-            (pc.captureIso >= 250.0 && pc.captureExposureMs >= 20.0) ||
-            (p50 < 0.07 && p95 < 0.25);
-    float target = lowLight ? 0.095 : 0.115;
-    float maxGain = lowLight
-            ? (sourceFormat() == RAW10_FORMAT ? 1.95 : 2.15)
-            : (sourceFormat() == RAW10_FORMAT ? 2.30 : 2.50);
-    float desired = clamp(target / midtone, 1.0, maxGain);
-    float highlightCap = clamp(1.18 / max(p95, 0.02), 1.0, maxGain);
-    float wanted = min(desired, highlightCap);
-
-    float previous = uintBitsToFloat(statsBuffer[EXPOSURE_INDEX]);
-    float applied = wanted;
-    if (!isnan(previous) && !isinf(previous) && previous >= 1.0 && previous <= maxGain) {
-        float prevEv = log2(previous);
-        float wantedEv = log2(max(1.0, wanted));
-        float delta = wantedEv - prevEv;
-        float alpha = delta > 0.0 ? 0.30 : 0.55;
-        applied = exp2(prevEv + alpha * delta);
-    }
-    statsBuffer[EXPOSURE_INDEX] = floatBitsToUint(clamp(applied, 1.0, maxGain));
+    float midtone = max(0.001, 0.35*p50 + 0.65*p75);
+    statsBuffer[EXPOSURE_INDEX] = floatBitsToUint(pc.postRawGain);
     statsBuffer[MIDTONE_INDEX] = floatBitsToUint(midtone);
-    statsBuffer[TONE_SCENE_KEY_INDEX] = floatBitsToUint(target);
+    statsBuffer[545u] = floatBitsToUint(0.60);
+    statsBuffer[TONE_SCENE_KEY_INDEX] = floatBitsToUint(midtone);
     // Keep existing diagnostic consumers finite while bootstrap deliberately skips FLLF.
     statsBuffer[FLLF_STRENGTH_INDEX] = floatBitsToUint(0.0);
     statsBuffer[FLLF_MAX_LIFT_EV_INDEX] = floatBitsToUint(0.0);
@@ -502,7 +595,8 @@ void physicalAwbPass() {
     if (pc.previewWidth < PHYSICAL_AWB_GRID_COLUMNS || pc.previewHeight < PHYSICAL_AWB_GRID_ROWS) return;
     uint x = min(pc.previewWidth - 1u, ((2u * g.x + 1u) * pc.previewWidth) / (2u * PHYSICAL_AWB_GRID_COLUMNS));
     uint y = min(pc.previewHeight - 1u, ((2u * g.y + 1u) * pc.previewHeight) / (2u * PHYSICAL_AWB_GRID_ROWS));
-    vec3 s = demosaicAt(int(x), int(y));
+    prepareObserver(int(x),int(y),2);
+    vec3 s = demosaicAt(int(x), int(y),false);
     float luma = dot(s, vec3(0.2126, 0.7152, 0.0722));
     float centre = sensorGreenAt(int(x), int(y));
     float structure = 0.25 * (
@@ -521,29 +615,71 @@ void physicalAwbPass() {
     statsBuffer[base + 4u] = tileY * 16u + tileX;
 }
 
+// The AWB pass has already measured 64x48 pre-WB samples. Reconstruct RGB
+// from Y, R-G and B-G. Reuse the pre-cleared 192 words for peak and chroma
+// histograms. No extra full-frame read or command submission is required.
+const uint PEAK_HIST = SPATIAL_EXPOSURE_LOG_HIST_START_INDEX;
+const uint CHROMA_HIST = PEAK_HIST + 128u;
 void spatialEvidencePass() {
-    // Bootstrap has one global exposure owner. Clear the compact spatial ABI deterministically so
-    // no stale values are interpreted as an active local-exposure field.
-    uvec2 g = gl_GlobalInvocationID.xy;
-    if (g.x >= SPATIAL_EXPOSURE_GRID_COLUMNS || g.y >= SPATIAL_EXPOSURE_GRID_ROWS) return;
-    uint tile = g.y * SPATIAL_EXPOSURE_GRID_COLUMNS + g.x;
-    uint base = SPATIAL_EXPOSURE_EVIDENCE_START_INDEX + tile * SPATIAL_EXPOSURE_EVIDENCE_WORDS;
-    statsBuffer[base + 0u] = floatBitsToUint(0.0);
-    statsBuffer[base + 1u] = floatBitsToUint(0.0);
-    statsBuffer[base + 2u] = floatBitsToUint(0.0);
-    statsBuffer[base + 3u] = floatBitsToUint(0.0);
-    statsBuffer[SPATIAL_EXPOSURE_MAP_START_INDEX + tile] = floatBitsToUint(0.0);
+    uvec2 g=gl_GlobalInvocationID.xy;
+    if (g.x>=64u || g.y>=48u) return;
+    uint tile=g.y*64u+g.x;
+    uint base=PHYSICAL_AWB_START_INDEX+tile*PHYSICAL_AWB_SAMPLE_WORDS;
+    float y=uintBitsToFloat(statsBuffer[base]);
+    float rg=uintBitsToFloat(statsBuffer[base+1u]);
+    float bg=uintBitsToFloat(statsBuffer[base+2u]);
+    float green=y-0.2126*rg-0.0722*bg;
+    vec3 rgb=colorTransform(max(vec3(green)+vec3(rg,0.0,bg),vec3(0.0)));
+    if (any(isnan(rgb)) || any(isinf(rgb))) rgb=vec3(0.0);
+    float hi=max(rgb.r,max(rgb.g,rgb.b));
+    float chroma=(hi-min(rgb.r,min(rgb.g,rgb.b)))/max(hi,0.02);
+    atomicAdd(statsBuffer[PEAK_HIST+uint(round(clamp(hi*pc.postRawGain*60.0,0.0,127.0)))],1u);
+    atomicAdd(statsBuffer[CHROMA_HIST+uint(round(clamp(chroma,0.0,1.0)*63.0))],1u);
+    statsBuffer[SPATIAL_EXPOSURE_EVIDENCE_START_INDEX+tile*4u]=
+        floatBitsToUint(dot(rgb,vec3(0.2126,0.7152,0.0722))*pc.postRawGain);
 }
 
+float previewCell(uint tile) {
+    return uintBitsToFloat(statsBuffer[SPATIAL_EXPOSURE_EVIDENCE_START_INDEX+tile*4u]);
+}
+float previewQuantile(uint first,uint bins,uint rank) {
+    uint count=0u;
+    for(uint i=0u;i<bins;i++){
+        count+=statsBuffer[first+i];
+        if(count>rank) return float(i);
+    }
+    return 0.0;
+}
+shared float gridY[768];
+shared float rampSums[256];
 void spatialResolvePass() {
-    uint lane = gl_LocalInvocationIndex;
-    if (lane < SPATIAL_EXPOSURE_SUMMARY_WORDS) {
-        statsBuffer[SPATIAL_EXPOSURE_SUMMARY_START_INDEX + lane] = lane == 0u ? 0u : floatBitsToUint(0.0);
+    uint lane=gl_LocalInvocationIndex;
+    for(uint i=lane;i<768u;i+=256u){
+        uint at=(i/32u)*128u+2u*(i%32u);
+        gridY[i]=0.25*(previewCell(at)+previewCell(at+1u)+previewCell(at+64u)+previewCell(at+65u));
+    }
+    barrier();
+    float support=0.0;
+    for(uint i=lane;i<768u;i+=256u){
+        if(i%32u>0u && i%32u<31u) support+=rawRampEvidence(gridY[i-1u],gridY[i],gridY[i+1u]);
+        if(i>=32u && i<736u) support+=rawRampEvidence(gridY[i-32u],gridY[i],gridY[i+32u]);
+    }
+    rampSums[lane]=support;
+    barrier();
+    for(uint stepSize=128u;stepSize>0u;stepSize>>=1u){
+        if(lane<stepSize) rampSums[lane]+=rampSums[lane+stepSize];
+        barrier();
+    }
+    if(lane==0u){
+        float peak99=previewQuantile(PEAK_HIST,128u,3040u)/60.0;
+        float chroma90=previewQuantile(CHROMA_HIST,64u,2763u)/63.0;
+        statsBuffer[550u]=floatBitsToUint(rawSceneReserve(peak99,chroma90,rampSums[0]));
     }
 }
 
 void recordDisplay(uvec2 gid, vec3 rgb) {
-    if ((gid.x & 3u) != 0u || (gid.y & 3u) != 0u) return;
+    uint sampleStep=analysisStep();
+    if (((gid.x | gid.y) & (sampleStep-1u)) != 0u) return;
     float y = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     uint y8 = uint(round(y * 255.0));
     uint y64 = min(63u, uint(y * 64.0));
@@ -571,8 +707,8 @@ void recordDisplay(uvec2 gid, vec3 rgb) {
     if (compactNv21Enabled()) {
         uint aw = compactNv21Width();
         uint ah = compactNv21Height();
-        uint ax = gid.x >> 2u;
-        uint ay = gid.y >> 2u;
+        uint ax = gid.x / sampleStep;
+        uint ay = gid.y / sampleStep;
         if (ax < aw && ay < ah) {
             uint yi = ay * aw + ax;
             statsBuffer[ANALYSIS_NV21_START_INDEX + yi] = y8;
@@ -595,26 +731,20 @@ void renderPass() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.previewWidth || gid.y >= pc.previewHeight) return;
 
-    vec3 sensor = demosaicAt(int(gid.x), int(gid.y));
+    vec3 sensor = demosaicAt(int(gid.x), int(gid.y),true);
 
-    // Small, noise-gated luminance detail assist for focus readability. No chroma overshoot.
-    float g0 = sensorGreenAt(int(gid.x), int(gid.y));
-    float cross = 0.25 * (
-            sensorGreenAt(int(gid.x) - 1, int(gid.y)) +
-            sensorGreenAt(int(gid.x) + 1, int(gid.y)) +
-            sensorGreenAt(int(gid.x), int(gid.y) - 1) +
-            sensorGreenAt(int(gid.x), int(gid.y) + 1));
-    float detail = g0 - cross;
-    float isoGate = 1.0 - smoothstep(500.0, 2600.0, max(100.0, pc.captureIso));
-    float tonalGate = smoothstep(0.035, 0.16, g0) * (1.0 - smoothstep(0.78, 0.96, g0));
-    float detailDelta = clamp(detail * 0.18 * isoGate * tonalGate * mix(0.75, 1.0, focusPriority()), -0.018, 0.018);
-    sensor += vec3(detailDelta);
-
-    vec3 rgb = colorTransform(max(sensor, vec3(0.0)));
-    rgb *= autoExposureMultiplier();
-    rgb = logSceneShape(rgb);
-    rgb = khronosNeutral(rgb);
+    // Exposure belongs to the physical capture. Do not lift the preview
+    // independently or add artificial edge contrast for focus judgement.
+    vec3 rgb = colorTransform(sensor) * pc.postRawGain;
+    float reserve=uintBitsToFloat(statsBuffer[550u]);
+    rgb = rawDisplayTone(rgb,reserve);
     rgb = applyProfileLook(rgb);
+    // Match the still baseline, including its saturation and gamut gates.
+    float y = dot(rgb,vec3(0.2126,0.7152,0.0722));
+    float shot = uintBitsToFloat(statsBuffer[PHYSICAL_NOISE_GREEN_S_INDEX]);
+    float readNoise = uintBitsToFloat(statsBuffer[PHYSICAL_NOISE_GREEN_S_INDEX+1u]);
+    float sigma = min(0.05,pc.postRawGain*sqrt(max(0.0,shot*sensor.g+readNoise)));
+    rgb = vec3(y)+(rgb-vec3(y))*rawColorGain(rgb.r,rgb.g,rgb.b,y,sigma);
     rgb = gamutCompress(rgb);
     rgb = srgbEncode(rgb);
     rgb = photoDisplay(rgb,(vec2(gid)+0.5)/vec2(pc.previewWidth,pc.previewHeight));

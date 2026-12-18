@@ -94,6 +94,12 @@ object DngWriter {
                     "activeArraySize=$actRect streamBufferDimensions=${width}x$height byteBufferCapacity=${raw16Bytes.size}"
             )
 
+            val full = pixSize?.width == width && pixSize.height == height
+            val active = preCorrRect ?: actRect
+            if (!full && (active?.width() != width || active.height() != height)) {
+                Log.e(TAG, "DNG_GEOMETRY_REJECT pixel=$pixSize active=$active actual=${width}x$height bytes=${raw16Bytes.size}")
+                return null
+            }
             val auditOut = CountingAuditOutputStream(outputStream)
             val exifOrientation = degreesToExifOrientation(orientation)
             DngCreator(characteristics, metadata).useSafely { dngCreator ->
@@ -152,7 +158,8 @@ object DngWriter {
             }
             auditOut.bytesWritten
         } catch (t: Throwable) {
-            Log.e(TAG, "DngCreator execution failed", t)
+            if (t is java.io.IOException) throw t
+            Log.e(TAG, "DngCreator failed ${width}x$height bytes=${raw16Bytes.size} ${t.javaClass.name}: ${t.message}", t)
             null
         }
     }

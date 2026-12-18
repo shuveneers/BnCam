@@ -28,13 +28,29 @@ class AntiFlickerAcquisitionPolicyTest {
             measuredIso = 1_600,
             measuredExposureNs = 14_900_000L,
             bounds = bounds,
-            ceilings = RawShutterSafetyCeilings(50_000_000L, 50_000_000L, 50_000_000L),
+            // The motion ceiling must actually force a snap below 14.9 ms.
+            ceilings = RawShutterSafetyCeilings(14_900_000L, 50_000_000L, 50_000_000L),
             flickerConstraint = RawFlickerConstraint(RawFlickerFrequency.HZ_50, "TEST")
         )
         assertTrue(plan.ready)
         assertEquals(10_000_000L, plan.targetExposureNs)
         assertEquals(2_384, plan.expectedIso)
-        assertEquals("FLICKER_HZ_50", plan.limitingConstraint)
+        assertEquals("FLICKER_HZ_50;CAMERA_MOTION", plan.limitingConstraint)
+    }
+
+    @Test
+    fun fullFiftyMsBudgetUsesFivePeriodsAndPreservesProduct() {
+        val plan = DefaultRawShutterPriorityPolicy.resolve(
+            measuredIso = 1_600,
+            measuredExposureNs = 14_900_000L,
+            bounds = bounds,
+            ceilings = RawShutterSafetyCeilings(50_000_000L, 50_000_000L, 50_000_000L),
+            flickerConstraint = RawFlickerConstraint(RawFlickerFrequency.HZ_50, "TEST")
+        )
+        assertTrue(plan.ready)
+        assertEquals(50_000_000L, plan.targetExposureNs)
+        assertEquals(477, plan.expectedIso)
+        assertEquals("FLICKER_HZ_50;CAMERA_MOTION", plan.limitingConstraint)
     }
 
     @Test

@@ -9,6 +9,52 @@ package com.bncam.core.capture
  * An unresolved PWM frequency cannot be invented from 30-fps global luminance aliases.
  */
 internal object BnAutoFlickerSafetyPolicy {
+    // The usual 100/120 Hz component cancels in one light period. An
+    // asymmetric lamp may still pulse at 50/60 Hz on odd period counts.
+    // Require reversals on actual aligned RAW exposures, never guess a
+    // frequency from the alias. This preference cannot raise the ceiling.
+    class ResidualPulse {
+        private var frequency = RawFlickerFrequency.NONE
+        private var sign = 0
+        private var reversals = 0
+        private var lastPulseNs = 0L
+        private var locked = false
+
+        fun reset() {
+            sign = 0
+            reversals = 0
+            lastPulseNs = 0L
+            locked = false
+        }
+
+        fun observe(flicker: RawFlickerConstraint, previous: BnAutoObservation?,
+                    current: BnAutoObservation, status: BnAutoMotionEvidence.Status): Boolean {
+            val period = flicker.periodNs
+            if (frequency != flicker.frequency || previous == null || period == null ||
+                current.focusChanging || status == BnAutoMotionEvidence.Status.MOVING ||
+                current.timestampNs - previous.timestampNs !in 1..500_000_000L) {
+                frequency = flicker.frequency
+                reset()
+                return false
+            }
+            if (locked) return true
+            if (current.timestampNs - lastPulseNs > 350_000_000L) reset()
+            if (status != BnAutoMotionEvidence.Status.LIGHT_MODULATION) return false
+            fun odd(o: BnAutoObservation) = flicker.isExposureAligned(o.exposureNs) &&
+                ((o.exposureNs + period/2) / period) % 2L == 1L
+            if (!odd(previous) || !odd(current)) return false
+            val change = current.p80 * previous.exposureNs * previous.iso -
+                previous.p80 * current.exposureNs * current.iso
+            val direction = change.compareTo(0.0)
+            if (direction == 0) return false
+            if (sign != 0 && direction != sign) reversals++
+            sign = direction
+            lastPulseNs = current.timestampNs
+            locked = reversals >= 2
+            return locked
+        }
+    }
+
     fun ceilingNs(
         originalCeilingNs: Long,
         lightPeriodNs: Long?,

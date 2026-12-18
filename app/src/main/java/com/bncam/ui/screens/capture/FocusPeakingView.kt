@@ -1049,6 +1049,8 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
             stagedRawTextureReady -> true
             else -> committedUseRaw
         }
+        if (useRaw && (diagnosticViewportWidth <= 0 || diagnosticViewportHeight <= 0 ||
+                rawTextureWidth < 2 || rawTextureHeight < 2)) return
         if (useRaw) Matrix.setIdentityM(rawStMatrix, 0)
 
         if (!firstFrameDiagnosticsLogged) {
@@ -1084,8 +1086,8 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
                 clockwiseRotationDegrees = rawTextureRotationDegrees,
                 sourceWidth = rawTextureWidth,
                 sourceHeight = rawTextureHeight,
-                viewportWidth = width,
-                viewportHeight = height
+                viewportWidth = diagnosticViewportWidth,
+                viewportHeight = diagnosticViewportHeight
             )
         } else {
             vertexCoords

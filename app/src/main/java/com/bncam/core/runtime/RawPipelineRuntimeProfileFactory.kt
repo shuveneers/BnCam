@@ -1,5 +1,6 @@
 package com.bncam.core.runtime
 
+import com.bncam.core.engine.rawSizes
 import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
@@ -21,7 +22,8 @@ object RawPipelineRuntimeProfileFactory {
         bufferWidth: Int,
         bufferHeight: Int,
         rowStride: Int,
-        userSelectedRawStream: String = "AUTO"
+        userSelectedRawStream: String = "AUTO",
+        rawPriority: RawStreamPriority = RawStreamPriority.RESOLUTION
     ): RawPipelineRuntimeProfile? {
         return runCatching {
             val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -40,8 +42,8 @@ object RawPipelineRuntimeProfileFactory {
                 rowStride = rowStride,
                 pixelStride = estimatedPixelStride,
                 displayRotation = 0,
-                targetPreviewMaxWidth = RawPreviewResolutionPolicy.QUALITY_MAX_WIDTH,
-                targetPreviewMaxHeight = RawPreviewResolutionPolicy.QUALITY_MAX_HEIGHT
+                targetPreviewMaxWidth = RawPreviewResolutionPolicy.tier(rawPriority).maxWidth,
+                targetPreviewMaxHeight = RawPreviewResolutionPolicy.tier(rawPriority).maxHeight
             )
 
             val bufferLayout = RawBufferLayout.createNormalized(
@@ -53,8 +55,8 @@ object RawPipelineRuntimeProfileFactory {
             )
 
             val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val raw10Sizes = streamMap?.getOutputSizes(ImageFormat.RAW10) ?: emptyArray()
-            val rawSensorSizes = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray()
+            val raw10Sizes = streamMap.rawSizes(ImageFormat.RAW10)
+            val rawSensorSizes = streamMap.rawSizes(ImageFormat.RAW_SENSOR)
 
             val minDurationNs = streamMap?.getOutputMinFrameDuration(format, Size(bufferWidth, bufferHeight)) ?: 33_333_333L
 
@@ -145,7 +147,7 @@ object RawPipelineRuntimeProfileFactory {
     }
     /**
      * Refines the current RAW session from the first real Camera2 Image. Besides replacing the
-     * estimated row/pixel stride, this resolves a HAL-declared or strongly evidenced visible RAW
+     * estimated row/pixel stride, this preserves the selected visible RAW
      * payload rect before that frame reaches preview/capture consumers.
      */
     fun refinePublishedLayoutFromImage(image: android.media.Image, sessionGeneration: Int) {
@@ -163,26 +165,10 @@ object RawPipelineRuntimeProfileFactory {
             return
         }
 
-        val stageA = com.bncam.core.isp.raw.RawColumnStatsAuditor.auditImagePlaneStageA(
-            stage = "Stage-A (Runtime Geometry Probe)",
-            image = image,
-            width = image.width,
-            height = image.height
-        )
-        val imageCrop = runCatching { android.graphics.Rect(image.cropRect) }.getOrNull()
-        val payloadDecision = RawVisiblePayloadResolver.resolve(
-            bufferWidth = image.width,
-            bufferHeight = image.height,
-            existingVisibleRect = current.geometry.visibleRawRect,
-            imageCropRect = imageCrop,
-            stageA = stageA
-        )
-
+        // Dark edges are scene content. Only the calibrated stream transform owns
+        // sensor geometry. Row padding is accounted for by stride, never by trimming.
+        val imageCrop = image.cropRect
         var refinedGeometry = current.geometry
-        if (payloadDecision.visibleRect != current.geometry.visibleRawRect) {
-            refinedGeometry = current.geometry.withVisibleRawRect(payloadDecision.visibleRect)
-        }
-
         if (refinedGeometry.rowStride != actualLayout.rowStrideBytes ||
             refinedGeometry.pixelStride != actualLayout.pixelStrideBytes
         ) {
@@ -205,7 +191,7 @@ object RawPipelineRuntimeProfileFactory {
             val updatedPreviewConfig = current.previewConfig.copy(
                 activePreviewStreamSize = Size(refinedGeometry.previewOutputWidth, refinedGeometry.previewOutputHeight)
             )
-            RawPipelineRuntimeOwner.updateProfile(
+            RawPipelineRuntimeOwner.refineProfile(current,
                 current.copy(
                     geometry = refinedGeometry,
                     bufferLayout = actualLayout,
@@ -221,9 +207,7 @@ object RawPipelineRuntimeProfileFactory {
                 "imageCrop=${imageCrop ?: "unavailable"} " +
                 "resolvedCrop=${refinedGeometry.cropLeft},${refinedGeometry.cropTop}," +
                 "${refinedGeometry.cropWidth}x${refinedGeometry.cropHeight} " +
-                "source=${payloadDecision.source} confidence=" +
-                String.format(java.util.Locale.US, "%.3f", payloadDecision.confidence) +
-                " reason=${payloadDecision.reason}"
+                "source=STREAM_TRANSFORM physical=${current.physicalCameraId} timestamp=${image.timestamp}"
         Log.i(TAG, "RAW_RUNTIME_LAYOUT_REFINED $event")
         com.bncam.core.debug.DeviceTelemetryLogger.logEvent("RAW_VISIBLE_PAYLOAD_RESOLVED", event)
     }

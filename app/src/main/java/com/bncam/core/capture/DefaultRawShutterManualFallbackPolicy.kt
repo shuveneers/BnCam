@@ -175,6 +175,11 @@ object DefaultRawShutterManualFallbackPolicy {
         } else {
             val (gain, maxStep) = when {
                 absErrorEv >= VERY_LARGE_ERROR_EV -> VERY_LARGE_GAIN to VERY_LARGE_MAX_STEP_EV
+                // Midtone luma can be on target while a broad region is
+                // clipped. Use the bounded highlight target for attack.
+                (rawNearClipFraction ?: 0f) >= SEVERE_CLIP_THRESHOLD &&
+                    desiredTarget.highlightProtectionEv > 0f && requestedDeltaEv <= -LARGE_ERROR_EV ->
+                    LARGE_GAIN to LARGE_MAX_STEP_EV
                 absErrorEv >= LARGE_ERROR_EV -> LARGE_GAIN to LARGE_MAX_STEP_EV
                 absErrorEv >= MEDIUM_ERROR_EV -> MEDIUM_GAIN to MEDIUM_MAX_STEP_EV
                 else -> SMALL_GAIN to SMALL_MAX_STEP_EV
@@ -192,6 +197,7 @@ object DefaultRawShutterManualFallbackPolicy {
             bounds,
             flickerConstraint,
             when {
+                correctionEv == 0f && desiredTarget.productBoundApplied -> "product_bounded_to_sensor_authority"
                 correctionEv == 0f -> "ideal_final_target_hold"
                 desiredTarget.highlightProtectionEv > 0f -> "ideal_final_target_highlight_attack"
                 absErrorEv >= LARGE_ERROR_EV -> "ideal_final_target_fast_attack_iso_first"

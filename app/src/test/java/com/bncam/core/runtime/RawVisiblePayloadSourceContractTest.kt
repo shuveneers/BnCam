@@ -6,6 +6,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RawVisiblePayloadSourceContractTest {
+    @Test
+    fun paddedRowsRequireEveryLiveSampleButNoTrailingPadding() {
+        for (packed in listOf(false,true)) {
+            val row = if (packed) 5100 else 8160
+            val stride = row + 32
+            val end = 7 + stride * 3071 + row
+            val frame = RawFrameLayout(4080,3072,packed,stride,if (packed) 0 else 2,7,end,end+32)
+            assertTrue(frame.matches(4080,3072))
+            assertFalse(frame.copy(limit=end-1).matches(4080,3072))
+            assertFalse(frame.copy(height=2688).matches(4080,3072))
+            assertTrue(frame.copy(height=2688).matches(4080,2688))
+            assertFalse(frame.copy(row=row-1).matches(4080,3072))
+            assertFalse(frame.copy(pixel=1).matches(4080,3072))
+        }
+    }
+
     private fun appRoot(): File = sequenceOf(File("."), File("app"))
         .firstOrNull { File(it, "src/main/java/com/bncam/core/runtime/RawVisiblePayloadResolver.kt").isFile }
         ?: error("Cannot locate app module")
@@ -17,10 +33,10 @@ class RawVisiblePayloadSourceContractTest {
         val factory = source("src/main/java/com/bncam/core/runtime/RawPipelineRuntimeProfileFactory.kt")
         val resolver = source("src/main/java/com/bncam/core/runtime/RawVisiblePayloadResolver.kt")
 
-        assertTrue(factory.contains("RawColumnStatsAuditor.auditImagePlaneStageA"))
-        assertTrue(factory.contains("RawVisiblePayloadResolver.resolve"))
+        assertFalse(factory.contains("RawColumnStatsAuditor.auditImagePlaneStageA"))
+        assertFalse(factory.contains("RawVisiblePayloadResolver.resolve"))
         assertTrue(factory.contains("image.cropRect"))
-        assertTrue(factory.contains("withVisibleRawRect(payloadDecision.visibleRect)"))
+        assertTrue(factory.contains("RawPipelineRuntimeOwner.refineProfile(current,"))
         assertTrue(resolver.contains("Source.IMAGE_CROP_RECT"))
         assertTrue(resolver.contains("Source.STAGE_A_EDGE_PADDING"))
         assertFalse(resolver.contains("384 to"))
@@ -32,12 +48,12 @@ class RawVisiblePayloadSourceContractTest {
         val imageUtils = source("src/main/java/com/bncam/core/engine/ImageUtils.kt")
         val preview = source("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt")
 
-        assertTrue(imageUtils.contains("RawPipelineRuntimeOwner.getProfile()"))
-        assertTrue(imageUtils.contains("val cropLeft = runtimeGeometry?.cropLeft"))
-        assertTrue(imageUtils.contains("val cropWidth = runtimeGeometry?.cropWidth"))
+        assertFalse(imageUtils.contains("RawPipelineRuntimeOwner.getProfile()"))
+        assertTrue(imageUtils.contains("val cropLeft = spatial.bufferCropLeft"))
+        assertTrue(imageUtils.contains("val cropWidth = spatial.bufferCropWidth"))
         assertTrue(imageUtils.contains("val crop = intArrayOf(cropLeft, cropTop, cropWidth, cropHeight)"))
-        assertTrue(preview.contains("sourceCropLeft = if (request.useRuntimeCrop) activeGeometry?.cropLeft"))
-        assertTrue(preview.contains("sourceCropWidth = if (request.useRuntimeCrop) activeGeometry?.cropWidth"))
+        assertTrue(preview.contains("sourceCropLeft = nativeGeometry.cropLeft"))
+        assertTrue(preview.contains("sourceCropWidth = nativeGeometry.cropWidth"))
 
         val shotLogger = source("src/main/java/com/bncam/core/debug/ShotLogger.kt")
         assertTrue(shotLogger.contains("Runtime RAW visible crop"))

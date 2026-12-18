@@ -18,9 +18,10 @@ class RawPreviewFixedResolutionSourceContractTest {
             "src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt"
         ).readText()
 
-        assertTrue(renderer.contains("val targetMaxWidth = PREVIEW_MAX_WIDTH"))
-        assertTrue(renderer.contains("val targetMaxHeight = PREVIEW_MAX_HEIGHT"))
-        assertTrue(renderer.contains("resolutionPolicy=FIXED_QUALITY"))
+        assertTrue(renderer.contains("val targetMaxWidth = minOf(request.sourceWidth, tier.maxWidth)"))
+        assertTrue(renderer.contains("val targetMaxHeight = minOf(request.sourceHeight, tier.maxHeight)"))
+        assertTrue(renderer.contains("RawPreviewResolutionPolicy.tier(request.config.rawPriority)"))
+        assertTrue(renderer.contains("availableOutputSlots.isNotEmpty()"))
         assertTrue(renderer.contains("RAW_PREVIEW_DROPPED_BUSY"))
         assertFalse(renderer.contains("adaptiveResolutionScale"))
         assertFalse(renderer.contains("RAW_PREVIEW_ADAPTIVE_RESOLUTION"))

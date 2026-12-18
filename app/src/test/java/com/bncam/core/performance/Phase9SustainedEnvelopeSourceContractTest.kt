@@ -35,16 +35,16 @@ class Phase9SustainedEnvelopeSourceContractTest {
         assertTrue(tracker.contains("systemEnvelope.qualityAdaptationApplied\", false"))
         assertFalse(tracker.contains("setResolution"))
         assertFalse(tracker.contains("frameCount ="))
-        assertTrue(resolution.contains("QUALITY_MAX_WIDTH = 1024"))
-        assertTrue(resolution.contains("QUALITY_MAX_HEIGHT = 768"))
+        assertTrue(resolution.contains("QUALITY_MAX_WIDTH = Int.MAX_VALUE"))
+        assertTrue(resolution.contains("QUALITY_MAX_HEIGHT = Int.MAX_VALUE"))
     }
 
     @Test
     fun `raw cadence remains timestamp based sustained measurement`() {
         val cadence = read("src/main/java/com/bncam/ui/screens/capture/RawPreviewCadenceDiagnostics.kt")
         assertTrue(cadence.contains("sensorTimestampNs"))
-        assertTrue(cadence.contains("uniqueSourceFps"))
-        assertTrue(cadence.contains("presentationFps"))
+        assertTrue(cadence.contains("imageReaderSensorFps=\${fpsFromSensorTimestamps(sourceFrames)}"))
+        assertTrue(cadence.contains("actualDisplayPresentationFps=\${fpsFromTimes(presentedFrames.map { it.displayPresentNs })}"))
         assertTrue(cadence.contains("sensorToDisplayPresentMs"))
     }
 }

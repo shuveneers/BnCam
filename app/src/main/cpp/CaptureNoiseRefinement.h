@@ -3,12 +3,63 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <mutex>
+#include <string>
+#include <cstdint>
 
 namespace bncam::raw {
 struct Refinement {
     double prior=0, observedSigma=0, shot=1, read=1, confidence=0;
+    std::array<double,12> body{};
+    double effective=1, ageMs=-1, share=0;
+    const char* source="prior";
     int accepted=0, rejected=0;
     const char* status="incompatible_history";
+};
+
+// Exact ISO, coefficients and sensor domain intentionally forbid cross-regime interpolation.
+struct RecentRefinement {
+    struct Entry {
+        Refinement estimate;
+        int64_t time=0;
+    };
+    std::mutex guard;
+    std::string identity;
+    std::array<Entry,4> history{};
+
+    void resolve(int ch, Refinement& r, const std::string& key, int64_t now, bool calibrated) {
+        std::lock_guard<std::mutex> lock(guard);
+        if (key!=identity || key.empty() || calibrated) {
+            history={};
+            identity=key;
+        }
+        auto& e=history[ch];
+        r.source=calibrated ? "calibrated" : "OEM";
+        if(r.confidence>0) {
+            r.source="capture";
+            if(!calibrated && !key.empty() && r.confidence>=.30 && now>e.time)
+                e={r,now};
+        } else if(!calibrated && e.time>0 && now>e.time) {
+            double age=(now-e.time)*1e-6;
+            double distance=0,energy=0;
+            for(int i=0;i<12;i++){
+                double a=r.body[i],b=e.estimate.body[i];
+                distance+=std::abs(a-b);
+                energy+=a+b;
+            }
+            if(age>4000 || !(energy>0 && distance<.08*energy)) e={};
+            else if(std::string(r.status)=="insufficient_coverage") {
+                double decay=.65*std::exp(-age/2000);
+                r.ageMs=age;
+                r.source="recent";
+                r.confidence=e.estimate.confidence*decay;
+                // Stored corrections already contain the original confidence.
+                r.shot=1+(e.estimate.shot-1)*decay;
+                r.read=1+(e.estimate.read-1)*decay;
+            }
+        }
+        r.effective=r.share*r.shot+(1-r.share)*r.read;
+    }
 };
 
 inline double median(std::vector<double>& values) {
@@ -43,6 +94,8 @@ Refinement refine(int width,int height,int px,int py,double shot,double read,
             quad[2*(y/6)+x/6]+=z; phase[2*(y%2)+x%2]+=z;
         }
         mean/=144;
+        result.body[(j/4)*4+i/4]+=mean/16;
+        result.share+=shot*mean/(shot*mean+offset)/192;
         double var=shot*mean+offset,sd=std::sqrt(var);
         if(!valid || mean<4*sd || mean+4*sd>.985 || var<2*adcFloor)continue;
         for(int k=0;k<4;k++)
@@ -109,18 +162,37 @@ Refinement refine(int width,int height,int px,int py,double shot,double read,
     result.status="inconsistent_regions";
     if(mad>.48 || ratio<.55 || ratio>2.5)return result;
     std::sort(regions.begin(),regions.end(),[](auto a,auto b){return a.share<b.share;});
-    std::vector<double> low,high;
+
     int m=n/3;
     double l=0,h=0;
     for(int i=0;i<m;i++){
-        low.push_back(regions[i].ratio); high.push_back(regions[n-1-i].ratio);
+
         l+=regions[i].share/m; h+=regions[n-1-i].share/m;
     }
     // Fit in shot-fraction space: ratio = readScale + share*(shotScale-readScale).
     // Only extrapolate the two robust group estimates when well conditioned.
-    bool split=m>=12 && h-l>.35;
-    double slope=split?(median(high)-median(low))/(h-l):0;
-    double intercept=split?median(low)-slope*l:ratio;
+    bool split=m>=12 && h-l>.25 && read>adcFloor;
+    double slope=0,intercept=ratio;
+    // Huber regression in normalized variance space. A small ridge on both
+    // endpoints shrinks poorly supported extrapolations toward unit scale.
+    for(int pass=0;split && pass<4;pass++){
+        double aa=0,ab=0,bb=0,ay=0,by=0;
+        for(auto r:regions){
+            double x=r.share,y=1-x;
+            double error=std::abs(r.ratio-intercept-slope*x);
+            double w=r.agreement*std::min(1.,std::max(.12,1.5*mad)/std::max(error,1e-9));
+            aa+=w*x*x; ab+=w*x*y; bb+=w*y*y;
+            ay+=w*x*r.ratio; by+=w*y*r.ratio;
+        }
+        if(aa*bb-ab*ab < .008*(aa+bb)*(aa+bb)) {split=false;break;}
+        double ridge=.012*n;
+        aa+=ridge; bb+=ridge; ay+=ridge; by+=ridge;
+        double det=aa*bb-ab*ab;
+        intercept=(aa*by-ab*ay)/det;
+        slope=(bb*ay-ab*by)/det-intercept;
+        split=intercept>=0 && intercept+slope>=0 && intercept<3 && intercept+slope<3;
+    }
+    if(!split){slope=0;intercept=ratio;}
     result.confidence=std::min(1.,(n-8)/56.)*std::min(1.,coverage/9.)*
         agreement*(1.-double(outliers)/n)*std::clamp((.48-mad)/.27,0.,1.)*
         (.70+.30*(h-l))*(1.-.4*trust);
@@ -128,7 +200,8 @@ Refinement refine(int width,int height,int px,int py,double shot,double read,
         return 1+result.confidence*std::clamp(target-1.,-.16,split?.75:.55);
     };
     result.shot=blend(intercept+slope);
-    result.read=blend(intercept);
+    result.read=read>adcFloor ? std::max(adcFloor/read,blend(intercept)) : 1;
+    result.effective=result.share*result.shot+(1-result.share)*result.read;
     result.status=split?"shot_read":"bounded";
     return result;
 }

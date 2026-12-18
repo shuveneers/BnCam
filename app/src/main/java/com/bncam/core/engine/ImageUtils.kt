@@ -169,7 +169,8 @@ object ImageUtils {
         lensShadingMap: FloatArray? = null,
         lensShadingColumns: Int = 0,
         lensShadingRows: Int = 0,
-        lensShadingActiveRect: IntArray? = null
+        lensShadingActiveRect: IntArray? = null,
+        preserveExactWb: Boolean = false
     ): IntArray? {
         if (!nativeEngineAvailable || retainedHardwareBuffer == 0L || !outputRgba.isDirect) {
             return null
@@ -217,7 +218,8 @@ object ImageUtils {
                 lensShadingMap,
                 lensShadingColumns,
                 lensShadingRows,
-                lensShadingActiveRect
+                lensShadingActiveRect,
+                preserveExactWb
             )
         } catch (t: Throwable) {
             Log.w(TAG, "RAW preview render failed", t)
@@ -751,6 +753,9 @@ object ImageUtils {
                 } ?: (colorMatrix?.fromMetadata ?: false),
                 spectraProcessingEnabled = spectraRequestedByProfile,
                 physicalNoiseSo = physicalNoiseSo,
+                refinementSensor = finalCal?.base?.physicalCameraId.orEmpty(),
+                refinementSource = spectraSnapshot?.physicalNoiseEffectiveSource ?: "unknown",
+                refinementTimestamp = captureResult?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
                 fusionGrid = finalCal?.fusionGrid16x12?.takeIf { it.length == 384 }?.let { grid ->
                     FloatArray(192) { k -> grid.substring(2*k,2*k+2).toInt(16)/255f }
                 },
@@ -1091,34 +1096,20 @@ object ImageUtils {
             bufferWidth = anchor.width,
             bufferHeight = anchor.height
         )
-        // The runtime profile is refined from the first real Camera2 Image before it is offered
-        // to the preview/ring-buffer path. Reuse that exact visible payload rect here so RAW
-        // preview, Vulkan canonicalization/merge and the RAW16 DNG master share one crop contract.
-        val runtimeGeometry = com.bncam.core.runtime.RawPipelineRuntimeOwner.getProfile()
-            ?.takeIf { profile ->
-                profile.format == sourceFormat &&
-                    profile.geometry.bufferWidth == anchor.width &&
-                    profile.geometry.bufferHeight == anchor.height
-            }
-            ?.geometry
-        val cropLeft = runtimeGeometry?.cropLeft ?: spatial.bufferCropLeft
-        val cropTop = runtimeGeometry?.cropTop ?: spatial.bufferCropTop
-        val cropWidth = runtimeGeometry?.cropWidth ?: spatial.bufferCropWidth
-        val cropHeight = runtimeGeometry?.cropHeight ?: spatial.bufferCropHeight
+        // A queued capture can outlive its preview session. Resolve from the leased
+        // buffers and their physical characteristics, never another session's profile.
+        if (selected.any { it.width != anchor.width || it.height != anchor.height }) return null
+        val cropLeft = spatial.bufferCropLeft
+        val cropTop = spatial.bufferCropTop
+        val cropWidth = spatial.bufferCropWidth
+        val cropHeight = spatial.bufferCropHeight
         val crop = intArrayOf(cropLeft, cropTop, cropWidth, cropHeight)
-        if (runtimeGeometry != null) {
-            val event =
-                "route=$route format=$sourceFormat buffer=${anchor.width}x${anchor.height} " +
-                    "crop=$cropLeft,$cropTop,${cropWidth}x$cropHeight " +
-                    "baseline=${spatial.bufferCropLeft},${spatial.bufferCropTop}," +
-                    "${spatial.bufferCropWidth}x${spatial.bufferCropHeight}"
-            Log.i(TAG, "RAW_VISIBLE_PAYLOAD_CONSUMED $event")
-            com.bncam.core.debug.DeviceTelemetryLogger.logEvent("RAW_VISIBLE_PAYLOAD_CONSUMED", event)
-        }
+        Log.i(TAG, "RAW_VISIBLE_PAYLOAD_CONSUMED route=$route format=$sourceFormat " +
+            "buffer=${anchor.width}x${anchor.height} crop=$cropLeft,$cropTop,${cropWidth}x$cropHeight")
         val baseCfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
             ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
-        val phaseX = (runtimeGeometry?.cfaPhaseX ?: spatial.cfaOffsetX) and 1
-        val phaseY = (runtimeGeometry?.cfaPhaseY ?: spatial.cfaOffsetY) and 1
+        val phaseX = spatial.cfaOffsetX and 1
+        val phaseY = spatial.cfaOffsetY and 1
         val phaseMask = phaseX or (phaseY shl 1)
         val localCfa = baseCfa xor phaseMask
         val whiteLevel = payloadWhiteLevel.coerceIn(1, 65535)
@@ -1530,6 +1521,9 @@ object ImageUtils {
         colorMatrixFromMetadata: Boolean,
         spectraProcessingEnabled: Boolean,
         physicalNoiseSo: DoubleArray,
+        refinementSensor: String,
+        refinementSource: String,
+        refinementTimestamp: Long,
         fusionGrid: FloatArray?,
         physicalFusionVarianceScale: Float,
         spectraPostRawSensitivityBoost: Int,
@@ -1721,6 +1715,7 @@ object ImageUtils {
         lensShadingMap: FloatArray?,
         lensShadingColumns: Int,
         lensShadingRows: Int,
-        lensShadingActiveRect: IntArray?
+        lensShadingActiveRect: IntArray?,
+        preserveExactWb: Boolean
     ): IntArray?
 }

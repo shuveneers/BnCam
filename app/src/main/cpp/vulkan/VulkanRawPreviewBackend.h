@@ -60,6 +60,7 @@ struct RawPreviewGpuRequest {
     std::array<std::int32_t, 4> lensShadingActiveRect{0, 0, 0, 0};
     std::uint32_t captureSensitivityIso = 100;
     float captureExposureTimeMs = 0.0f;
+    float postRawGain = 1.0f;
     float physicalGreenNoiseS = 0.0f;
     float physicalGreenNoiseO = 0.0f;
     float physicalNoiseConfidence = 0.0f;
@@ -346,9 +347,6 @@ private:
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     // Scalar temporal state only. The statistics buffer is cleared every frame, so the previous
     // implementation's shader-side EMA always re-read zero and never actually smoothed.
-    float previousExposureGain_ = 0.0f;
-    std::int32_t lastCompletedGeneration_ = -1;
-    std::int64_t lastCompletedTimestampNs_ = 0;
     VmaAllocator allocator_ = nullptr;
     std::uint32_t currentFrameSlot_ = 0u;
     std::array<FrameSlot, RAW_PREVIEW_FRAMES_IN_FLIGHT> slots_;

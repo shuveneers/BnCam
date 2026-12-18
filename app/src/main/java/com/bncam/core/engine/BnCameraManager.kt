@@ -175,6 +175,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.bncam.core.runtime.RawStreamPriority
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
@@ -276,6 +278,7 @@ data class PipelineIdentity(
     val width: Int,
     val height: Int,
     val maxImages: Int,
+    val rawPriority: RawStreamPriority = RawStreamPriority.RESOLUTION,
     val rawPreviewBindingSignature: String = "none",
     val rawPreviewFormatCode: Int? = null,
     val vendorConfigSignature: String = "none",
@@ -296,7 +299,7 @@ data class PipelineIdentity(
                 backendRoute == other.backendRoute &&
                 width == other.width &&
                 height == other.height &&
-                maxImages == other.maxImages &&
+                rawPriority == other.rawPriority && maxImages == other.maxImages &&
                 vendorConfigSignature == other.vendorConfigSignature
     }
 }
@@ -1201,6 +1204,7 @@ class BnCameraManager(private val context: Context) {
 
     @Volatile
     private var latestDefaultRawMotion: RawMotionMeasurement? = null
+    @Volatile private var motionPublishedNs = 0L
 
     @Volatile
     private var latestDefaultRawMotionGeneration: Int = -1
@@ -1231,10 +1235,23 @@ class BnCameraManager(private val context: Context) {
 
     @Volatile
     private var activeResolvedAntibandingMode: Int? = null
+    @Volatile
+    private var requestedRawAntibandingMode: Int? = null
+
+    // BnC Auto sets shutter and ISO with HAL AE disabled. A fixed user
+    // frequency still applies if the HAL advertises only AUTO or OFF.
+    private fun rawAntibandingMode(): Int? {
+        val requested = requestedRawAntibandingMode
+        return if (bnAutoEnabled() && requested != null) requested else activeResolvedAntibandingMode
+    }
 
     // One stabilized Camera2 flicker authority per active pipeline generation. The raw HAL
     // statistic is deliberately not allowed to rewrite shutter/FPS on a single-frame observation.
     private val rawFlickerStabilityTracker = RawFlickerStabilityTracker()
+    private val bnAutoMains = com.bncam.core.capture.BnAutoMainsDetector()
+    @Volatile private var meteredMains: Pair<String, RawFlickerConstraint>? = null
+    private data class WarmTiming(val key: String, val exposure: Long, val iso: Int)
+    @Volatile private var publishedWarmTiming: WarmTiming? = null
 
     // BnC Auto sensor metering is intentionally independent from preview frame delivery.
     private val bnAutoControlPacing = com.bncam.core.capture.BnAutoControlPacing(continuousTrajectory = true)
@@ -2205,14 +2222,15 @@ class BnCameraManager(private val context: Context) {
             ensureRawPreviewConfig(recentMetadata, generation)
         }
 
-        val offered = ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer ->
+        val offered = ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer, geometry ->
             if (generation == pipelineGeneration && source == targetViewfinderSource &&
                 generation == targetViewfinderGeneration && routeRevision == rawPreviewRouteRevision
             ) {
                 rawPreviewRenderer.offerBorrowedHardwareBuffer(
                     buffer = hardwareBuffer,
                     sensorTimestampNs = timestamp,
-                    pipelineGeneration = generation
+                    pipelineGeneration = generation,
+                    geometry = geometry
                 )
             }
         }
@@ -2239,7 +2257,7 @@ class BnCameraManager(private val context: Context) {
             rawPreviewConfiguredGeneration != generation
         ) return
         val timestamp = ringBuffer.latestImageTimestamp(generation) ?: return
-        ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer ->
+        ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer, geometry ->
             if (generation == pipelineGeneration && generation == targetViewfinderGeneration &&
                 source == targetViewfinderSource && routeRevision == rawPreviewRouteRevision &&
                 rawPreviewConfiguredGeneration == generation
@@ -2247,7 +2265,8 @@ class BnCameraManager(private val context: Context) {
                 rawPreviewRenderer.offerBorrowedHardwareBuffer(
                     buffer = hardwareBuffer,
                     sensorTimestampNs = timestamp,
-                    pipelineGeneration = generation
+                    pipelineGeneration = generation,
+                    geometry = geometry
                 )
             }
         }
@@ -2461,11 +2480,11 @@ class BnCameraManager(private val context: Context) {
         } else null
         val ringHandoffTrace = com.bncam.ui.screens.capture.RawPreviewTrace.beginRingHandoff()
         try {
-            ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer ->
+            ringBuffer.withBorrowedImageFrame(timestamp, generation) { hardwareBuffer, geometry ->
                 if (rawPreviewConfiguredGeneration != generation) {
                     recentMetadata?.let { ensureRawPreviewConfig(it, generation) }
                 }
-                rawPreviewRenderer.offerBorrowedHardwareBuffer(hardwareBuffer, timestamp, generation)
+                rawPreviewRenderer.offerBorrowedHardwareBuffer(hardwareBuffer, timestamp, generation, geometry = geometry)
             }
         } finally {
             com.bncam.ui.screens.capture.RawPreviewTrace.end(ringHandoffTrace)
@@ -2594,7 +2613,8 @@ class BnCameraManager(private val context: Context) {
                 ?.copyOf(4),
             dynamicWhite = physicalResult.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.takeIf { it > 0 },
             lensMap = gains, lensColumns = if (gains == null) 0 else columns,
-            lensRows = if (gains == null) 0 else rows
+            lensRows = if (gains == null) 0 else rows,
+            postRawBoost = physicalResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
         )
     }
 
@@ -2695,9 +2715,9 @@ class BnCameraManager(private val context: Context) {
                     .coerceAtLeast(1)
                 val exposureTimeNs = (calibrationResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
                     .coerceAtLeast(0L)
-                // FASE 5: automatic RAW preview exposure is owned by the signed Vulkan spatial map.
-                // Do not keep the former ISO/post-RAW-boost global multiplier as a second owner.
-                val previewExposureGain = 1.0f
+                // Only used while an exact physical capture result is unavailable.
+                val previewExposureGain = (calibrationResult?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    ?: 100).coerceIn(100, 800) / 100f
                 val previewDemosaic = if (calibrationResult != null) {
                     resolveRawPreviewDemosaic(
                         requestedBridgeMode = quality.demosaic.requestedMode.bridgeValue,
@@ -2745,6 +2765,7 @@ class BnCameraManager(private val context: Context) {
                 val config = RawPreviewRenderConfig(
                     source = source,
                     pipelineGeneration = generation,
+                    rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.RESOLUTION,
                     profileId = profileId,
                     cfaPattern = quality.cfaPattern,
                     demosaicMode = previewDemosaic.bridgeMode,
@@ -2917,13 +2938,15 @@ class BnCameraManager(private val context: Context) {
         val exposureTimeNs = (calibrationResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
             .coerceAtLeast(0L)
         // Bootstrap obeys the same ownership rule as steady-state preview.
-        val exposureGain = 1.0f
+        val exposureGain = (calibrationResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+            ?: 100).coerceIn(100, 800) / 100f
         val bootstrapCfaPattern = characteristics.get(
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT
         ) ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
         RawPreviewRenderConfig(
             source = source,
             pipelineGeneration = generation,
+            rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.RESOLUTION,
             profileId = profileId,
             cfaPattern = bootstrapCfaPattern,
             // Bootstrap is deliberately deterministic and matches the noise-robust BnCam product default.
@@ -4003,9 +4026,12 @@ class BnCameraManager(private val context: Context) {
      * selection/diagnostics elsewhere, but may not silently activate a second RAW AE controller.
      */
     private val bnAutoEngine = com.bncam.core.capture.BnAutoExposureEngine()
+    @Volatile private var shutterDecisionSummary: String? = null
     @Volatile private var bnAutoDecision: com.bncam.core.capture.BnAutoExposureDecision? = null
     @Volatile private var bnAutoLimits: com.bncam.core.capture.BnAutoSensorLimits? = null
     @Volatile private var bnAutoControlKey: String? = null
+    private data class StillEvidence(val key: String, val measuredNs: Long, val safeNs: Long, val focusing: Boolean)
+    @Volatile private var stillEvidence: StillEvidence? = null
     @Volatile private var bnAutoLastObservationElapsedNs: Long = 0L
     @Volatile private var bnAutoRealizationSummary: String = "unobserved"
 
@@ -4013,6 +4039,19 @@ class BnCameraManager(private val context: Context) {
     private var appliedExposureControl = com.bncam.core.capture.SensorExposureMode.STANDARD_AUTO
 
     init {
+        sessionTransitionScope.launch {
+            SettingsRepository(context).antiBandingFlow.distinctUntilChanged().collect { setting ->
+                enqueuePreviewControl("anti_banding", "ANTI_BANDING_SETTING") {
+                    val builder = currentCaptureRequest
+                    val device = cameraDevice
+                    if (builder != null && device != null &&
+                        requestedRawAntibandingMode != antibandingModeFromSetting(setting)) {
+                        applyAntiBanding(builder, getCachedCameraCharacteristics(device.id), setting)
+                        updatePreviewRepeatingRequest()
+                    }
+                }
+            }
+        }
         sessionTransitionScope.launch {
             SettingsRepository(context).exposureControlFlow.collect { mode ->
                 globalExposureControl = mode
@@ -4029,10 +4068,13 @@ class BnCameraManager(private val context: Context) {
         activeProfileExposurePreferences = activeProfileExposurePreferences.copy(exposureMode = mode)
         if (mode == appliedExposureControl) return
         appliedExposureControl = mode
+        resetRawFlickerAuthority("EXPOSURE_MODE_CHANGED")
+        publishedWarmTiming = null
         bnAutoEngine.reset()
         bnAutoDecision = null
         bnAutoLimits = null
         bnAutoControlKey = null
+        stillEvidence = null
         bnAutoLastObservationElapsedNs = 0L
         bnAutoRealizationSummary = "unobserved"
         activeProfileExposurePlan = null
@@ -4246,6 +4288,8 @@ class BnCameraManager(private val context: Context) {
     }
 
     private fun resetRawFlickerAuthority(reason: String, generation: Int = pipelineGeneration) {
+        meteredMains = null
+        bnAutoMains.reset()
         rawFlickerTrackerGeneration = generation
         latestRawFlickerSnapshot = rawFlickerStabilityTracker.reset()
         Log.i(tag, "RAW_FLICKER_AUTHORITY_RESET generation=$generation reason=$reason")
@@ -4256,7 +4300,7 @@ class BnCameraManager(private val context: Context) {
             isRawWarmProducer = isActiveRawWarmProducer()
         )
         if (!rawOwnsDynamicFlicker || generation != pipelineGeneration ||
-            activeResolvedAntibandingMode != CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            rawAntibandingMode() != CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
         ) return
 
         if (rawFlickerTrackerGeneration != generation) {
@@ -4316,13 +4360,16 @@ class BnCameraManager(private val context: Context) {
                 isRawWarmProducer = isActiveRawWarmProducer()
             )
         ) return
+        // The next exact RAW pair updates BnC Auto without rebuilding
+        // all Camera2 controls or disturbing the frame-rate contract.
+        if (bnAutoEnabled()) return
         enqueuePreviewControl("flicker_cadence", "FLICKER_AUTHORITY_CHANGED:${next.stableFrequency}") {
             updatePreviewRepeatingRequest()
         }
     }
 
     private fun resolveDefaultRawFlickerConstraint(): RawFlickerConstraint {
-        return when (activeResolvedAntibandingMode) {
+        return when (rawAntibandingMode()) {
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ -> RawFlickerConstraint(
                 frequency = RawFlickerFrequency.HZ_50,
                 source = "RESOLVED_ANTIBANDING_50HZ"
@@ -4332,6 +4379,8 @@ class BnCameraManager(private val context: Context) {
                 source = "RESOLVED_ANTIBANDING_60HZ"
             )
             CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO -> {
+                if (bnAutoEnabled()) meteredMains?.takeIf { it.first == bnAutoControlKey }
+                    ?.let { return it.second }
                 val stable = latestRawFlickerSnapshot.takeIf {
                     rawFlickerTrackerGeneration == pipelineGeneration
                 }
@@ -4357,6 +4406,7 @@ class BnCameraManager(private val context: Context) {
         generation: Int
     ) {
         latestDefaultRawMotion = measurement
+        motionPublishedNs = android.os.SystemClock.elapsedRealtimeNanos()
         latestDefaultRawMotionGeneration = generation
         // BnC Auto alone owns exposure submissions. The legacy motion observer only
         // publishes evidence; rebuilding here duplicated every BN_AUTO update.
@@ -4469,7 +4519,10 @@ class BnCameraManager(private val context: Context) {
             (dynamicBlack?.getOrNull(i)?.toDouble() ?: staticBlack.getOffsetForIndex(i % 2, i / 2).toDouble()) * scale
         }
         val noise = result.get(CaptureResult.SENSOR_NOISE_PROFILE)
-        val motion = latestDefaultRawMotion?.takeIf { latestDefaultRawMotionGeneration == generation }
+        val flowAgeNs = android.os.SystemClock.elapsedRealtimeNanos() - motionPublishedNs
+        val motion = latestDefaultRawMotion?.takeIf {
+            latestDefaultRawMotionGeneration == generation && flowAgeNs in 0..200_000_000L
+        }
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
             ?.let { com.bncam.core.quality.NoiseModelCfaPattern.entries.getOrNull(it) }
         val measured = if (noise?.size == 4 && cfa != null) DoubleArray(8).also { so ->
@@ -4492,15 +4545,35 @@ class BnCameraManager(private val context: Context) {
             raw10, blacks, if (raw10) 1023.0 else sensorWhite, image.timestamp, exposure, iso,
             noise?.map { it.first }?.average(), noise?.map { it.second }?.average(), motion
         )?.copy(measuredSo = measured, colorMatrixWb = transform,
+            flowAgeNs = if (motion != null) flowAgeNs else -1L,
+            focusChanging = result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING ||
+                result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN,
             candidateModel = com.bncam.data.settings.PhysicalNoiseModelRuntimeRegistry.exposureModel(identity.selectedLensId)) ?: return
         val meteredNs = android.os.SystemClock.elapsedRealtimeNanos()
         val previous = bnAutoDecision
+        if (rawAntibandingMode() == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) {
+            val hal = latestRawFlickerSnapshot.stableFrequency.takeIf {
+                rawFlickerTrackerGeneration == generation
+            } ?: RawFlickerFrequency.NONE
+            val detected = bnAutoMains.observe(key, observation,
+                result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L, hal)
+            if (generation != pipelineGeneration || key != bnAutoControlKey || !bnAutoEnabled()) return
+            if (meteredMains?.second != detected) {
+                meteredMains = key to detected
+                Log.i(tag, "BN_AUTO_MAINS key=$key source=${detected.source} frequency=${detected.frequency}")
+            }
+        }
         val flickerConstraint = resolveDefaultRawFlickerConstraint()
-        val next = bnAutoEngine.observe(key, limits, observation, flickerConstraint,
+        val measuredObservation = if (rawAntibandingMode() == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO &&
+            bnAutoMains.illuminationOnly(key, observation.timestampNs))
+            observation.copy(confirmedRowModulation = true) else observation
+        val next = bnAutoEngine.observe(key, limits, measuredObservation, flickerConstraint,
             activeProfileExposurePreferences.captureEvBias + currentEvOffset,
             committedDecision = previous, continuousTransitions = true,
             observedFramePeriodNs = bnAutoControlPacing.measuredFramePeriodNs(key) ?: limits.minStreamFrameDurationNs)
         if (generation != pipelineGeneration || key != bnAutoControlKey || !bnAutoEnabled()) return
+        val observedAt = if (sensorClockComparable) image.timestamp else rawReceivedNs
+        stillEvidence = StillEvidence(key, observedAt, next.targetExposureNs, observation.focusChanging)
         bnAutoLastObservationElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
         // Keep the last *submitted* target authoritative until pacing accepts the candidate.
         // This avoids rebuilding Camera2 repeating requests for each noisy RAW observation.
@@ -4517,9 +4590,14 @@ class BnCameraManager(private val context: Context) {
             Log.i("BNCAM_BN_AUTO_LOOP", bnAutoTraceSummary)
         }
         val warmRequest = next.warmAllocation(limits, flickerConstraint)
-        val previousWarm = previous?.warmAllocation(limits, flickerConstraint)
-        if ((previousWarm == null || bnAutoControlPacing.shouldSubmit(
-                key, image.timestamp, previousWarm.exposureTimeNs, previousWarm.sensitivityIso,
+        // Reallocating the previous product with the NEW frequency can
+        // hide the required timing change. Compare the submitted request.
+        val previousWarm = publishedWarmTiming?.takeIf { it.key == key }
+        val needsAlignment = previousWarm != null && flickerConstraint.periodNs != null &&
+            !flickerConstraint.isExposureAligned(previousWarm.exposure) &&
+            flickerConstraint.isExposureAligned(warmRequest.exposureTimeNs)
+        if ((previousWarm == null || needsAlignment || bnAutoControlPacing.shouldSubmit(
+                key, image.timestamp, previousWarm.exposure, previousWarm.iso,
                 warmRequest.exposureTimeNs, warmRequest.sensitivityIso, next.limitingConstraint)) &&
             bnAutoFeedbackGate.reserve(key, decisionNs)) {
             bnAutoDecision = next
@@ -4537,8 +4615,8 @@ class BnCameraManager(private val context: Context) {
             }
         } else {
             // Keep still quality current even when preview allocation has reached its bounds.
-            if (previousWarm != null && warmRequest.exposureTimeNs == previousWarm.exposureTimeNs &&
-                warmRequest.sensitivityIso == previousWarm.sensitivityIso) bnAutoDecision = next
+            if (previousWarm != null && warmRequest.exposureTimeNs == previousWarm.exposure &&
+                warmRequest.sensitivityIso == previousWarm.iso) bnAutoDecision = next
         }
     }
 
@@ -4577,7 +4655,7 @@ class BnCameraManager(private val context: Context) {
     }
 
     private suspend fun acquireBnAutoLongExposure(
-        target: com.bncam.core.capture.BnAutoExposureDecision,
+        requested: com.bncam.core.capture.BnAutoExposureDecision,
         recipe: com.bncam.core.capture.CaptureRecipe,
         activeLens: LensInfo,
         focusContext: FocusCaptureContext
@@ -4602,6 +4680,24 @@ class BnCameraManager(private val context: Context) {
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+        val limits = checkNotNull(bnAutoLimits)
+        val evidence = stillEvidence
+        val age = evidence?.let { android.os.SystemClock.elapsedRealtimeNanos() - it.measuredNs } ?: Long.MAX_VALUE
+        val period = limits.minStreamFrameDurationNs
+        val projectedAge = if (age in 0L..1_000_000_000L)
+            age + period + requested.targetExposureNs / 2 else Long.MAX_VALUE
+        val fresh = evidence != null && evidence.key == bnAutoControlKey && !evidence.focusing &&
+            projectedAge <= (5 * period).coerceIn(110_000_000L, 300_000_000L)
+        val safeNs = if (fresh) checkNotNull(evidence).safeNs else minOf(period, limits.fallbackHandheldNs)
+        val target = if (requested.targetExposureNs <= safeNs) requested else {
+            val shorter = checkNotNull(com.bncam.core.capture.DefaultRawExposureAllocator.allocate(
+                requested.exposureProduct, safeNs, limits.physicalBounds, resolveDefaultRawFlickerConstraint(),
+                preferHeldFlickerShutter = false))
+            requested.copy(targetExposureNs = shorter.exposureTimeNs, targetISO = shorter.sensitivityIso,
+                frameDurationNs = maxOf(period, shorter.frameDurationNs))
+        }
+        traceCaptureRuntime("BN_AUTO_STILL_CHECK ageNs=$age projectedAgeNs=$projectedAge fresh=$fresh focus=${evidence?.focusing} " +
+            "requestedNs=${requested.targetExposureNs} safeNs=$safeNs chosenNs=${target.targetExposureNs} iso=${target.targetISO}")
         builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, target.targetExposureNs)
         builder.set(CaptureRequest.SENSOR_SENSITIVITY, target.targetISO)
         builder.set(CaptureRequest.SENSOR_FRAME_DURATION, target.frameDurationNs)
@@ -4631,7 +4727,7 @@ class BnCameraManager(private val context: Context) {
                 }
                 ringBuffer.addMetadata(timestamp, result, generation,
                     controlRequestEpochTracker.resolveTag(request.tag, generation).provenance, snapshot)
-                observeBnAutoRealization(request, result, generation)
+                observeBnAutoRealization(request, result, generation, target)
                 completed.complete(timestamp)
             }
             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
@@ -4683,7 +4779,8 @@ class BnCameraManager(private val context: Context) {
         }
     }
 
-    private fun observeBnAutoRealization(request: CaptureRequest, result: TotalCaptureResult, generation: Int) {
+    private fun observeBnAutoRealization(request: CaptureRequest, result: TotalCaptureResult, generation: Int,
+        still: com.bncam.core.capture.BnAutoExposureDecision? = null) {
         if (!bnAutoEnabled() || generation != pipelineGeneration ||
             request.get(CaptureRequest.CONTROL_AE_MODE) != CaptureRequest.CONTROL_AE_MODE_OFF) return
         val physicalId = synchronized(pipelineLock) { activePipelineIdentity?.physicalCameraId }
@@ -4702,7 +4799,7 @@ class BnCameraManager(private val context: Context) {
             kotlin.math.abs(actualFrame - requestedFrame) <= maxOf(100_000L, requestedFrame / 50)
         val flicker = resolveDefaultRawFlickerConstraint()
         val lightPeriodNs = flicker.periodNs
-        val controllerMotionEvidence = bnAutoDecision?.reason
+        val controllerMotionEvidence = (still ?: bnAutoDecision)?.reason
             ?.substringAfter("motionEvidence=", "UNAVAILABLE")?.substringBefore(";")
         val resultExposure = actual.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         val flickerRealization = when {
@@ -4712,7 +4809,11 @@ class BnCameraManager(private val context: Context) {
             resultExposure < lightPeriodNs -> "SHORT_EXPOSURE_FLICKER_RISK"
             else -> "LIGHT_PERIOD_MISMATCH"
         }
-        bnAutoRealizationSummary = truth.summary() + ";requestedFrameDurationNs=$requestedFrame;" +
+        val realized = (resultExposure ?: 0L).toDouble() * (actual.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)
+        val requested = (request.get(CaptureRequest.SENSOR_EXPOSURE_TIME) ?: 0L).toDouble() *
+            (request.get(CaptureRequest.SENSOR_SENSITIVITY) ?: 0)
+        val scope = if (still == null) "preview" else "still"
+        bnAutoRealizationSummary = "scope=$scope;realizedProduct=$realized;requestErrorEv=${kotlin.math.log2(realized/requested)};" + truth.summary() + ";requestedFrameDurationNs=$requestedFrame;" +
             "frameDurationMatches=$frameMatches;flickerSource=${flicker.source};" +
             "flickerPeriodNs=${flicker.periodNs};flickerRealization=$flickerRealization;" +
             "actualExposureNs=$resultExposure;actualFrameDurationNs=$actualFrame;" +
@@ -5651,6 +5752,7 @@ class BnCameraManager(private val context: Context) {
             val exposure = request.get(CaptureRequest.SENSOR_EXPOSURE_TIME)
             val iso = request.get(CaptureRequest.SENSOR_SENSITIVITY)
             if (key != null && exposure != null && iso != null) {
+                publishedWarmTiming = WarmTiming(key, exposure, iso)
                 bnAutoFeedbackGate.submitted(key, prepared.tag.controlRequestEpoch, submittedNs, exposure, iso)
                 Log.d("BNCAM_BN_AUTO_LOOP", "event=REQUEST_SUBMITTED epoch=${prepared.tag.controlRequestEpoch} " +
                     "submittedNs=$submittedNs camera2SubmitNs=${submittedNs - submitStartedNs}")
@@ -7002,7 +7104,8 @@ class BnCameraManager(private val context: Context) {
         map: android.hardware.camera2.params.StreamConfigurationMap?,
         format: Int
     ): Boolean {
-        return map?.getOutputSizes(format)?.isNotEmpty() == true
+        return if (format == ImageFormat.RAW10 || format == ImageFormat.RAW_SENSOR)
+            map.rawSizes(format).isNotEmpty() else map?.getOutputSizes(format)?.isNotEmpty() == true
     }
 
     private fun configureNearZslTimestampObservability(cameraId: String) {
@@ -7349,7 +7452,11 @@ class BnCameraManager(private val context: Context) {
         }
 
         val standardMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val standardSizes = standardMap?.getOutputSizes(effectiveFormat)?.toList().orEmpty()
+        val rawStream = effectiveFormat == ImageFormat.RAW10 || effectiveFormat == ImageFormat.RAW_SENSOR
+        val rawPriority = if (rawStream) SettingsRepository(context).rawStreamPriorityFlow.first()
+            else RawStreamPriority.RESOLUTION
+        val regular = standardMap?.getOutputSizes(effectiveFormat)?.toList().orEmpty()
+        val standardSizes = if (rawStream) standardMap.rawSizes(effectiveFormat) else regular
         var recommendedSizes = emptyList<android.util.Size>()
 
         try {
@@ -7439,14 +7546,19 @@ class BnCameraManager(private val context: Context) {
                 else -> "STANDARD_YUV_GEOMETRY_FALLBACK"
             }
         } else {
-            // RAW remains a still-master stream: only the standard Camera2 list is authoritative.
-            val selectedRawExtents = standardFullFov.ifEmpty { standardSizes.map { it.extent() } }
-            availableSizes = selectByExtent(standardSizes, selectedRawExtents)
-            geometrySource = if (standardFullFov.isNotEmpty()) {
-                "STANDARD_RAW_FULL_FOV"
-            } else {
-                "STANDARD_RAW_GEOMETRY_FALLBACK"
-            }
+            val pixel = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val chosen = CameraStreamGeometryPolicy.selectRaw(
+                modes = standardSizes.map { size ->
+                    val duration = runCatching { standardMap?.getOutputMinFrameDuration(effectiveFormat, size) }
+                        .getOrNull() ?: 0L
+                    CameraStreamGeometryPolicy.RawMode(size.extent(), duration, size !in regular)
+                },
+                active = CameraStreamGeometryPolicy.Extent(sensorWidth, sensorHeight),
+                pixel = pixel?.extent(),
+                preferFps = rawPriority == RawStreamPriority.FPS
+            ) ?: return null
+            availableSizes = standardSizes.filter { it.extent() == chosen.size }
+            geometrySource = "RAW_${rawPriority.name}_minNs=${chosen.durationNs}_highList=${chosen.slowList}"
         }
 
         val bestSize = availableSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: run {
@@ -7503,6 +7615,7 @@ class BnCameraManager(private val context: Context) {
             width = bestSize.width,
             height = bestSize.height,
             maxImages = maxImages,
+            rawPriority = rawPriority,
             rawPreviewBindingSignature = rawPreviewBinding.signature,
             rawPreviewFormatCode = rawPreviewBinding.formatCode,
             vendorConfigSignature = vendorFingerprint.signature,
@@ -7536,6 +7649,7 @@ class BnCameraManager(private val context: Context) {
         if (previous.lensRole != requested.lensRole) reasons += "LENS_ROLE_CHANGED"
         if (previous.backendRoute != requested.backendRoute) reasons += "BACKEND_ROUTE_CHANGED"
         if (previous.width != requested.width || previous.height != requested.height) reasons += "BUFFER_SIZE_CHANGED"
+        if (previous.rawPriority != requested.rawPriority) reasons += "RAW_STREAM_PRIORITY_CHANGED"
         if (previous.maxImages != requested.maxImages) reasons += "MAX_IMAGES_CHANGED"
         if (previous.rawPreviewBindingSignature != requested.rawPreviewBindingSignature) {
             reasons += "RAW_PREVIEW_BINDING_CHANGED"
@@ -7554,7 +7668,7 @@ class BnCameraManager(private val context: Context) {
                 "format=${formatName(bufferFormat)} camera=$logicalCameraId physical=${physicalCameraId ?: "none"} " +
                 "cameraRoute=$cameraRouteKind " +
                 "lensRole=${lensRole ?: "none"} route=$backendRoute size=${width}x$height maxImages=$maxImages " +
-                "rawPreviewBinding=$rawPreviewBindingSignature vendorSig=$vendorConfigSignature " +
+                "rawPriority=$rawPriority rawPreviewBinding=$rawPreviewBindingSignature vendorSig=$vendorConfigSignature " +
                 "vendorSessionRebuildRequired=$vendorSessionRebuildRequired"
     }
 
@@ -8593,7 +8707,8 @@ class BnCameraManager(private val context: Context) {
         map: android.hardware.camera2.params.StreamConfigurationMap,
         formatCode: Int,
         fallbackWidth: Int,
-        fallbackHeight: Int
+        fallbackHeight: Int,
+        priority: RawStreamPriority
     ): Pair<android.util.Size, Boolean> {
         val advertised = runCatching { map.getOutputSizes(formatCode)?.toList().orEmpty() }
             .getOrDefault(emptyList())
@@ -8614,13 +8729,9 @@ class BnCameraManager(private val context: Context) {
                 runCatching { map.getOutputMinFrameDuration(formatCode, size) }.getOrDefault(0L)
             )
         }
-        val thirtyFpsNs = 33_333_334L
-        val fast = candidates.filter { it.durationNs <= 0L || it.durationNs <= thirtyFpsNs }
-        val pool = fast.ifEmpty { candidates }
-        val selected = pool.maxWithOrNull(
-            compareBy<Candidate> { it.size.width.toLong() * it.size.height.toLong() }
-                .thenByDescending { if (it.durationNs > 0L) -it.durationNs else Long.MIN_VALUE }
-        )?.size ?: android.util.Size(fallbackWidth, fallbackHeight)
+        val selected = candidates.maxWithOrNull(compareBy<Candidate> {
+            if (priority == RawStreamPriority.FPS && it.durationNs > 0) 1_000_000_000L / it.durationNs else 0L
+        }.thenBy { it.size.width.toLong()*it.size.height })?.size ?: android.util.Size(fallbackWidth, fallbackHeight)
         return selected to true
     }
 
@@ -8664,8 +8775,21 @@ class BnCameraManager(private val context: Context) {
             map = map,
             formatCode = requestedCode,
             fallbackWidth = identity.width,
-            fallbackHeight = identity.height
+            fallbackHeight = identity.height,
+            priority = identity.rawPriority
         )
+        if (identity.rawPriority == RawStreamPriority.RESOLUTION &&
+            (size.width < identity.width || size.height < identity.height)) {
+            closeCustomRawPreviewReader("use_full_master_for_native_preview")
+            customRawPreviewDisabledGeneration = generation
+            return null
+        }
+        val relativeAspect = size.width.toDouble() * identity.height / (size.height.toDouble() * identity.width)
+        if (kotlin.math.abs(relativeAspect - 1.0) > .025) {
+            closeCustomRawPreviewReader("custom_preview_fov_mismatch")
+            customRawPreviewDisabledGeneration = generation
+            return null
+        }
         val existing = customRawPreviewBinding
         if (existing != null && existing.source == source && existing.formatCode == requestedCode &&
             existing.width == size.width && existing.height == size.height && existing.generation == generation &&
@@ -8698,7 +8822,14 @@ class BnCameraManager(private val context: Context) {
             val image = runCatching { available.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             val rawImageTrace = com.bncam.ui.screens.capture.RawPreviewTrace.beginImageAvailable()
             try {
-                if (generation != pipelineGeneration || customRawPreviewBinding != binding) return@setOnImageAvailableListener
+                if (generation != pipelineGeneration || customRawPreviewBinding != binding ||
+                    available !== customRawPreviewReader) return@setOnImageAvailableListener
+                if (image.width != size.width || image.height != size.height || image.format != requestedCode ||
+                    image.cropRect != android.graphics.Rect(0,0,size.width,size.height)) {
+                    customRawPreviewDisabledGeneration = generation
+                    customRawPreviewPresentedReadyGeneration = -1
+                    return@setOnImageAvailableListener
+                }
                 if (targetViewfinderSource != source || targetViewfinderGeneration != generation) {
                     return@setOnImageAvailableListener
                 }
@@ -8719,6 +8850,11 @@ class BnCameraManager(private val context: Context) {
                     return@setOnImageAvailableListener
                 }
                 val hardwareBuffer = runCatching { image.hardwareBuffer }.getOrNull()
+                if (hardwareBuffer != null && (hardwareBuffer.width != size.width || hardwareBuffer.height != size.height)) {
+                    customRawPreviewDisabledGeneration = generation
+                    customRawPreviewPresentedReadyGeneration = -1
+                    return@setOnImageAvailableListener
+                }
                 if (hardwareBuffer != null && rawPreviewConfiguredGeneration == generation) {
                     // Input arrival and renderer publication are not display proof. Keep the
                     // canonical warm RAW ring authoritative until this custom frame is EGL PRESENTED.
@@ -8768,6 +8904,61 @@ class BnCameraManager(private val context: Context) {
             previewWidth = previewWidth,
             previewHeight = previewHeight
         )
+    }
+
+    // Accessed only by the camera background handler. A failed producer gets
+    // one rebuild until a sustained run of valid frames proves recovery.
+    private var geometryRetryKey = ""
+    private var geometryFailures = 0
+    private var geometryGoodFrames = 0
+    private var geometryRetried = false
+
+    private fun validatedRawGeometry(image: android.media.Image, id: PipelineIdentity, generation: Int): com.bncam.core.runtime.RawFrameGeometry? {
+        if (generation != pipelineGeneration) return null
+        if (id.bufferFormat != ImageFormat.RAW_SENSOR && id.bufferFormat != ImageFormat.RAW10) return null
+        val sensor = id.physicalCameraId ?: id.logicalCameraId
+        val key = "$sensor:${id.bufferFormat}:${id.width}x${id.height}"
+        if (geometryRetryKey != key) {
+            geometryRetryKey = key
+            geometryRetried = false
+            geometryFailures = 0
+            geometryGoodFrames = 0
+        }
+        val profile = com.bncam.core.runtime.RawPipelineRuntimeOwner.getProfile()
+        val reader = imageReader
+        val crop = image.cropRect
+        val plane = image.planes.firstOrNull()
+        val layout = plane?.let {
+            val b = it.buffer
+            com.bncam.core.runtime.RawFrameLayout(image.width, image.height, image.format == ImageFormat.RAW10,
+                it.rowStride, it.pixelStride, b.position(), b.limit(), b.capacity())
+        }
+        val valid = profile != null && profile.sessionGeneration == generation &&
+            profile.physicalCameraId == sensor && profile.format == id.bufferFormat &&
+            reader?.width == id.width && reader.height == id.height && reader.imageFormat == id.bufferFormat &&
+            image.format == id.bufferFormat && layout?.matches(id.width, id.height) == true &&
+            crop.contains(profile.geometry.visibleRawRect) && crop.left >= 0 && crop.top >= 0 &&
+            crop.right <= id.width && crop.bottom <= id.height
+        if (generation != pipelineGeneration) return null
+        if (valid) {
+            geometryFailures = 0
+            if (++geometryGoodFrames >= 60) geometryRetried = false
+            return com.bncam.core.runtime.RawFrameGeometry(sensor, generation, image.timestamp,
+                checkNotNull(profile).geometry.captureGeometry, checkNotNull(layout),
+                crop.left, crop.top, crop.right, crop.bottom)
+        }
+        geometryGoodFrames = 0
+        if (++geometryFailures <= 3 || geometryFailures % 120 == 0) {
+            Log.e(tag, "RAW_GEOMETRY_REJECT key=$key generation=$generation ts=${image.timestamp} " +
+                "reader=${reader?.width}x${reader?.height} crop=$crop layout=$layout expected=${profile?.geometry?.visibleRawRect} " +
+                "failures=$geometryFailures retry=$geometryRetried")
+        }
+        val surface = lastPreviewSurface
+        if (geometryFailures >= 3 && !geometryRetried && !isPipelineResetting && surface?.isValid == true) {
+            geometryRetried = true
+            softResetPipeline(surface, id.requestedFrameSource, id.requestedProfileId, true, "RAW_GEOMETRY_MISMATCH")
+        }
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -8918,7 +9109,7 @@ class BnCameraManager(private val context: Context) {
                 sessionGeneration = startGeneration,
                 bufferWidth = requestedIdentity.width,
                 bufferHeight = requestedIdentity.height,
-                rowStride = rowStrideEstimate
+                rawPriority = requestedIdentity.rawPriority, rowStride = rowStrideEstimate
             )
 
             var frameCounter = 0
@@ -8937,6 +9128,9 @@ class BnCameraManager(private val context: Context) {
                         staleFramesDropped++
                         return
                     }
+                    val frameGeometry = validatedRawGeometry(image, requestedIdentity, startGeneration)
+                    if (frameGeometry == null && (requestedIdentity.bufferFormat == ImageFormat.RAW_SENSOR ||
+                            requestedIdentity.bufferFormat == ImageFormat.RAW10)) return
                     RawPreviewCadenceDiagnostics.sourceArrived(
                         source = ViewfinderEffectiveSource.fromImageFormat(requestedIdentity.bufferFormat),
                         generation = startGeneration,
@@ -8948,7 +9142,7 @@ class BnCameraManager(private val context: Context) {
                         sensorTimestampNs = image.timestamp,
                         origin = "authoritative_raw_image_reader"
                     )
-                    if (frameCounter == 0 &&
+                    if (frameGeometry != null && (frameCounter == 0 || frameGeometry.stream.rowStride != frameGeometry.layout.row) &&
                         (requestedIdentity.bufferFormat == ImageFormat.RAW10 ||
                             requestedIdentity.bufferFormat == ImageFormat.RAW_SENSOR)
                     ) {
@@ -8960,7 +9154,8 @@ class BnCameraManager(private val context: Context) {
                     transferredToRing = ringBuffer.addImage(
                         image = image,
                         generationId = startGeneration,
-                        expectedFormat = requestedIdentity.bufferFormat
+                        expectedFormat = requestedIdentity.bufferFormat,
+                        rawGeometry = frameGeometry
                     )
                     if (transferredToRing) {
                         markViewfinderProducerFrameReady(
@@ -9588,7 +9783,7 @@ class BnCameraManager(private val context: Context) {
                     sessionGeneration = resetGeneration,
                     bufferWidth = requestedIdentity.width,
                     bufferHeight = requestedIdentity.height,
-                    rowStride = resetRowStrideEstimate
+                    rawPriority = requestedIdentity.rawPriority, rowStride = resetRowStrideEstimate
                 )
                 Log.i(
                     tag,
@@ -9616,6 +9811,9 @@ class BnCameraManager(private val context: Context) {
                             staleFramesDropped++
                             return
                         }
+                        val frameGeometry = validatedRawGeometry(image, requestedIdentity, resetGeneration)
+                        if (frameGeometry == null && (requestedIdentity.bufferFormat == ImageFormat.RAW_SENSOR ||
+                                requestedIdentity.bufferFormat == ImageFormat.RAW10)) return
                         RawPreviewCadenceDiagnostics.sourceArrived(
                             source = ViewfinderEffectiveSource.fromImageFormat(requestedIdentity.bufferFormat),
                             generation = resetGeneration,
@@ -9627,7 +9825,7 @@ class BnCameraManager(private val context: Context) {
                             sensorTimestampNs = image.timestamp,
                             origin = "authoritative_raw_image_reader_reset"
                         )
-                        if (frameCounter == 0 &&
+                        if (frameGeometry != null && (frameCounter == 0 || frameGeometry.stream.rowStride != frameGeometry.layout.row) &&
                             (requestedIdentity.bufferFormat == ImageFormat.RAW10 ||
                                 requestedIdentity.bufferFormat == ImageFormat.RAW_SENSOR)
                         ) {
@@ -9639,7 +9837,8 @@ class BnCameraManager(private val context: Context) {
                         transferredToRing = ringBuffer.addImage(
                             image = image,
                             generationId = resetGeneration,
-                            expectedFormat = requestedIdentity.bufferFormat
+                            expectedFormat = requestedIdentity.bufferFormat,
+                            rawGeometry = frameGeometry
                         )
                         if (transferredToRing) {
                             markViewfinderProducerFrameReady(
@@ -10064,6 +10263,55 @@ class BnCameraManager(private val context: Context) {
             )
         }
 
+        private fun applyAntiBanding(requestBuilder: CaptureRequest.Builder,
+                                     characteristics: CameraCharacteristics, antiBanding: String): Int? {
+            val requestedAntibanding = antibandingModeFromSetting(antiBanding)
+            val resolvedAntibanding = resolveSupportedMode(
+                setting = "Anti-banding '$antiBanding'",
+                requested = requestedAntibanding,
+                availableModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES),
+                fallbackOrder = when (requestedAntibanding) {
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ -> listOf(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                    )
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ -> listOf(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                    )
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO -> listOf(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
+                    )
+                    else -> listOf(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                    )
+                }
+            )
+            if (activeResolvedAntibandingMode != resolvedAntibanding ||
+                requestedRawAntibandingMode != requestedAntibanding) {
+                resetRawFlickerAuthority(
+                    reason = "ANTIBANDING_MODE_CHANGED:${activeResolvedAntibandingMode ?: "UNSET"}->${resolvedAntibanding ?: "UNSET"}"
+                )
+            }
+            requestedRawAntibandingMode = requestedAntibanding
+            activeResolvedAntibandingMode = resolvedAntibanding
+            resolvedAntibanding?.let {
+                requestBuilder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it)
+            }
+
+            return resolvedAntibanding
+        }
+
         private fun applyViewfinderCam2ApiSettings(
             requestBuilder: CaptureRequest.Builder,
             characteristics: CameraCharacteristics,
@@ -10293,47 +10541,7 @@ class BnCameraManager(private val context: Context) {
                 requestBuilder.set(CaptureRequest.TONEMAP_CURVE, null)
             }
 
-            val requestedAntibanding = antibandingModeFromSetting(antiBanding)
-            val resolvedAntibanding = resolveSupportedMode(
-                setting = "Anti-banding '$antiBanding'",
-                requested = requestedAntibanding,
-                availableModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES),
-                fallbackOrder = when (requestedAntibanding) {
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ -> listOf(
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
-                    )
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ -> listOf(
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
-                    )
-                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO -> listOf(
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
-                    )
-                    else -> listOf(
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
-                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
-                    )
-                }
-            )
-            if (activeResolvedAntibandingMode != resolvedAntibanding) {
-                resetRawFlickerAuthority(
-                    reason = "ANTIBANDING_MODE_CHANGED:${activeResolvedAntibandingMode ?: "UNSET"}->${resolvedAntibanding ?: "UNSET"}"
-                )
-            }
-            activeResolvedAntibandingMode = resolvedAntibanding
-            resolvedAntibanding?.let {
-                requestBuilder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it)
-            }
+            val resolvedAntibanding = applyAntiBanding(requestBuilder, characteristics, antiBanding)
 
             Log.i(
                 tag,
@@ -17210,7 +17418,9 @@ class BnCameraManager(private val context: Context) {
             val rawSingle = effectiveCaptureStrategy == CaptureStrategy.SINGLE_FRAME_ZSL &&
                 !computationalHdrRouteEnabled && !dedicatedFlashStill &&
                 (frameOrigin == FrameOrigin.RAW10 || frameOrigin == FrameOrigin.RAW_SENSOR)
-            val bnAutoLongTarget = bnAutoDecision?.takeIf {
+            val shutterDecision = bnAutoDecision?.takeIf { rawSingle && bnAutoEnabled() }
+            shutterDecisionSummary = shutterDecision?.summary()
+            val bnAutoLongTarget = shutterDecision?.takeIf {
                 rawSingle && bnAutoEnabled() &&
                     android.os.SystemClock.elapsedRealtimeNanos() - bnAutoLastObservationElapsedNs < 1_500_000_000L && bnAutoControlKey?.startsWith("$pipelineGeneration:") == true &&
                     it.targetExposureNs > (bnAutoLimits?.minStreamFrameDurationNs ?: Long.MAX_VALUE)
@@ -17334,8 +17544,8 @@ class BnCameraManager(private val context: Context) {
                 ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
             val capabilities = CaptureCapabilities(
                 yuv = streamMap.getOutputSizes(ImageFormat.YUV_420_888)?.isNotEmpty() == true,
-                raw10 = streamMap.getOutputSizes(ImageFormat.RAW10)?.isNotEmpty() == true,
-                rawSensor = streamMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true,
+                raw10 = streamMap.rawSizes(ImageFormat.RAW10).isNotEmpty(),
+                rawSensor = streamMap.rawSizes(ImageFormat.RAW_SENSOR).isNotEmpty(),
                 camera2RawCapability = rawCapability
             )
             val capturePlan: CaptureRequestPlan = CaptureRoutePlanner.plan(
@@ -18273,7 +18483,8 @@ class BnCameraManager(private val context: Context) {
             "measuredAeMode" to result?.get(CaptureResult.CONTROL_AE_MODE),
             "measuredAeState" to result?.get(CaptureResult.CONTROL_AE_STATE),
             "measuredAeRegions" to result?.get(CaptureResult.CONTROL_AE_REGIONS)?.map { it.toString() },
-            "bnAutoDecision" to bnAutoDecision?.summary(),
+            "bnAutoDecision" to shutterDecisionSummary,
+            "bnAutoLivePreview" to bnAutoDecision?.summary(),
             "bnAutoRealization" to bnAutoRealizationSummary,
             "bnAutoFeedbackLoop" to bnAutoTraceSummary,
             "bnAutoControlKey" to bnAutoControlKey,

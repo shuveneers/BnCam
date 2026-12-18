@@ -49,7 +49,7 @@ struct alignas(16) PushConstants {
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
     float reservedColor = 0.0f;
-    float presenceReserved1 = 0.0f;
+    float highlightReserve = 0.0f;
     float shoulderStart = 0.68f;
     float shoulderStrength = 1.0f;
     std::uint32_t ultraHdrSourceMapWidth = 0u;
@@ -529,7 +529,7 @@ SpectraResidentSceneObserverResult VulkanSpectraResidentToneBackend::executeScen
     push.sampleCount = result.sampleCount;
     push.displayOffsetFloats = result.sampleCount * 3u;
     push.presenceReserved0 = 0u;
-    push.presenceReserved1 = 0.0f;
+    push.highlightReserve = 0.0f;
     // Compatibility-only mode-0 aliases stay neutral. Physical covariance remains available to
     // read-only observers/telemetry elsewhere, never to a second pixel denoiser.
     push.portraitEnabled = 0u;
@@ -1109,6 +1109,7 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     push.isRawBayer = request.isRawBayer ? 1u : 0u;
     push.exposureGain = request.exposureGain;
     push.rawJpegBaseVibrance = request.rawJpegBaseVibrance;
+    push.highlightReserve = std::clamp(request.highlightReserve,0.f,1.f);
     push.shoulderStart = std::clamp(request.shoulderStart, 0.50f, 0.85f);
     push.shoulderStrength = std::clamp(request.shoulderStrength, 0.50f, 2.50f);
     push.profileSaturation = boundedSaturation(request.profileColorSaturation);

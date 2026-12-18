@@ -480,6 +480,13 @@ class SettingsRepository(private val context: Context) {
     // ==========================================
 
     // --- Global preview source ---
+    private val rawStreamPriorityKey = stringPreferencesKey("vf_raw_stream_priority")
+    val rawStreamPriorityFlow = context.dataStore.data.map {
+        com.bncam.core.runtime.RawStreamPriority.parse(it[rawStreamPriorityKey])
+    }
+    suspend fun setRawStreamPriority(value: com.bncam.core.runtime.RawStreamPriority) =
+        context.dataStore.edit { it[rawStreamPriorityKey] = value.name }
+
     private val viewfinderStreamKey = stringPreferencesKey("vf_stream")
 
     val viewfinderStreamFlow: Flow<ViewfinderStream> = context.dataStore.data.map {

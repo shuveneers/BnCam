@@ -1,5 +1,6 @@
 package com.bncam.data.profile
 
+import com.bncam.core.engine.rawSizes
 import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
@@ -21,8 +22,8 @@ object BncProfileDeviceCapabilities {
             val rawCapability = available.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
             buildSet {
                 if (!map.getOutputSizes(ImageFormat.YUV_420_888).isNullOrEmpty()) add("YUV")
-                if (rawCapability && !map.getOutputSizes(ImageFormat.RAW10).isNullOrEmpty()) add("RAW10")
-                if (rawCapability && !map.getOutputSizes(ImageFormat.RAW_SENSOR).isNullOrEmpty()) add("RAW_SENSOR")
+                if (rawCapability && map.rawSizes(ImageFormat.RAW10).isNotEmpty()) add("RAW10")
+                if (rawCapability && map.rawSizes(ImageFormat.RAW_SENSOR).isNotEmpty()) add("RAW_SENSOR")
             }.let { supported ->
                 if (supported.isEmpty()) BncTargetCapabilities.UNKNOWN
                 else BncTargetCapabilities(supportedFrameSources = supported)

@@ -17,6 +17,29 @@ object CameraStreamGeometryPolicy {
         val valid: Boolean get() = width > 0 && height > 0
     }
 
+    data class RawMode(val size: Extent, val durationNs: Long, val slowList: Boolean = false)
+
+    /** Area breaks ties at the fastest reported nominal frame rate. Unknown
+     * durations never beat known fast modes. Keep calibration-safe sizes
+     * together: an arbitrary scaled RAW cannot be written by DngCreator. */
+    fun selectRaw(modes: List<RawMode>, active: Extent, pixel: Extent?,
+                  preferFps: Boolean): RawMode? {
+        val valid = modes.filter { it.size.valid }
+        val exact = valid.filter { it.size == active || it.size == pixel }
+        val pool = exact.ifEmpty {
+            val full = fullFovCandidates(valid.map { it.size }, active.width, active.height, .025)
+            valid.filter { it.size in full }.ifEmpty { valid }
+        }
+        fun fps(m: RawMode): Long = when {
+            !preferFps -> 0L
+            m.durationNs > 0L -> (1_000_000_000L + m.durationNs/2) / m.durationNs
+            m.slowList -> -1L
+            else -> 0L
+        }
+        return pool.maxWithOrNull(compareBy<RawMode> { fps(it) }.thenBy { it.size.area }
+            .thenBy { if (it.durationNs > 0) -it.durationNs else Long.MIN_VALUE })
+    }
+
     const val DEFAULT_ASPECT_TOLERANCE = 0.03
 
     fun sensorAspect(sensorWidth: Int, sensorHeight: Int): Double? {

@@ -57,7 +57,10 @@ data class BnAutoObservation(
     val pointSourceMask: BooleanArray? = null,
     val candidateModel: ((Int) -> DoubleArray?)? = null,
     val measuredSo: DoubleArray? = null,
-    val colorMatrixWb: DoubleArray? = null
+    val colorMatrixWb: DoubleArray? = null,
+    val focusChanging: Boolean = false,
+    val flowAgeNs: Long = 0,
+    val confirmedRowModulation: Boolean = false
 ) {
     fun valid(): Boolean = timestampNs > 0 && exposureNs > 0 && iso > 0 && sampleCount >= 128 &&
         listOf(p20, p80, p98, spatialHighlightFraction).all { it.isFinite() && it in 0.0..1.0 } &&
@@ -72,13 +75,25 @@ data class BnAutoExposureDecision(
     val frameDurationNs: Long,
     val limitingConstraint: String,
     val meteringConfidence: Float,
-    val reason: String
+    val reason: String,
+    val fullCycleFrequency: RawFlickerFrequency = RawFlickerFrequency.NONE
 ) {
     val exposureProduct: Double get() = targetExposureNs.toDouble() * targetISO
-    fun warmAllocation(limits: BnAutoSensorLimits, flicker: RawFlickerConstraint): DefaultRawExposureAllocation =
-        requireNotNull(DefaultRawExposureAllocator.allocate(exposureProduct,
-            minOf(targetExposureNs, limits.minStreamFrameDurationNs), limits.physicalBounds, flicker,
-            preferHeldFlickerShutter = false))
+    fun warmAllocation(limits: BnAutoSensorLimits, flicker: RawFlickerConstraint): DefaultRawExposureAllocation {
+        val ceiling = minOf(targetExposureNs, limits.minStreamFrameDurationNs)
+        val period = flicker.periodNs
+        // A long still may not fit the stream. Prefer an even period count
+        // only if ISO can carry the product without slowing the producer.
+        val warmCeiling = if (period != null && fullCycleFrequency == flicker.frequency) {
+            val periods = (ceiling + 100_000L) / period
+            val even = flicker.constrainExposureNs((periods / 2) * 2 * period,
+                limits.bounds.minExposureNs, ceiling)
+            if (periods >= 2 && flicker.isExposureAligned(even) &&
+                exposureProduct <= even.toDouble() * limits.bounds.maxIso) even else ceiling
+        } else ceiling
+        return requireNotNull(DefaultRawExposureAllocator.allocate(exposureProduct,
+            warmCeiling, limits.physicalBounds, flicker, preferHeldFlickerShutter = false))
+    }
 
     fun summary(): String = "targetExposureNs=$targetExposureNs;targetISO=$targetISO;" +
         "frameDurationNs=$frameDurationNs;limitingConstraint=$limitingConstraint;" +
@@ -97,7 +112,10 @@ class BnAutoExposureEngine {
         var lastMovingNs: Long = 0L, var movingCameraCeilingNs: Long? = null,
         var movingSubjectCeilingNs: Long? = null, var stabilityAnchor: BnAutoObservation? = null,
         var stabilitySecondaryAnchor: BnAutoObservation? = null,
+        var weakRegions: Int = 0, var quietFrames: Int = 0,
+        var quietSinceNs: Long = 0, var lastStableNs: Long? = null,
         var nonMotionSinceNs: Long = 0L,
+        val residualPulse: BnAutoFlickerSafetyPolicy.ResidualPulse = BnAutoFlickerSafetyPolicy.ResidualPulse(),
         var highlightRadianceCeiling: Double = 0.0,
         var highlightSceneRadiance: Double = 0.0,
         val isoSamples: java.util.TreeMap<Int, DoubleArray> = java.util.TreeMap(),
@@ -142,7 +160,11 @@ class BnAutoExposureEngine {
         val o = observation
         if (o == null || !o.valid() || o.timestampNs <= state.lastTimestamp) {
             state.observation = null
+            state.quietFrames = 0
+            state.quietSinceNs = 0
+            state.weakRegions = 0
             state.nonMotionSinceNs = 0L
+            state.residualPulse.reset()
             state.recentSceneRadiance.clear()
             state.stableSinceNs = 0L
             state.stabilityAnchor = null
@@ -152,6 +174,7 @@ class BnAutoExposureEngine {
                 preferHeldFlickerShutter = false))
             return previous.copy(targetExposureNs = safe.exposureTimeNs, targetISO = safe.sensitivityIso,
                 frameDurationNs = maxOf(safe.frameDurationNs, limits.minStreamFrameDurationNs).coerceAtMost(limits.maxFrameDurationNs),
+                fullCycleFrequency = RawFlickerFrequency.NONE,
                 meteringConfidence = 0f, limitingConstraint = "MISSING_STABILITY_EVIDENCE",
                 reason = "missing_invalid_or_duplicate_sensor_observation").also { state.decision = it }
         }
@@ -159,24 +182,45 @@ class BnAutoExposureEngine {
             else observedFramePeriodNs
         state.lastTimestamp = o.timestampNs
         val priorObservation = state.observation
-        val motionEvidence = BnAutoMotionEvidence.evaluate(priorObservation, o)
+        val evidence = BnAutoMotionEvidence.Measurement()
+        val motionEvidence = if (o.confirmedRowModulation && flicker.periodNs != null &&
+            !o.focusChanging && priorObservation != null && !priorObservation.focusChanging)
+            BnAutoMotionEvidence.Status.LIGHT_MODULATION
+        else BnAutoMotionEvidence.evaluate(priorObservation, o, evidence)
+        val fullCycle = state.residualPulse.observe(flicker, priorObservation, o, motionEvidence)
+        val repeated = evidence.regions and state.weakRegions != 0
+        state.weakRegions = evidence.regions
+        val uncertainMotion = if (repeated) evidence.strength else 0.0
+        val quiet = motionEvidence == BnAutoMotionEvidence.Status.NOISE_DOMINATED &&
+            evidence.regions == 0 && !o.focusChanging && priorObservation != null &&
+            abs(log2((o.p80 + 1e-6) / (priorObservation.p80 + 1e-6) *
+                priorObservation.iso / o.iso * priorObservation.exposureNs / o.exposureNs)) < .30
+        state.quietFrames = if (quiet) minOf(100, state.quietFrames + 1) else 0
+        state.quietSinceNs = if (quiet) state.quietSinceNs.takeIf { it > 0 } ?: o.timestampNs else 0
         state.observation = o
         // Consistent illumination pulses are not subject movement. They can support a
         // conservative flicker-period preference, but not long tripod exposures.
+        // Once the pulse vanishes a flat wall has no texture to prove
+        // STABLE. Do not lose one safe period just because it worked.
+        val quietFlat = quiet && o.sensorLumaSamples?.size == 3072 && evidence.driftNs == null
         state.nonMotionSinceNs = if (motionEvidence == BnAutoMotionEvidence.Status.STABLE ||
-            motionEvidence == BnAutoMotionEvidence.Status.LIGHT_MODULATION) {
+            motionEvidence == BnAutoMotionEvidence.Status.LIGHT_MODULATION || quietFlat) {
             state.nonMotionSinceNs.takeIf { it > 0L } ?: o.timestampNs
         } else 0L
         if (motionEvidence == BnAutoMotionEvidence.Status.MOVING) {
             state.lastMovingNs = o.timestampNs
             state.movingCameraCeilingNs = o.cameraMotionCeilingNs.takeIf { o.cameraMotionConfidence >= 0.18f }
             state.movingSubjectCeilingNs = o.subjectMotionCeilingNs.takeIf { o.subjectMotionConfidence >= 0.18f }
+            if (state.movingSubjectCeilingNs == null && state.movingCameraCeilingNs == null)
+                state.movingSubjectCeilingNs = minOf(limits.fallbackHandheldNs / 2, feedbackIntervalNs / 2)
         }
         // A subject reversing direction can look stationary for a frame. Release the short
         // shutter only after half a second without significant physical scene change.
         val holdMoving = state.lastMovingNs > 0 && o.timestampNs - state.lastMovingNs <= 500_000_000L
         var detailEvidence = "unavailable"
-        val adjacentStability = BnAutoMotionEvidence.detailSafeCeiling(priorObservation, o) { detailEvidence = it }
+        var recentDrift = false
+        val adjacentStability = BnAutoMotionEvidence.detailSafeCeiling(priorObservation, o,
+            onSignificantDrift = { recentDrift = true }) { detailEvidence = it }
         // This interval is only a candidate baseline; it grants no exposure authority by itself.
         // The long-baseline, two-axis detail test below must independently succeed on the current
         // frame. Requiring every noisy adjacent pair to pass would discard valid temporal evidence.
@@ -201,7 +245,15 @@ class BnAutoExposureEngine {
         val product = o.exposureNs.toDouble() * o.iso
         // Median of physical scene radiance, not display brightness. A brief LED/PWM
         // phase pulse must not immediately drive ISO/shutter in the opposite direction.
-        val measuredScene80 = o.diffuseP80.takeIf { it.isFinite() && it > 0 } ?: o.p80
+        val upper = o.diffuseP80.takeIf { it.isFinite() && it > 0 } ?: o.p80
+        // Remove the noise contribution to the upper quantile only in low-contrast regions.
+        // The 80th percentile of Gaussian noise is 0.842 sigma above its median.
+        val body = o.diffuseP50.takeIf { it.isFinite() && it in 0.0..upper } ?: upper
+        val spread = upper - body
+        val sigma = sqrt((maxOf(o.noiseOffset ?: 0.0, o.quantizationVariance) +
+            (o.noiseSlope ?: 0.0) * body).coerceAtLeast(0.0) / 4).takeIf { it.isFinite() } ?: 0.0
+        val measuredScene80 = upper - minOf(.35 * upper,
+            spread - sqrt(maxOf(0.0, spread * spread - (.842 * sigma).pow(2))))
         val radiance = measuredScene80 / product
         if (radiance.isFinite() && radiance > 0) {
             val history = state.recentSceneRadiance.toList().sorted()
@@ -247,10 +299,18 @@ class BnAutoExposureEngine {
             ((contrastEv - 3) / 5).coerceIn(0.0, 1.0)
         val naturalUpperMid = sqrt(sceneKey).coerceIn(0.015, 0.65) *
             (1 - 0.12 * lowKeyWeight - 0.12 * brightRegionFraction)
-        var desired = product * naturalUpperMid / diffuse80.coerceAtLeast(1.0 / 65536)
+        // Blend toward the body in log space only for a well-measured foreground
+        // separated from a bright upper quantile. Keep genuinely low-key scenes dark.
+        val separation = log2(diffuse80 / diffuse50.coerceAtLeast(1.0 / 65536))
+        val bodyWeight = ((separation - 1.0) / 2.0).coerceIn(0.0, 1.0) *
+            confidence * (1.0 - lowKeyWeight) * (1.0 - brightRegionFraction)
+        val meteredBody = diffuse80 / 2.0.pow(bodyWeight * minOf(0.75, separation * 0.30))
+        var desired = product * naturalUpperMid / meteredBody.coerceAtLeast(1.0 / 65536)
         desired *= 2.0.pow(evBias.takeIf { it.isFinite() }?.coerceIn(-2f, 2f)?.toDouble() ?: 0.0)
         if (diffuse98.isFinite() && diffuse98 > 0) {
-            desired = minOf(desired, product * 0.85 / diffuse98)
+            val occupancy = (o.spatialHighlightFraction / .08).coerceIn(0.0, 1.0)
+            val limit98 = .85 - .10 * occupancy * occupancy
+            desired = minOf(desired, product * limit98 / diffuse98)
         }
         val broadHighlights = o.spatialHighlightFraction >= 0.08
         val diffuseClipping = projectedDiffuseClipping(o, 1.0)
@@ -285,22 +345,29 @@ class BnAutoExposureEngine {
         }
         val bounds = limits.physicalBounds
         var longDetailEvidence = "not_proven"
-        val stabilityCeiling = if (stabilitySpan >= 750_000_000L && !holdMoving)
+        val stabilityCeiling = if (stabilitySpan >= 750_000_000L && !holdMoving && uncertainMotion == 0.0)
             BnAutoMotionEvidence.detailSafeCeiling(state.stabilityAnchor, o) { longDetailEvidence = it }
                 ?.let { minOf(it, stabilitySpan / 2) }
             else null
-        val suppressNoisyFlow = motionEvidence == BnAutoMotionEvidence.Status.NOISE_DOMINATED ||
+        val recovery = state.quietFrames >= 5 && o.timestampNs - state.quietSinceNs >= 350_000_000L &&
+            !holdMoving && midSnr != null && midSnr < 12 && o.sensorLumaSamples?.size == 3072
+        val exploration = if (recovery) {
+            val progress = ((o.timestampNs - state.quietSinceNs - 350_000_000L) / 1e9).coerceIn(0.0, 1.0)
+            (limits.fallbackHandheldNs * (1 + .5 * progress)).toLong()
+        } else limits.fallbackHandheldNs
+        val suppressNoisyFlow = priorObservation?.focusChanging == true || motionEvidence == BnAutoMotionEvidence.Status.NOISE_DOMINATED ||
             // Coherent light modulation must not reuse false legacy luma-flow ceilings.
             motionEvidence == BnAutoMotionEvidence.Status.LIGHT_MODULATION ||
-            (motionEvidence == BnAutoMotionEvidence.Status.STABLE && adjacentStability != null)
-        val cameraCeiling = if (holdMoving) state.movingCameraCeilingNs else stabilityCeiling ?:
-            if (!suppressNoisyFlow && o.cameraMotionConfidence >= 0.18f) o.cameraMotionCeilingNs else null
-        val subjectCeiling = if (holdMoving) state.movingSubjectCeilingNs else stabilityCeiling ?:
-            if (!suppressNoisyFlow && o.subjectMotionConfidence >= 0.18f) o.subjectMotionCeilingNs else null
-        // A long legacy flow ceiling is not positive stability evidence. Without the independently
-        // observed full-resolution gradient bound, only shorten the lens handheld fallback.
-        val cameraSafe = if (stabilityCeiling != null) cameraCeiling ?: limits.fallbackHandheldNs
-            else minOf(adjacentStability ?: cameraCeiling ?: limits.fallbackHandheldNs, limits.fallbackHandheldNs)
+            motionEvidence == BnAutoMotionEvidence.Status.STABLE || o.focusChanging
+        val cameraCeiling = if (holdMoving) state.movingCameraCeilingNs else
+            o.cameraMotionCeilingNs.takeIf { !suppressNoisyFlow && o.cameraMotionConfidence >= .6f }
+        val subjectCeiling = if (holdMoving) state.movingSubjectCeilingNs else
+            o.subjectMotionCeilingNs.takeIf { !suppressNoisyFlow && o.subjectMotionConfidence >= .6f }
+        val cameraSafe = minOf(cameraCeiling ?: bounds.maxExposureNs,
+            stabilityCeiling ?: exploration, evidence.driftNs ?: bounds.maxExposureNs,
+            // A recent two-axis displacement measurement can veto old stability.
+            // Noise-only adjacent pairs have no ceiling and do not veto.
+            if (stabilityCeiling == null || recentDrift) adjacentStability ?: bounds.maxExposureNs else bounds.maxExposureNs)
         val originalCeiling = minOf(bounds.maxExposureNs, cameraSafe,
             subjectCeiling ?: bounds.maxExposureNs).coerceAtLeast(bounds.minExposureNs)
         val ceiling = BnAutoFlickerSafetyPolicy.ceilingNs(
@@ -310,7 +377,7 @@ class BnAutoExposureEngine {
             maxFrameDurationNs = limits.maxFrameDurationNs,
             sustainedNonMotionNs = if (state.nonMotionSinceNs > 0L)
                 (o.timestampNs - state.nonMotionSinceNs).coerceAtLeast(0L) else 0L,
-            recentMotion = holdMoving || motionEvidence == BnAutoMotionEvidence.Status.MOVING,
+            recentMotion = holdMoving || recentDrift || evidence.driftNs != null || uncertainMotion > 0 || motionEvidence == BnAutoMotionEvidence.Status.MOVING,
             measuredCameraCeilingNs = o.cameraMotionCeilingNs.takeIf {
                 motionEvidence != BnAutoMotionEvidence.Status.LIGHT_MODULATION && o.cameraMotionConfidence >= 0.18f
             },
@@ -337,7 +404,8 @@ class BnAutoExposureEngine {
             desired else if (continuousTransitions) {
                 // Filter noise at the physical endpoint, not by holding each intermediate ramp
                 // point. A 0.20 EV submission threshold would discard the small smooth steps.
-                val goal = if (abs(errorEv) < deadbandEv) previous.exposureProduct else desired
+                val goal = if (abs(errorEv) < deadbandEv &&
+                    abs(log2(previous.exposureProduct / product)) < deadbandEv) previous.exposureProduct else desired
                 BnAutoExposureTrajectory.nextProduct(previous.exposureProduct, product, goal,
                     feedbackIntervalNs, observedFramePeriodNs, confidence, urgentClip)
             } else product * 2.0.pow(correction)
@@ -383,7 +451,7 @@ class BnAutoExposureEngine {
                 val y = .2126*r + .7152*g + .0722*b
                 val w2 = if (col == 1) .25 else 1.0
                 val s = (if (left == null) noiseS!! else left[2*k]*(1-t)+right!![2*k]*t)*scale
-                val offset = (if (left == null) noiseO!! else left[2*k+1]*(1-t)+right!![2*k+1]*t)*scale*scale + o.quantizationVariance
+                val offset = maxOf((if (left == null) noiseO!! else left[2*k+1]*(1-t)+right!![2*k+1]*t)*scale*scale, o.quantizationVariance)
                 yVar += w2*y*y*(s*signal+offset)
                 chromaVar += w2*((r-g)*(r-g)+(b-g)*(b-g))*.5*(s*shadow+offset)
             }
@@ -392,48 +460,63 @@ class BnAutoExposureEngine {
                 if (param != null) "PARAMETRIC" else if (measured) "OEM" else "LOCAL").also { predictions[candidate]=it }
         }
         val reference = predict(conservative)
+        val scores = HashMap<DefaultRawExposureAllocation, Double>()
         val snrShort = reference?.snr
         val candidates = linkedMapOf<Pair<Long, Int>, DefaultRawExposureAllocation>()
-        val attainableProduct = targetProduct.coerceIn(bounds.minExposureNs.toDouble() * bounds.minIso,
-            ceiling.toDouble() * bounds.maxIso)
-        fun addCandidate(candidateCeiling: Long) {
-            val candidate = DefaultRawExposureAllocator.allocate(targetProduct,
-                candidateCeiling.coerceIn(bounds.minExposureNs, ceiling), bounds, flicker,
-                preferHeldFlickerShutter = false) ?: return
-            // Flicker and sensor clamping occur BEFORE the quality comparison.
-            if (candidate.exposureTimeNs > ceiling || candidate.frameDurationNs > limits.maxFrameDurationNs) return
-            // A short candidate at maximum ISO may lose the requested light/brightness. Do not
-            // reward that product loss as if it were an equivalent exposure with less blur.
-            if (candidate.realizedExposureProduct < attainableProduct * 0.98) return
-            candidates[candidate.exposureTimeNs to candidate.sensitivityIso] = candidate
+        val rejected = linkedMapOf<String, Int>()
+        var attempts = 0
+        fun addCandidate(kind: String, ns: Long) {
+            attempts++
+            fun reject(why: String) {
+                val key = "$kind/$why"
+                rejected[key] = (rejected[key] ?: 0) + 1
+            }
+            if (ns !in bounds.minExposureNs..ceiling) return reject("bounds")
+            val candidate = DefaultRawExposureAllocator.allocate(targetProduct, ns, bounds, flicker,
+                preferHeldFlickerShutter = false) ?: return reject("invalid")
+            if (candidate.frameDurationNs > limits.maxFrameDurationNs) return reject("frame")
+            val key = candidate.exposureTimeNs to candidate.sensitivityIso
+            if (candidates.putIfAbsent(key, candidate) != null) reject("duplicate")
         }
-        addCandidate(conservative.exposureTimeNs)
-        addCandidate(ceiling)
-        addCandidate(previous.targetExposureNs)
-        var step = conservative.exposureTimeNs.toDouble()
-        while (step < ceiling && candidates.size < 48) {
-            addCandidate(step.toLong())
-            step = maxOf(step + 1, step * 1.25)
+        val shortest = kotlin.math.ceil(targetProduct / bounds.maxIso).toLong()
+            .coerceIn(bounds.minExposureNs, ceiling)
+        val longest = kotlin.math.ceil(targetProduct / bounds.minIso).toLong()
+            .coerceIn(shortest, ceiling)
+        addCandidate("hand", conservative.exposureTimeNs)
+        addCandidate("motion", ceiling)
+        addCandidate("current", o.exposureNs)
+        addCandidate("previous", previous.targetExposureNs)
+        state.lastStableNs?.let { addCandidate("stable", it) }
+        addCandidate("minIso", longest)
+        if (limit > 0) addCandidate("analog", kotlin.math.ceil(targetProduct / limit).toLong())
+        flicker.periodNs?.let { period ->
+            for (i in 1..minOf(8L, ceiling / period)) addCandidate("period", i * period)
         }
+        val span = log2(longest.toDouble() / shortest)
+        val steps = kotlin.math.ceil(span * 3).toInt().coerceIn(1, 24)
+        for (i in 0..steps) addCandidate("range", (shortest * 2.0.pow(span * i / steps)).toLong())
+        // Shorter, ISO-limited alternatives remain comparable under real motion.
+        if (shortest > bounds.minExposureNs) addCandidate("fast", maxOf(bounds.minExposureNs, shortest / 2))
         // A validated complete light period is no longer penalized as if it violated the
         // generic fallback shutter, but known camera/subject motion still limits it.
         val scoreCameraBound = if (ceiling > originalCeiling) maxOf(cameraSafe, ceiling) else cameraSafe
         val motionBound = minOf(scoreCameraBound, subjectCeiling ?: scoreCameraBound)
             .coerceAtLeast(bounds.minExposureNs)
-        fun score(candidate: DefaultRawExposureAllocation): Double {
+        fun score(candidate: DefaultRawExposureAllocation): Double = scores.getOrPut(candidate) {
             val prediction = predict(candidate)
             val snr = prediction?.snr
             val gain = if (snr != null && snrShort != null && snrShort > 0) snr / snrShort else null
             val validatedLightPeriod = ceiling > originalCeiling &&
                 candidate.exposureTimeNs <= (flicker.periodNs ?: 0L) &&
                 flicker.isExposureAligned(candidate.exposureTimeNs)
-            if (candidate.exposureTimeNs > limits.fallbackHandheldNs && !validatedLightPeriod &&
-                (stabilityCeiling == null || gain == null || gain < 1.10)) return Double.NEGATIVE_INFINITY
+            val extensionCost = if (candidate.exposureTimeNs > limits.fallbackHandheldNs && !validatedLightPeriod)
+                (.10 - ((gain ?: 1.0) - 1)).coerceAtLeast(0.0) else 0.0
             val detailRisk = (candidate.exposureTimeNs.toDouble() / motionBound).pow(2)
             val baseRisk = (conservative.exposureTimeNs.toDouble() / motionBound).pow(2)
             val latency = maxOf(candidate.frameDurationNs, limits.minStreamFrameDurationNs).toDouble()
             val baseLatency = maxOf(conservative.frameDurationNs, limits.minStreamFrameDurationNs).toDouble()
-            val candidateClip = projectedDiffuseClipping(o, candidate.realizedExposureProduct / product) ?: 0.0
+            val candidateClip = if (diffuse98.isFinite() && diffuse98 * candidate.realizedExposureProduct / product < .98)
+                clipping else projectedDiffuseClipping(o, candidate.realizedExposureProduct / product) ?: clipping
             val naturalError = abs(log2(candidate.realizedExposureProduct / targetProduct))
             // Exposure is a box integration filter: at a known modulation period, its
             // residual sinusoidal response is |sin(pi*t/P)/(pi*t/P)|. Penalize that
@@ -447,35 +530,43 @@ class BnAutoExposureEngine {
             val analogCost = analogPenalty(ev, prediction != null && prediction.source != "LOCAL")
             val chromaGain = if (reference != null && prediction != null)
                 ln(reference.chroma/prediction.chroma).coerceIn(-1.0,1.0) else 0.0
-            return .8*ln(gain ?: 1.0) + .2*chromaGain - analogCost - 0.7 * (detailRisk - baseRisk) -
+            val blurCost = when {
+                holdMoving -> .35
+                stabilityCeiling != null -> .7
+                recovery -> .17
+                else -> .10
+            } + uncertainMotion
+            val change = abs(log2(candidate.exposureTimeNs.toDouble() / previous.targetExposureNs))
+            val photonGain = gain ?: sqrt(candidate.exposureTimeNs.toDouble() / conservative.exposureTimeNs)
+            .8*ln(photonGain) + .2*chromaGain - analogCost - blurCost * (detailRisk - baseRisk) -
+                extensionCost - .008 * change -
                 0.08 * ln(latency / baseLatency) - 12 * candidateClip - naturalError -
                 0.8 * flickerResponse * flickerResponse
         }
-        // The safety policy has explicitly admitted ONE complete light period beyond the
-        // generic fallback. Do not defeat that authority with a generic short-shutter utility
-        // preference (a 6.25 ms compromise still pulses under 120 Hz illumination).
-        val acquiredPeriod = if (ceiling > originalCeiling) candidates.values.filter {
-            it.exposureTimeNs <= (flicker.periodNs ?: 0L) && flicker.isExposureAligned(it.exposureTimeNs) &&
-                score(it).isFinite()
-        }.maxByOrNull(::score) else null
-        val best = acquiredPeriod ?: candidates.values.maxByOrNull(::score) ?: conservative
-        // A small utility difference is not worth ongoing shutter/ISO hunting. Unsafe previous
-        // shutters never enter this set; shortening for measured motion remains immediate.
+        // Choose among safe, equally exposed candidates. A tiny SNR or
+        // hysteresis advantage must not reintroduce a sub-period shutter.
+        val period = flicker.periodNs
+        fun aligned(c: DefaultRawExposureAllocation): Boolean = period != null &&
+            c.exposureTimeNs >= period && flicker.isExposureAligned(c.exposureTimeNs) &&
+            abs(log2(c.realizedExposureProduct / targetProduct)) <= 0.04 && score(c).isFinite()
+        fun even(c: DefaultRawExposureAllocation): Boolean = period != null &&
+            ((c.exposureTimeNs + period / 2) / period) % 2L == 0L
+        val alignedBest = if (period != null) candidates.values.asSequence().filter(::aligned)
+            .maxByOrNull(::score) else null
+        val cycleBest = if (fullCycle && alignedBest != null) candidates.values.asSequence()
+            .filter { aligned(it) && even(it) }.maxByOrNull(::score) else null
+        val best = cycleBest ?: alignedBest ?: candidates.values.maxByOrNull(::score) ?: conservative
+        // Retain a close candidate only on the same safe timing raster.
         val held = candidates.values.firstOrNull { it.exposureTimeNs == previous.targetExposureNs }
-            ?.takeIf {
-                // Shutter hysteresis must not retain a pulsing short shutter when a better,
-                // equally exposed complete light period has become motion-safe (notably 60 Hz).
-                val acquiringAlignedShutter = flicker.periodNs != null &&
-                    flicker.isExposureAligned(best.exposureTimeNs) && !flicker.isExposureAligned(it.exposureTimeNs)
-                !(acquiredPeriod != null && acquiringAlignedShutter) && score(it).isFinite() &&
-                    score(it) >= score(best) - if (acquiringAlignedShutter) 0.0 else 0.04
-            }
+            ?.takeIf { (alignedBest == null || aligned(it)) && (cycleBest == null || even(it)) &&
+                score(it).isFinite() && score(it) >= score(best) - 0.04 }
         val allocation = held ?: best
+        if (stabilityCeiling != null) state.lastStableNs = allocation.exposureTimeNs
         val selected = predict(allocation)
         val snrLong = selected?.snr
         val snrGain = if (snrShort != null && snrLong != null && snrShort > 0) snrLong / snrShort else null
         val snrRejected = stabilityCeiling != null && ceiling > limits.fallbackHandheldNs &&
-            candidates.values.none { it.exposureTimeNs > limits.fallbackHandheldNs && score(it).isFinite() }
+            allocation.exposureTimeNs <= limits.fallbackHandheldNs && (snrGain ?: 1.0) < 1.10
         val frameDuration = maxOf(allocation.exposureTimeNs, limits.minStreamFrameDurationNs,
             allocation.frameDurationNs).coerceAtMost(limits.maxFrameDurationNs)
         val result = BnAutoExposureDecision(allocation.exposureTimeNs, allocation.sensitivityIso,
@@ -492,12 +583,22 @@ class BnAutoExposureEngine {
                 else -> allocation.limitingConstraint
             }, confidence.toFloat(),
             "natural_distribution;sceneClass=$sceneClass;contrastEv=$contrastEv;pointSources=${o.pointSourceFraction};" +
+                "sceneBody=$meteredBody;bodyWeight=$bodyWeight;diffuse98=$diffuse98;focusChanging=${o.focusChanging};" +
+                "targetProduct=$desired;trajectoryProduct=$targetProduct;plannedProduct=${allocation.realizedExposureProduct};" +
+                "targetErrorEv=${log2(allocation.realizedExposureProduct / desired)};unconstrainedNs=${desired / bounds.minIso};" +
+                "cameraCeilingNs=$cameraSafe;subjectCeilingNs=$subjectCeiling;finalCeilingNs=$ceiling;" +
+                "beforeFilter=$attempts;rejected=$rejected;lowLightRecovery=$recovery;flowAgeNs=${o.flowAgeNs};" +
+                "cameraConfidence=${o.cameraMotionConfidence};subjectConfidence=${evidence.strength};" +
+                "motionReliability=${evidence.reliability};normalizedResidual=${evidence.residual};" +
+                "stabilityConfidence=${evidence.reliability * (stabilitySpan / 750e6).coerceIn(0.0,1.0)};" +
                 "analogLimit=$limit;analogExcessEv=${excess(allocation.sensitivityIso)};candidateNoise=${selected?.source};" +
                 "lumaSnr=$snrLong;shadowChromaSigma=${selected?.chroma};candidateCount=${candidates.size};selectedUtility=${score(allocation)};held=${held != null};" +
                 "referenceExposureNs=${conservative.exposureTimeNs};referenceIso=${conservative.sensitivityIso};bounded_feedback;noiseModel=${noiseS != null && noiseO != null};motionEvidence=$motionEvidence;" +
                 "detailSafeCeilingNs=$stabilityCeiling;detailEvidence=$detailEvidence;flickerCeilingNs=$ceiling;originalCeilingNs=$originalCeiling;" +
                 "stabilitySpanNs=$stabilitySpan;longDetailEvidence=$longDetailEvidence;" +
-                "predictedShadowSnrShort=$snrShort;predictedShadowSnrLong=$snrLong;predictedSnrGain=$snrGain")
+                "flickerFrequency=${flicker.frequency};fullCycle=$fullCycle;" +
+                "predictedShadowSnrShort=$snrShort;predictedShadowSnrLong=$snrLong;predictedSnrGain=$snrGain",
+            fullCycleFrequency = if (fullCycle) flicker.frequency else RawFlickerFrequency.NONE)
         state.decision = result
         return result
     }
@@ -526,6 +627,7 @@ object BnAutoMotionEvidence {
      * Flat/noisy scenes and the aperture problem deliberately cannot authorize a long shutter.
      */
     fun detailSafeCeiling(previous: BnAutoObservation?, current: BnAutoObservation,
+        onSignificantDrift: (() -> Unit)? = null,
         diagnostic: ((String) -> Unit)? = null): Long? {
         val prior = previous ?: return null
         val a = prior.sensorLumaSamples ?: return null
@@ -570,12 +672,27 @@ object BnAutoMotionEvidence {
         val dx = (yy * xd - xy * yd) / determinant
         val dy = (xx * yd - xy * xd) / determinant
         // 99% displacement uncertainty plus measured drift, with a <1 sensor-pixel detail budget.
-        val displacementUpper = sqrt(dx * dx + dy * dy) + 2.58 * sqrt((xx + yy) / determinant)
+        val drift = sqrt(dx * dx + dy * dy)
+        val uncertainty = 2.58 * sqrt((xx + yy) / determinant)
+        if (drift > uncertainty) onSignificantDrift?.invoke()
+        val displacementUpper = drift + uncertainty
         if (!displacementUpper.isFinite() || displacementUpper <= 0) return null
+        diagnostic?.invoke("samples:$count,regions:${regions.count { it }},changed:$changed," +
+            "blurUpperPx:${displacementUpper * current.exposureNs / dt}")
         return (0.75 * dt / displacementUpper).toLong().takeIf { it > 0 }
     }
 
-    fun evaluate(previous: BnAutoObservation?, current: BnAutoObservation): Status {
+    class Measurement {
+        var regions = 0
+        var strength = 0.0
+        var reliability = 0.0
+        var residual = 0.0
+        var driftNs: Long? = null
+    }
+
+    fun evaluate(previous: BnAutoObservation?, current: BnAutoObservation,
+        measurement: Measurement = Measurement()): Status {
+        if (current.focusChanging || previous?.focusChanging == true) return Status.UNAVAILABLE
         val prior = previous ?: return Status.UNAVAILABLE
         val a = prior.sensorLumaSamples ?: return Status.UNAVAILABLE
         val b = current.sensorLumaSamples ?: return Status.UNAVAILABLE
@@ -593,26 +710,89 @@ object BnAutoMotionEvidence {
                 a, b, ratio, s0, o0, s1, o1,
                 prior.quantizationVariance, current.quantizationVariance
             )) return Status.LIGHT_MODULATION
+        // Fit a small global translation on the previous frame's sensor gradients.
+        // Subtract only a well-conditioned subpixel fit. Larger changes retain full authority.
+        val gx = prior.sensorGradientX
+        val gy = prior.sensorGradientY
+        var dx = 0.0
+        var dy = 0.0
+        if (gx?.size == a.size && gy?.size == a.size) {
+            var xx = 0.0
+            var xy = 0.0
+            var yy = 0.0
+            var xd = 0.0
+            var yd = 0.0
+            for (i in a.indices) {
+                val x = gx[i] * ratio
+                val y = gy[i] * ratio
+                val d = b[i] - a[i] * ratio
+                val v = (s1*b[i] + maxOf(o1,current.quantizationVariance) +
+                    ratio*ratio*(s0*a[i]+maxOf(o0,prior.quantizationVariance))) / 4 + 1e-14
+                if (x*x+y*y < v || abs(d) > 5*sqrt(v + x*x+y*y)) continue
+                xx += x*x/v
+                xy += x*y/v
+                yy += y*y/v
+                xd += x*d/v
+                yd += y*d/v
+            }
+            val det = xx*yy - xy*xy
+            if (det > 25*(xx+yy)) {
+                val u = (yy*xd-xy*yd)/det
+                val v = (xx*yd-xy*xd)/det
+                val shift = sqrt(u*u+v*v)
+                if (shift > 3*sqrt((xx+yy)/det) && shift <= 1) {
+                    dx = u
+                    dy = v
+                    measurement.driftNs = (.75*(current.timestampNs-prior.timestampNs)/shift).toLong()
+                }
+            }
+        }
+        val width = if (a.size == 3072) 64 else 16
+        val row = BooleanArray(width)
+        val pairs = IntArray(12)
+        var left = false
         var changed = 0
         var count = 0
         var sum = 0.0
         var sumSq = 0.0
         var noise = 0.0
         for (i in b.indices) {
-            val expected = a[i] * ratio
+            val expected = if (measurement.driftNs == null) a[i]*ratio else
+                (a[i] + dx*gx!![i] + dy*gy!![i])*ratio
             val actual = b[i]
-            if (!actual.isFinite() || !expected.isFinite() || actual >= 0.95 || expected >= 0.95) continue
-            // Each sample is the mean of four CFA sites. Quantization is included in both frames.
-            val variance = ((s1 * actual + o1) + ratio * ratio * (s0 * a[i] + o0)) / 4 + 2.0 / (1023 * 1023)
-            if (abs(actual - expected) > 3 * sqrt(variance)) changed++
+            val x = i % width
+            val above = row[x]
+            row[x] = false
+            if (x == 0) left = false
+            if (!actual.isFinite() || !expected.isFinite() || actual >= .95 || expected >= .95) {
+                left = false
+                continue
+            }
+            val variance = ((s1*actual + maxOf(o1,current.quantizationVariance)) +
+                ratio*ratio*(s0*a[i] + maxOf(o0,prior.quantizationVariance))) / 4
+            val z = abs(actual - expected) / sqrt(maxOf(variance, 1e-14))
+            measurement.residual += minOf(z, 12.0)
+            row[x] = z > 3.5
+            if (row[x]) {
+                changed++
+                if (left || above) pairs[(i*3/a.size)*4 + x*4/width]++
+            }
+            left = row[x]
             sum += actual
             sumSq += actual * actual
             noise += (s1 * actual + o1) / 4
             count++
         }
         if (count < 128) return Status.UNAVAILABLE
-        if (changed.toDouble() / count > 0.02) return Status.MOVING
+        measurement.residual /= count
+        for (i in pairs.indices) if (pairs[i] >= 3) measurement.regions = measurement.regions or (1 shl i)
+        measurement.strength = (pairs.max() / 12.0).coerceAtMost(1.0)
+        if (pairs.max() >= 10 || (changed > .02*count && pairs.sum() >= .008*count)) {
+            measurement.reliability = 1.0
+            return Status.MOVING
+        }
         val variance = (sumSq / count - (sum / count).pow(2)).coerceAtLeast(0.0)
+        measurement.reliability = (1 - noise / count / maxOf(variance,1e-14)).coerceIn(0.0,1.0)
         return if (variance > 4 * noise / count && variance > 4.0 / (1023 * 1023)) Status.STABLE
             else Status.NOISE_DOMINATED
     }

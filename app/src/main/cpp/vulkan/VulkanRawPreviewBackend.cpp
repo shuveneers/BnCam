@@ -146,7 +146,7 @@ struct alignas(16) PushConstants {
                  0.0f, 0.0f, 1.0f};
     float profileSaturation = 0.0f;
     float profileContrast = 0.0f;
-    float reservedColor = 0.0f;
+    float postRawGain = 1.0f;
 };
 static_assert(sizeof(PushConstants) == 128u, "RAW preview push constant layout mismatch");
 constexpr std::uint64_t PREVIEW_AWB_STATS_START_WORD = 572u;
@@ -943,6 +943,10 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
         request.sourceWidth == 0u || request.sourceHeight == 0u ||
         request.sourceRowStrideBytes == 0u || request.previewWidth == 0u ||
         request.previewHeight == 0u || request.cfaCellDecimation == 0u ||
+        ((request.previewWidth | request.previewHeight) & 1u) != 0u ||
+        request.sourceCropLeft > 0xffffu || request.sourceCropTop > 0xffffu ||
+        request.sourceCropLeft + std::uint64_t(request.previewWidth) * request.cfaCellDecimation > request.sourceWidth ||
+        request.sourceCropTop + std::uint64_t(request.previewHeight) * request.cfaCellDecimation > request.sourceHeight ||
         request.toneLut == nullptr || request.toneLutSize != 4096u ||
         (!hasLegacyOutput && !hasGpuResidentOutput) || device == VK_NULL_HANDLE ||
         computeQueue == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE) {
@@ -1052,17 +1056,15 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
             ? 6u + static_cast<std::uint64_t>(request.lensShadingColumns) * request.lensShadingRows * 4u
             : 6u;
     const std::uint64_t lensBytes = lensFloats * sizeof(float);
-    const std::uint32_t analysisWidth = (request.previewWidth / 4u) & ~1u;
-    const std::uint32_t analysisHeight = (request.previewHeight / 4u) & ~1u;
+    const auto extent = std::max(request.previewWidth, request.previewHeight);
+    const std::uint32_t step = extent > 8192u ? 32u : extent > 4096u ? 16u : extent > 2048u ? 8u : 4u;
+    const std::uint32_t analysisWidth = (request.previewWidth / step) & ~1u;
+    const std::uint32_t analysisHeight = (request.previewHeight / step) & ~1u;
     const std::uint64_t analysisPixels = static_cast<std::uint64_t>(analysisWidth) * analysisHeight;
     const std::uint64_t analysisNv21Bytes = analysisPixels + analysisPixels / 2u;
-    constexpr std::uint32_t kPreviewLocalToneDecimation = 8u;
-    const std::uint32_t localToneMapWidth =
-            (request.previewWidth + kPreviewLocalToneDecimation - 1u) / kPreviewLocalToneDecimation;
-    const std::uint32_t localToneMapHeight =
-            (request.previewHeight + kPreviewLocalToneDecimation - 1u) / kPreviewLocalToneDecimation;
-    const std::uint64_t localToneMapBytes = static_cast<std::uint64_t>(localToneMapWidth) *
-            localToneMapHeight * sizeof(float);
+    // Binding 4 is retained for compatibility. Live rendering no longer
+    // produces a local-tone surface.
+    constexpr std::uint64_t localToneMapBytes = sizeof(float);
     const bool compactAnalysisRequested = request.analysisNv21 != nullptr && analysisPixels > 0u &&
             request.analysisNv21CapacityBytes >= analysisNv21Bytes;
     const std::uint64_t statisticsWords = PREVIEW_ANALYSIS_NV21_START_WORD +
@@ -1152,6 +1154,11 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
             result.totalMs = elapsedMs(totalStarted);
             return result;
         }
+    }
+    if (!gpuResidentOutput && !hasLegacyOutput) {
+        releaseUnsubmittedDirectInput();
+        result.failureReason = "RAW_PREVIEW_NEEDS_STAGING_OUTPUT";
+        return result;
     }
     result.gpuResidentOutputUsed = gpuResidentOutput;
 
@@ -1489,18 +1496,15 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     }
     vkCmdFillBuffer(slot.commandBuffer, slot.deviceStatistics.buffer, 0u,
                     static_cast<VkDeviceSize>(statisticsBytes), 0u);
+    // Order the statistics clear before metadata writes to overlapping ranges.
+    VkMemoryBarrier cleared{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cleared.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(slot.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared, 0, nullptr, 0, nullptr);
     vkCmdFillBuffer(slot.commandBuffer, slot.deviceStatistics.buffer,
                     static_cast<VkDeviceSize>(258u * sizeof(std::uint32_t)),
                     sizeof(std::uint32_t), 0xffffffffu);
-    // Seed the two scalar inputs that must survive the per-frame statistics clear. Both are
-    // metadata-sized writes; all scene analysis and tone application remain GPU-resident.
-    const float seededExposureGain = std::isfinite(previousExposureGain_) && previousExposureGain_ > 0.001f
-            ? previousExposureGain_ : 0.0f;
-    std::uint32_t seededExposureBits = 0u;
-    std::memcpy(&seededExposureBits, &seededExposureGain, sizeof(seededExposureBits));
-    vkCmdUpdateBuffer(slot.commandBuffer, slot.deviceStatistics.buffer,
-                      static_cast<VkDeviceSize>(256u * sizeof(std::uint32_t)),
-                      sizeof(seededExposureBits), &seededExposureBits);
     const float profileDetailSeeds[4] = {
             std::clamp(request.profileDetailAmount, 0.0f, 1.0f),
             std::clamp(request.profileDetailRadius, 0.50f, 3.00f),
@@ -1666,7 +1670,8 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     push.whiteLevel = request.whiteLevel;
     push.captureIso = static_cast<float>(request.captureSensitivityIso);
     push.captureExposureMs = request.captureExposureTimeMs;
-    push.histogramStride = compactAnalysisRequested ? -8.0f : 8.0f;
+    const std::uint32_t histogramStride = step * 2u;
+    push.histogramStride = static_cast<float>(histogramStride) * (compactAnalysisRequested ? -1.f : 1.f);
     push.wbR = request.wbRgb[0];
     push.wbG = request.wbRgb[1];
     push.wbB = request.wbRgb[2];
@@ -1676,9 +1681,9 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
     std::copy(request.colorMatrix.begin(), request.colorMatrix.end(), push.ccm);
     push.profileSaturation = request.profileSaturation;
     push.profileContrast = request.profileContrast;
+    push.postRawGain = request.postRawGain;
     vkCmdPushConstants(slot.commandBuffer, activePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                        0u, sizeof(push), &push);
-    constexpr std::uint32_t histogramStride = 8u;
     vkCmdDispatch(slot.commandBuffer,
                   (request.previewWidth + histogramStride * 16u - 1u) /
                           (histogramStride * 16u),
@@ -1706,7 +1711,7 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                          1u, &statsBarrier, 0u, nullptr);
 
-    // FASE 5: derive the signed 64x48 exposure field entirely inside the existing preview
+    // Derive highlight headroom from the 64x48 AWB measurements inside the preview
     // command buffer. There is no CPU round-trip and no additional queue submission/wait.
     push.cfaAndMode = packedMode(5u);
     vkCmdPushConstants(slot.commandBuffer, activePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1736,7 +1741,7 @@ RawPreviewGpuResult VulkanRawPreviewBackend::execute(
                          1u, &statsBarrier, 0u, nullptr);
 
     // The old preview local-tone exposure pass is intentionally not dispatched in FASE 5.
-    // Spatial exposure has one owner; FLLF/local contrast is rebuilt in the later tone phase.
+    // The display shader uses the exact post-RAW gain and compact highlight statistics.
 
     push.cfaAndMode = packedMode(2u);
     vkCmdPushConstants(slot.commandBuffer, activePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1940,15 +1945,8 @@ RawPreviewGpuResult VulkanRawPreviewBackend::collectCompletedLocked(
     float sceneMidtone = 0.0f;
     std::memcpy(&exposureGain, statistics + 256u, sizeof(float));
     std::memcpy(&sceneMidtone, statistics + 257u, sizeof(float));
-    const float automaticExposureGain = std::isfinite(exposureGain) ? exposureGain : 1.0f;
-    if (request.pipelineGeneration > lastCompletedGeneration_ ||
-        (request.pipelineGeneration == lastCompletedGeneration_ &&
-         request.sensorTimestampNs >= lastCompletedTimestampNs_)) {
-        previousExposureGain_ = automaticExposureGain;
-        lastCompletedGeneration_ = request.pipelineGeneration;
-        lastCompletedTimestampNs_ = request.sensorTimestampNs;
-    }
-    result.exposureGain = std::clamp(automaticExposureGain, 0.025f, 32.0f);
+    const float displayGain = std::isfinite(exposureGain) ? exposureGain : 1.0f;
+    result.exposureGain = std::clamp(displayGain, 0.025f, 32.0f);
     result.sceneMidtone = std::isfinite(sceneMidtone) ? sceneMidtone : 0.0f;
     auto readFloatStat = [&](std::size_t index, float fallback) {
         float value = fallback;
@@ -2135,9 +2133,6 @@ void VulkanRawPreviewBackend::destroyLocked(VkDevice device) noexcept {
     pipeline_ = VK_NULL_HANDLE;
     imagePipeline_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
-    previousExposureGain_ = 0.0f;
-    lastCompletedGeneration_ = -1;
-    lastCompletedTimestampNs_ = 0;
 }
 
 bool VulkanRawPreviewBackend::destroy(VkDevice device) noexcept {

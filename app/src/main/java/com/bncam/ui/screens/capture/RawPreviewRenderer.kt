@@ -57,6 +57,7 @@ data class RawPreviewRenderConfig(
     val staticBlackLevels: FloatArray? = null,
     val staticWhiteLevel: Int = 0,
     val lensShadingAlreadyApplied: Boolean? = null,
+    val rawPriority: com.bncam.core.runtime.RawStreamPriority = com.bncam.core.runtime.RawStreamPriority.RESOLUTION,
     val lensMapActiveRect: IntArray? = null
 )
 
@@ -225,6 +226,7 @@ class RawPreviewRenderer(
 ) : Closeable {
     private data class Request(
         val retainedHardwareBuffer: Long,
+        val geometry: com.bncam.core.runtime.RawFrameGeometry?,
         val sensorTimestampNs: Long,
         val config: RawPreviewRenderConfig,
         val configRevision: Long,
@@ -242,7 +244,7 @@ class RawPreviewRenderer(
     private data class ResolvedCalibration(
         val black: FloatArray, val white: Int, val blackAuthority: String,
         val whiteAuthority: String, val lensMap: FloatArray?, val lensColumns: Int,
-        val lensRows: Int, val activeRect: IntArray?, val lensAuthority: String
+        val lensRows: Int, val activeRect: IntArray?, val lensAuthority: String, val displayGain: Float
     )
 
     private data class ResolvedColors(
@@ -306,7 +308,9 @@ class RawPreviewRenderer(
     private val lastRendererPublishElapsedNs = AtomicLong(0L)
     private class OutputSlot(val id: Int) {
         private var cpuRgba: ByteBuffer? = null
-        private var gpuFallbackRgba: ByteBuffer? = null
+        // Preserve the JNI direct-buffer identity during async GPU polls.
+        // No full-resolution CPU mirror is needed for an imported AHB.
+        val gpuToken: ByteBuffer = ByteBuffer.allocateDirect(4)
         private var analysisNv21Buffer: ByteBuffer? = null
         var hardwareBuffer: HardwareBuffer? = null
         var hardwareBufferWidth: Int = 0
@@ -323,22 +327,16 @@ class RawPreviewRenderer(
         val quarantineBudgetExhausted: Boolean
             get() = quarantinedGpuBuffers.size >= MAX_QUARANTINED_GPU_BACKINGS_PER_SLOT
 
-        fun ensureCpuRgbaBuffer(): ByteBuffer {
-            return cpuRgba ?: ByteBuffer.allocateDirect(MAX_OUTPUT_BYTES)
-                .order(ByteOrder.nativeOrder())
-                .also { cpuRgba = it }
+        fun ensureCpuRgbaBuffer(bytes: Int): ByteBuffer {
+            return cpuRgba?.takeIf { it.capacity() >= bytes } ?: ByteBuffer.allocateDirect(bytes)
+                .order(ByteOrder.nativeOrder()).also { cpuRgba = it }
         }
 
-        fun ensureGpuFallbackRgbaBuffer(): ByteBuffer {
-            return gpuFallbackRgba ?: ByteBuffer.allocateDirect(MAX_OUTPUT_BYTES)
-                .order(ByteOrder.nativeOrder())
-                .also { gpuFallbackRgba = it }
-        }
-
-        fun ensureAnalysisNv21Buffer(): ByteBuffer {
-            return analysisNv21Buffer ?: ByteBuffer.allocateDirect(MAX_ANALYSIS_NV21_BYTES)
-                .order(ByteOrder.nativeOrder())
-                .also { analysisNv21Buffer = it }
+        fun ensureAnalysisNv21Buffer(w: Int,h: Int): ByteBuffer {
+            val step = RawPreviewResolutionPolicy.analysisStride(w,h)
+            val bytes = ((w/step and -2)*(h/step and -2)*3/2).coerceAtLeast(1)
+            return analysisNv21Buffer?.takeIf { it.capacity() >= bytes } ?: ByteBuffer.allocateDirect(bytes)
+                .order(ByteOrder.nativeOrder()).also { analysisNv21Buffer = it }
         }
 
         fun clearCpuRgbaBuffer() {
@@ -347,7 +345,6 @@ class RawPreviewRenderer(
 
         fun releaseCpuBufferReferences() {
             cpuRgba = null
-            gpuFallbackRgba = null
             analysisNv21Buffer = null
         }
 
@@ -651,7 +648,10 @@ class RawPreviewRenderer(
             pendingFrames.poll(
                 ready = { !it.config.preserveExactCamera2Pair ||
                     liveWhiteBalanceOverride.get() != null ||
-                    exactFrameColorPairs.containsKey(metadataKey(it)) },
+                    exactFrameColorPairs.containsKey(metadataKey(it)) ||
+                    // Some HALs supply valid calibration without an exact WB/CCM pair.
+                    // Fall back to the configured pair as a unit after the metadata grace period.
+                    (!it.config.isBootstrap && now - it.offeredElapsedNs >= METADATA_PAIR_GRACE_NS) },
                 expired = { !isCurrent(it) || (it.config.preserveExactCamera2Pair &&
                     now - it.offeredElapsedNs > COLOR_PAIR_MAX_WAIT_NS) }
             )
@@ -798,18 +798,18 @@ class RawPreviewRenderer(
         if (hasPendingRequest()) scheduleDrain()
         if (exactFrameColorPairs.size > 24) {
             val oldest = exactFrameColorPairs.keys.minByOrNull { it.timestampNs }
-            if (oldest != null && oldest != key) exactFrameColorPairs.remove(oldest)
+            if (oldest != null) exactFrameColorPairs.remove(oldest)
         }
     }
 
     fun recordRawFrameMetadata(
         generation: Int, sensorId: String, source: ViewfinderEffectiveSource,
         sensorTimestampNs: Long, dynamicBlack: FloatArray?, dynamicWhite: Int?,
-        lensMap: FloatArray?, lensColumns: Int, lensRows: Int
+        lensMap: FloatArray?, lensColumns: Int, lensRows: Int, postRawBoost: Int? = null
     ) {
         if (closed) return
         frameMetadata.record(RawPreviewFrameMetadataCache.Key(generation, sensorId, source, sensorTimestampNs),
-            RawPreviewFrameMetadataCache.Entry(dynamicBlack, dynamicWhite, lensMap, lensColumns, lensRows),
+            RawPreviewFrameMetadataCache.Entry(dynamicBlack, dynamicWhite, lensMap, lensColumns, lensRows, postRawBoost),
             SystemClock.elapsedRealtimeNanos())
         if (hasPendingRequest()) scheduleDrain()
     }
@@ -906,7 +906,8 @@ class RawPreviewRenderer(
         sensorTimestampNs: Long,
         pipelineGeneration: Int,
         useRuntimeCrop: Boolean = true,
-        producerKind: RawPreviewProducerKind = RawPreviewProducerKind.CANONICAL_RING
+        producerKind: RawPreviewProducerKind = RawPreviewProducerKind.CANONICAL_RING,
+        geometry: com.bncam.core.runtime.RawFrameGeometry? = null
     ) {
         if (closed) return
         val config = activeConfig ?: return
@@ -960,6 +961,7 @@ class RawPreviewRenderer(
         }
         val request = Request(
             retainedHardwareBuffer = retained,
+            geometry = geometry,
             sensorTimestampNs = sensorTimestampNs,
             config = config,
             configRevision = configRevision.get(),
@@ -1035,33 +1037,25 @@ class RawPreviewRenderer(
                 request.config.pipelineGeneration,
                 request.sensorTimestampNs
             )
-            val runtimeProfile = com.bncam.core.runtime.RawPipelineRuntimeOwner.getProfile()
-            val activeGeometry = runtimeProfile?.geometry
-            val runtimeGeometryMatchesRequest =
-                request.useRuntimeCrop &&
-                    runtimeProfile != null &&
-                    activeGeometry != null &&
-                    runtimeProfile.sessionGeneration == request.config.pipelineGeneration &&
-                    runtimeProfile.format == request.config.source.imageFormat &&
-                    activeGeometry.bufferWidth == request.sourceWidth &&
-                    activeGeometry.bufferHeight == request.sourceHeight
-            val requestGeometry = if (runtimeGeometryMatchesRequest) activeGeometry else null
-            if (request.useRuntimeCrop && activeGeometry != null && requestGeometry == null) {
-                Log.w(
-                    TAG,
-                    "RAW_PREVIEW_RUNTIME_GEOMETRY_SKIPPED source=${request.config.source} " +
-                        "requestGeneration=${request.config.pipelineGeneration} " +
-                        "runtimeGeneration=${runtimeProfile?.sessionGeneration} " +
-                        "requestSize=${request.sourceWidth}x${request.sourceHeight} " +
-                        "runtimeSize=${activeGeometry.bufferWidth}x${activeGeometry.bufferHeight} " +
-                        "runtimeFormat=${runtimeProfile?.format}"
-                )
+            // The ring binds stride, CFA and visible bounds to this timestamp. Never
+            // borrow geometry from a replacement session while polling an old fence.
+            val binding = request.geometry
+            val requestGeometry = binding?.stream
+            if (!polling && request.useRuntimeCrop && (binding == null ||
+                    binding.sensor != request.config.calibrationSensorId ||
+                    !binding.accepts(request.sourceWidth, request.sourceHeight, request.config.source.imageFormat,
+                        request.config.pipelineGeneration, request.sensorTimestampNs))) {
+                Log.w(TAG, "RAW_PREVIEW_RUNTIME_GEOMETRY_REJECTED generation=${request.config.pipelineGeneration} " +
+                    "size=${request.sourceWidth}x${request.sourceHeight} timestamp=${request.sensorTimestampNs}")
+                recordDrop(RawPreviewDropReason.STALE_GENERATION, request)
+                return
             }
             // RAW viewfinder resolution is a product quality contract, not a load-shedding knob.
             // Keep the established highest quality tier fixed. If rendering cannot keep cadence,
             // the existing newest-frame-wins queue drops stale work instead of changing geometry.
-            val targetMaxWidth = PREVIEW_MAX_WIDTH
-            val targetMaxHeight = PREVIEW_MAX_HEIGHT
+            val tier = RawPreviewResolutionPolicy.tier(request.config.rawPriority)
+            val targetMaxWidth = minOf(request.sourceWidth, tier.maxWidth)
+            val targetMaxHeight = minOf(request.sourceHeight, tier.maxHeight)
             val phaseX = requestGeometry?.cfaPhaseX?.and(1) ?: 0
             val phaseY = requestGeometry?.cfaPhaseY?.and(1) ?: 0
             val phaseMask = phaseX or (phaseY shl 1)
@@ -1095,9 +1089,9 @@ class RawPreviewRenderer(
             val nativeGeometry = pending?.geometry ?: NativeGeometry(
                 width = requestGeometry?.bufferWidth ?: request.sourceWidth,
                 height = requestGeometry?.bufferHeight ?: request.sourceHeight,
-                rowStride = requestGeometry?.rowStride?.takeIf { it > 0 }
+                rowStride = binding?.layout?.row
                     ?: if (request.config.source == ViewfinderEffectiveSource.RAW10) request.sourceWidth * 5 / 4 else request.sourceWidth * 2,
-                pixelStride = requestGeometry?.pixelStride ?: 0,
+                pixelStride = binding?.layout?.pixel ?: 0,
                 cropLeft = requestGeometry?.cropLeft ?: 0,
                 cropTop = requestGeometry?.cropTop ?: 0,
                 cropWidth = requestGeometry?.cropWidth ?: 0,
@@ -1140,18 +1134,18 @@ class RawPreviewRenderer(
             }
 
             val analysisBuffer = if (polling) pending?.analysisNv21 else if (mlAnalysisRequested) {
-                slot.ensureAnalysisNv21Buffer().apply { clear() }
+                slot.ensureAnalysisNv21Buffer(expectedOutput.first,expectedOutput.second).apply { clear() }
             } else {
                 null
             }
             val outputRgba = if (polling) {
                 pending!!.outputRgba.apply { clear() }
             } else if (outputHardwareBuffer != null) {
-                // JNI retains a CPU fallback target for this slot until its Vulkan fence completes.
-                // Separate slot storage permits other RAW submissions while this frame is in flight.
-                slot.ensureGpuFallbackRgbaBuffer().apply { clear() }
+                slot.gpuToken.apply { clear() }
             } else {
-                slot.ensureCpuRgbaBuffer().apply { clear() }
+                val bytes = expectedOutput.first.toLong()*expectedOutput.second*RGBA_BYTES_PER_PIXEL
+                if (bytes !in 1..Int.MAX_VALUE.toLong()) return
+                slot.ensureCpuRgbaBuffer(bytes.toInt()).apply { clear() }
             }
 
             val colors = request.resolvedColors ?: run {
@@ -1211,7 +1205,8 @@ class RawPreviewRenderer(
                 wbGains = effectiveWbGains,
                 camera2PriorWbGains = camera2PriorWbGains,
                 colorMatrix = effectiveColorMatrix,
-                exposureGain = request.config.exposureGain,
+                exposureGain = calibration.displayGain,
+                preserveExactWb = request.config.preserveExactCamera2Pair && exactFramePair != null,
                 captureSensitivityIso = request.config.captureSensitivityIso,
                 captureExposureTimeNs = request.config.captureExposureTimeNs,
                 physicalGreenNoiseSo = request.config.physicalGreenNoiseSo,
@@ -1255,17 +1250,23 @@ class RawPreviewRenderer(
                     outputHardwareBuffer, outputRgba, analysisBuffer, interopEglGeneration))
                 return
             }
+            if (!polling && outputHardwareBuffer != null && result == null && isCurrent(request)) {
+                // Vulkan rejected the submission before taking ownership.
+                // Retry via a properly sized staging slot on the next frame.
+                gpuInteropController.markFailure(request.config.pipelineGeneration,
+                    interopEglGeneration, "gpu_output_submission_failed", permanentForBoundary = false)
+            }
             if (polling && (result == null || result.size < 5)) {
                 // An unresolved device/fence error cannot make a GPU-owned output backing free.
                 gpuPending = true
                 pendingGpuRequests.offer(pending!!)
                 return
             }
-            if (result == null || result.size < 5 || result[0] <= 0 || result[1] <= 0 || !isCurrent(request)) {
+            if (result == null || result.size < 5 || result[0] != expectedOutput.first || result[1] != expectedOutput.second || !isCurrent(request)) {
                 val current = isCurrent(request)
                 Log.w(
                     TAG,
-                    "RENDER_FAILED resultIsNull=${result == null} resultSize=${result?.size} " +
+                    "RENDER_FAILED expected=$expectedOutput resultIsNull=${result == null} resultSize=${result?.size} " +
                     "w=${result?.getOrNull(0)} h=${result?.getOrNull(1)} isCurrent=$current " +
                     "activeConfig=${activeConfig?.pipelineGeneration}/${activeConfig?.source} " +
                     "reqGen=${request.config.pipelineGeneration}/${request.config.source}"
@@ -1323,9 +1324,8 @@ class RawPreviewRenderer(
                     "native_output_import_failed",
                     permanentForBoundary = false
                 )
-                // The shared scratch target may be overwritten by the next render before GLES can
-                // upload it. Drop this one transition frame; the next frame receives a slot-owned
-                // CPU buffer with the exact same resolution/quality contract.
+                // The GPU slot only carries a JNI token. Request a full-size
+                // CPU-visible buffer on the next submission after an import miss.
                 recordDrop(RawPreviewDropReason.GPU_OUTPUT_IMPORT_FAILED, request)
                 RawPreviewInteropCapabilities.recordActivePath("CPU_VISIBLE_RGBA_TO_GLES_OUTPUT_IMPORT_FAILED")
                 Log.w(
@@ -1369,9 +1369,14 @@ class RawPreviewRenderer(
                 gpuSyncOverheadMs = gpuSyncOverheadMs,
                 gpuHostReadbackMs = gpuHostReadbackMs
             )
-            val byteCount = result[0] * result[1] * RGBA_BYTES_PER_PIXEL
+            val byteCount = result[0].toLong() * result[1] * RGBA_BYTES_PER_PIXEL
+            if (gpuResidentOutputUsed && outputHardwareBuffer == null ||
+                !gpuResidentOutputUsed && byteCount !in 1L..outputRgba.capacity().toLong()) {
+                recordDrop(RawPreviewDropReason.NATIVE_RENDER_FAILED, request)
+                return
+            }
             outputRgba.position(0)
-            outputRgba.limit(byteCount.coerceAtMost(outputRgba.capacity()))
+            outputRgba.limit(if (gpuResidentOutputUsed) 0 else byteCount.toInt())
             val analysisWidth = result.getOrElse(43) { 0 }.coerceAtLeast(0)
             val analysisHeight = result.getOrElse(44) { 0 }.coerceAtLeast(0)
             val analysisByteCount = if (analysisBuffer != null) {
@@ -1385,7 +1390,7 @@ class RawPreviewRenderer(
             rendered++
             val frame = RawPreviewFrame(
                 rgba = outputRgba,
-                hardwareBuffer = if (gpuResidentOutputUsed) slot.hardwareBuffer else null,
+                hardwareBuffer = if (gpuResidentOutputUsed) outputHardwareBuffer else null,
                 gpuResidentOutputUsed = gpuResidentOutputUsed,
                 interopEglGeneration = interopEglGeneration,
                 analysisNv21 = if (analysisByteCount > 0) analysisBuffer else null,
@@ -1694,7 +1699,7 @@ class RawPreviewRenderer(
 
     private fun computePreviewOutputDimensions(
         request: Request,
-        geometry: com.bncam.core.runtime.RawStreamGeometry?
+        geometry: com.bncam.core.runtime.CaptureRawGeometry?
     ): Pair<Int, Int> {
         val fullWidth = request.sourceWidth.coerceAtLeast(2)
         val fullHeight = request.sourceHeight.coerceAtLeast(2)
@@ -1718,13 +1723,8 @@ class RawPreviewRenderer(
         }
         cropWidth = (cropWidth and 0xFFFE).coerceAtLeast(2)
         cropHeight = (cropHeight and 0xFFFE).coerceAtLeast(2)
-        // BALANCED remains the explicit shipping tier. SHARP exists only as a Phase-8
-        // profiling prototype until device cadence/thermal evidence allows promotion.
-        return RawPreviewResolutionPolicy.outputDimensions(
-            cropWidth = cropWidth,
-            cropHeight = cropHeight,
-            tier = com.bncam.core.runtime.RawPreviewQualityTier.BALANCED
-        )
+        return RawPreviewResolutionPolicy.outputDimensions(cropWidth,cropHeight,
+            RawPreviewResolutionPolicy.tier(request.config.rawPriority))
     }
 
     private fun rawPreviewSettingsConnectivitySummary(config: RawPreviewRenderConfig?): String {
@@ -1837,9 +1837,7 @@ class RawPreviewRenderer(
                 "fastPathGpuCompatFrames=$gpuResidentCompatibilityFrames " +
                 "fastPathCpuFallbackFrames=$cpuVisibleFallbackFrames " +
                 "compactNv21Requested=$mlAnalysisRequested compactNv21Frames=$compactAnalysisFrames " +
-                "resolutionPolicy=BALANCED_FIXED max=${PREVIEW_MAX_WIDTH}x${PREVIEW_MAX_HEIGHT} " +
-                "sharpPrototypeMax=${RawPreviewResolutionPolicy.SHARP_PROTOTYPE_MAX_WIDTH}x" +
-                "${RawPreviewResolutionPolicy.SHARP_PROTOTYPE_MAX_HEIGHT} sharpPrototypeActive=false " +
+                "resolutionPolicy=${activeConfig?.rawPriority} output=${frame?.width}x${frame?.height} " +
                 "settingsConnectivity={${rawPreviewSettingsConnectivitySummary(activeConfig)}} " +
                 "renderEmaMs=$renderCostEmaMs glUploadEmaMs=$glUploadCostEmaMs " +
                 "RAW_PREVIEW_DROPPED_BUSY=$droppedBusy pendingQueue=${pendingRequestCount()}/$MAX_PENDING_REQUESTS rendered=$rendered " +
@@ -1953,7 +1951,7 @@ class RawPreviewRenderer(
             if (applyMap) exactMap?.lensMap?.copyOf() else null,
             if (applyMap) exactMap?.lensColumns ?: 0 else 0,
             if (applyMap) exactMap?.lensRows ?: 0 else 0,
-            config.lensMapActiveRect?.copyOf(), lensAuthority)
+            config.lensMapActiveRect?.copyOf(), lensAuthority, match.displayGain(config.exposureGain))
     }
 
     private fun retireClosedSlots() {
@@ -1973,16 +1971,12 @@ class RawPreviewRenderer(
 
     private companion object {
         const val TAG = "BnCamRawPreview"
-        const val PREVIEW_MAX_WIDTH = RawPreviewResolutionPolicy.QUALITY_MAX_WIDTH
-        const val PREVIEW_MAX_HEIGHT = RawPreviewResolutionPolicy.QUALITY_MAX_HEIGHT
         const val RGBA_BYTES_PER_PIXEL = 4
         const val OUTPUT_SLOT_COUNT = 3
         const val MAX_QUARANTINED_GPU_BACKINGS_PER_SLOT = 2
         const val MAX_PENDING_REQUESTS = 4
         const val COLOR_PAIR_MAX_WAIT_NS = 150_000_000L
         const val METADATA_PAIR_GRACE_NS = 20_000_000L
-        const val MAX_OUTPUT_BYTES = PREVIEW_MAX_WIDTH * PREVIEW_MAX_HEIGHT * RGBA_BYTES_PER_PIXEL
-        const val MAX_ANALYSIS_NV21_BYTES = ((PREVIEW_MAX_WIDTH / 4) * (PREVIEW_MAX_HEIGHT / 4) * 3) / 2
         const val DIAGNOSTIC_INTERVAL_MS = 2_000L
         const val CONFIG_DIAGNOSTIC_INTERVAL_MS = 5_000L
     }

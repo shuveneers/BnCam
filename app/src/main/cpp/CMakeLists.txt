@@ -116,7 +116,10 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirvConstArray.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw_preview_image.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawDngHueSat.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawShoulder.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawBaselineColor.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirvConstArray.cmake"
             VERBATIM
     )
@@ -148,7 +151,10 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirvConstArray.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw_preview_image.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawDngHueSat.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawShoulder.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawBaselineColor.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirvConstArray.cmake"
             VERBATIM
     )
@@ -506,6 +512,7 @@ if(BNCAM_GLSLC)
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/spectra_tone_resident.comp"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawShoulder.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawBaselineColor.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
@@ -535,6 +542,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/spectra_demosaic_resident.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawDngHueSat.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/physical_chroma_denoise.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/ResidualChroma.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/highlight_reconstruction.glsl"

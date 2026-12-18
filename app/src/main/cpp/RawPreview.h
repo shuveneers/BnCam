@@ -8,6 +8,7 @@
 #include <vector>
 
 struct RawPreviewParameters {
+    bool preserveExactWb = false;
     int sourceFormat = 0;
     int cfaPattern = 0;
     int demosaicMode = 0; // DemosaicMode bridge value: 0 Auto, 1 Malvar, 2 AMaZE, 3 BnC Neural (Malvar fallback).

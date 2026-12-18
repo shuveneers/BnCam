@@ -1,61 +1,51 @@
 package com.bncam.core.runtime
 
-import kotlin.math.ceil
-import kotlin.math.max
+/** One user selection for the RAW producer, still master and display. */
+enum class RawStreamPriority(val label: String) {
+    RESOLUTION("Maximum resolution"),
+    FPS("Maximum FPS");
 
-/** RAW viewfinder quality tiers. BALANCED remains the shipping/default tier. */
-enum class RawPreviewQualityTier(val maxWidth: Int, val maxHeight: Int) {
-    BALANCED(1440, 1080),
-    /** Profiling prototype only. It is deliberately not selected automatically. */
-    SHARP(2048, 1536)
+    companion object {
+        fun parse(stored: String?) = entries.firstOrNull { it.name == stored } ?: RESOLUTION
+    }
 }
 
-/**
- * Product resolution contract for the RAW Vulkan viewfinder.
- *
- * BALANCED preserves the established 1440x1080 ceiling. SHARP is an explicit prototype
- * target for device profiling; callers must opt into it deliberately. Runtime pressure never
- * changes geometry automatically: newest-frame-wins dropping remains the overload policy.
- */
+enum class RawPreviewQualityTier(val maxWidth: Int, val maxHeight: Int) {
+    NATIVE(Int.MAX_VALUE, Int.MAX_VALUE),
+    BALANCED(1440,1080),
+    SHARP(2048,1536)
+}
+
 object RawPreviewResolutionPolicy {
-    const val QUALITY_MAX_WIDTH = 1440
-    const val QUALITY_MAX_HEIGHT = 1080
+    const val QUALITY_MAX_WIDTH = Int.MAX_VALUE
+    const val QUALITY_MAX_HEIGHT = Int.MAX_VALUE
     const val SHARP_PROTOTYPE_MAX_WIDTH = 2048
     const val SHARP_PROTOTYPE_MAX_HEIGHT = 1536
 
-    fun cfaCellDecimation(
-        cropWidth: Int,
-        cropHeight: Int,
-        tier: RawPreviewQualityTier = RawPreviewQualityTier.BALANCED
-    ): Int {
-        val safeCropWidth = cropWidth.coerceAtLeast(2)
-        val safeCropHeight = cropHeight.coerceAtLeast(2)
-        return ceil(
-            max(
-                safeCropWidth.toFloat() / tier.maxWidth.toFloat(),
-                safeCropHeight.toFloat() / tier.maxHeight.toFloat()
-            )
-        ).toInt().coerceAtLeast(1)
+    fun tier(priority: RawStreamPriority) = if (priority == RawStreamPriority.FPS)
+        RawPreviewQualityTier.BALANCED else RawPreviewQualityTier.NATIVE
+
+    fun cfaCellDecimation(cropWidth: Int, cropHeight: Int,
+                          tier: RawPreviewQualityTier = RawPreviewQualityTier.NATIVE): Int =
+        1 + maxOf((cropWidth.coerceAtLeast(2)-1)/tier.maxWidth,
+                  (cropHeight.coerceAtLeast(2)-1)/tier.maxHeight)
+
+    fun outputDimensions(cropWidth: Int, cropHeight: Int,
+                         tier: RawPreviewQualityTier = RawPreviewQualityTier.NATIVE): Pair<Int, Int> {
+        val w = cropWidth.coerceAtLeast(2) and -2
+        val h = cropHeight.coerceAtLeast(2) and -2
+        val d = cfaCellDecimation(w,h,tier)
+        return ((w/d and -2).coerceAtLeast(2)) to ((h/d and -2).coerceAtLeast(2))
     }
 
-    fun outputDimensions(
-        cropWidth: Int,
-        cropHeight: Int,
-        tier: RawPreviewQualityTier = RawPreviewQualityTier.BALANCED
-    ): Pair<Int, Int> {
-        val evenWidth = (cropWidth.coerceAtLeast(2) and 0xFFFE).coerceAtLeast(2)
-        val evenHeight = (cropHeight.coerceAtLeast(2) and 0xFFFE).coerceAtLeast(2)
-        val decimation = cfaCellDecimation(evenWidth, evenHeight, tier)
-        return Pair(
-            (2 * (evenWidth / (2 * decimation))).coerceAtLeast(2),
-            (2 * (evenHeight / (2 * decimation))).coerceAtLeast(2)
-        )
+    /** Keep optional analysis small even when rendering the full sensor. */
+    fun analysisStride(w: Int,h: Int) = when {
+        maxOf(w,h) > 8192 -> 32
+        maxOf(w,h) > 4096 -> 16
+        maxOf(w,h) > 2048 -> 8
+        else -> 4
     }
 
-    /**
-     * Returns the inactive SHARP candidate for diagnostics/profiling planning only.
-     * This does not alter renderer allocations or the active tier.
-     */
-    fun sharpPrototypeDimensions(cropWidth: Int, cropHeight: Int): Pair<Int, Int> =
-        outputDimensions(cropWidth, cropHeight, RawPreviewQualityTier.SHARP)
+    fun sharpPrototypeDimensions(cropWidth: Int, cropHeight: Int) =
+        outputDimensions(cropWidth,cropHeight,RawPreviewQualityTier.SHARP)
 }

@@ -1613,7 +1613,8 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         jfloatArray lensShadingMapArray,
         jint lensShadingColumns,
         jint lensShadingRows,
-        jintArray lensShadingActiveRectArray
+        jintArray lensShadingActiveRectArray,
+        jboolean preserveExactWb
 ) {
     auto* buffer = reinterpret_cast<AHardwareBuffer*>(
             static_cast<std::uintptr_t>(retainedHardwareBuffer));
@@ -1657,6 +1658,7 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
     }
 
     RawPreviewParameters parameters{};
+    parameters.preserveExactWb = preserveExactWb == JNI_TRUE;
     parameters.sourceFormat = sourceFormat;
     parameters.cfaPattern = std::clamp(static_cast<int>(cfaPattern), 0, 3);
     parameters.demosaicMode = std::clamp(static_cast<int>(requestedDemosaicMode), 0, 3);
@@ -3202,6 +3204,9 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jboolean colorMatrixFromMetadata,
         jboolean spectraProcessingEnabled,
         jdoubleArray physicalNoiseSoArray,
+        jstring refinementSensor,
+        jstring refinementSource,
+        jlong refinementTimestamp,
         jfloatArray fusionGrid,
         jfloat physicalFusionVarianceScale,
         jint spectraPostRawSensitivityBoost,
@@ -3335,6 +3340,9 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
     }
 
     IspFrameMetadata meta;
+    meta.refinementSensor=getJniString(env,refinementSensor,"");
+    meta.refinementSource=getJniString(env,refinementSource,"unknown");
+    meta.refinementTimestamp=refinementTimestamp;
     meta.singleShotRaw = routeLabel == "JPEG_WORKING_LINEAR_RAW_FROM_RAW10_SINGLE" ||
             routeLabel == "JPEG_WORKING_LINEAR_RAW_FROM_RAW_SENSOR_SINGLE";
     meta.phoneAssistanceSensorsEnabled = (phoneAssistanceSensorsEnabled == JNI_TRUE);

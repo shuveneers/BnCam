@@ -137,6 +137,7 @@ object SingleRaw16FrameBuilder {
     fun build(
         lensId: String,
         buffer: HardwareBuffer,
+        geometry: com.bncam.core.runtime.RawFrameGeometry? = null,
         observerBuffer: HardwareBuffer? = null,
         sourceFormat: Int,
         width: Int,
@@ -220,6 +221,12 @@ object SingleRaw16FrameBuilder {
         val outputWidth = nativeRaw16Buffer.width
         val outputHeight = nativeRaw16Buffer.height
         val expectedByteCount = outputWidth.toLong() * outputHeight.toLong() * 2L
+        if (geometry != null && (outputWidth != geometry.stream.cropWidth || outputHeight != geometry.stream.cropHeight)) {
+            android.util.Log.e("SingleRaw16", "RAW_MASTER_REJECT sensor=${geometry.sensor} generation=${geometry.generation} " +
+                "expected=${geometry.stream.cropWidth}x${geometry.stream.cropHeight} actual=${outputWidth}x$outputHeight bytes=${nativeRaw16Buffer.byteCount}")
+            nativeRaw16Buffer.close()
+            return null
+        }
         if (expectedByteCount <= 0L || expectedByteCount > Int.MAX_VALUE ||
             nativeRaw16Buffer.byteCount.toLong() != expectedByteCount
         ) {

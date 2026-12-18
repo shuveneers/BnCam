@@ -17,6 +17,12 @@ object RawPipelineRuntimeOwner {
     private val _stateFlow = MutableStateFlow(RawPipelineRuntimeState())
     val stateFlow: StateFlow<RawPipelineRuntimeState> = _stateFlow.asStateFlow()
 
+    @Synchronized
+    fun refineProfile(expected: RawPipelineRuntimeProfile, updated: RawPipelineRuntimeProfile) {
+        if (currentProfile.get() === expected) updateProfile(updated)
+    }
+
+    @Synchronized
     fun updateProfile(profile: RawPipelineRuntimeProfile?) {
         currentProfile.set(profile)
         _profileStateFlow.value = profile
@@ -37,6 +43,7 @@ object RawPipelineRuntimeOwner {
 
     fun getState(): RawPipelineRuntimeState = currentState.get()
 
+    @Synchronized
     fun reset() {
         currentProfile.set(null)
         _profileStateFlow.value = null

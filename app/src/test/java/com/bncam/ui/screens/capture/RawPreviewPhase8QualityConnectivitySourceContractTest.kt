@@ -8,18 +8,18 @@ import org.junit.Test
 
 class RawPreviewPhase8QualityConnectivitySourceContractTest {
     @Test
-    fun balancedRemainsShippingDefault() {
+    fun nativeIsDefaultAndBalancedIsExplicit() {
         assertEquals(1440, RawPreviewQualityTier.BALANCED.maxWidth)
         assertEquals(1080, RawPreviewQualityTier.BALANCED.maxHeight)
         assertEquals(
             RawPreviewResolutionPolicy.outputDimensions(4096, 3072),
-            RawPreviewResolutionPolicy.outputDimensions(4096, 3072, RawPreviewQualityTier.BALANCED)
+            RawPreviewResolutionPolicy.outputDimensions(4096, 3072, RawPreviewQualityTier.NATIVE)
         )
     }
 
     @Test
     fun sharpPrototypeIsHigherResolutionButExplicitOnly() {
-        val balanced = RawPreviewResolutionPolicy.outputDimensions(4096, 3072)
+        val balanced = RawPreviewResolutionPolicy.outputDimensions(4096, 3072, RawPreviewQualityTier.BALANCED)
         val sharp = RawPreviewResolutionPolicy.sharpPrototypeDimensions(4096, 3072)
         assertTrue(sharp.first > balanced.first)
         assertTrue(sharp.second > balanced.second)

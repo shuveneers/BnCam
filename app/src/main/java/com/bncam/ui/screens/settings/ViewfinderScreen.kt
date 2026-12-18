@@ -99,6 +99,8 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
     val noiseReductionHint by repository.noiseReductionHintFlow.collectAsState(initial = "Off")
     val edgeModeHint by repository.edgeModeHintFlow.collectAsState(initial = "Off")
     val tonemapHint by repository.tonemapHintFlow.collectAsState(initial = "Off")
+    val rawPriority by repository.rawStreamPriorityFlow.collectAsState(
+        initial = com.bncam.core.runtime.RawStreamPriority.RESOLUTION)
     val antiBanding by repository.antiBandingFlow.collectAsState(initial = "Auto")
 
     // Kaart 5: Detection
@@ -156,6 +158,16 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
                     }
                     scope.launch { repository.setViewfinderStream(next) }
                 }
+                ViewfinderChoiceSettingRow(
+                    title = "RAW stream priority",
+                    description = "Maximum resolution uses full detail for the RAW viewfinder and photos. Maximum FPS favors a faster stream and may reduce preview and photo resolution.",
+                    value = rawPriority.label,
+                    options = com.bncam.core.runtime.RawStreamPriority.entries.map { it.label },
+                    onSelected = { label ->
+                        val choice = com.bncam.core.runtime.RawStreamPriority.entries.first { it.label == label }
+                        scope.launch { repository.setRawStreamPriority(choice) }
+                    }
+                )
             }
 
             // KAART 1: COMPOSITION & GUIDES
@@ -239,7 +251,7 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
                 SettingValueRow("Tonemap hint", "Off means no custom curve; Camera2 uses FAST as its required API carrier.", tonemapHint) {
                      scope.launch { repository.setTonemapHint(cycle(tonemapHint, listOf("Off", "Fast", "High Quality", "Contrast Curve"))) }
                 }
-                SettingValueRow("Anti-banding mode", "Prevent flicker under artificial light.", antiBanding) {
+                SettingValueRow("Anti-banding mode", "Auto detects 50 or 60 Hz in BnC Auto. Choose a fixed frequency for difficult lighting.", antiBanding) {
                     scope.launch { repository.setAntiBanding(cycle(antiBanding, listOf("Auto", "50Hz", "60Hz", "Off"))) }
                 }
             }

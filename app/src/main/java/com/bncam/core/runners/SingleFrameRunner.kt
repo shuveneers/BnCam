@@ -2038,9 +2038,14 @@ class SingleFrameRunner(
                         focusVelocityDioptersPerSec = predictiveEstimate?.focusVelocityDioptersPerSec ?: 0f,
                         predictiveConfidence = predictiveEstimate?.confidence ?: 0f
                     )
+                    anchorFrame.rawGeometry?.let { geometry ->
+                        check(geometry.accepts(anchorBuffer.width, anchorBuffer.height, activeZslFormat,
+                            anchorFrame.generationId, anchorFrame.timestamp)) { "Stale RAW capture geometry" }
+                    }
                     SingleRaw16FrameBuilder.build(
                         lensId = activeLens.id,
                         buffer = anchorBuffer,
+                        geometry = anchorFrame.rawGeometry,
                         observerBuffer = spectraObserverFrame?.hardwareBuffer,
                         sourceFormat = activeZslFormat,
                         width = frameWidth,
@@ -3184,10 +3189,10 @@ class SingleFrameRunner(
                     calibration = singleRawFrame?.finalCalibration
                 )
                 dngPublicUri = dngSaveResult.first
-                dngBytesSize = dngSaveResult.second.toInt().coerceAtLeast(raw16ForDngSave.size)
+                dngBytesSize = dngSaveResult.second.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                 dngWriteTimeMs = (android.os.SystemClock.elapsedRealtimeNanos() - dngWriteStartedNs) / 1_000_000L
                 if (dngPublicUri == null) {
-                    dngFailureReason = "DngCreator or MediaStore publication failed"
+                    dngFailureReason = dngSaveResult.third ?: "DNG publication failed"
                     Log.e(
                         tag,
                         "DNG_SAVE_FAILED profile=$profileId requested=$preferredFrameSetting actual=$activeBufferFormatLabel " +
@@ -3202,7 +3207,7 @@ class SingleFrameRunner(
                     shotLogger.recordPipelineEvent("DNG Export", "RAW16 Payload Bytes", raw16ForDngSave.size.toString())
                     shotLogger.recordPipelineEvent("DNG Audit", "Report", DngWriter.lastAuditReport())
                     if (dngPublicUri == null) {
-                        shotLogger.recordWarning("DNG Export", "DNG RAW16 payload prepared but MediaStore save failed.", "ERROR")
+                        shotLogger.recordWarning("DNG Export", dngFailureReason, "ERROR")
                     }
                 }
             } else if (plan.outputPolicy.producesRaw) {
@@ -4315,7 +4320,7 @@ class SingleFrameRunner(
         lensHardwareDescription: String = "",
         rawDomainContract: com.bncam.core.isp.raw.RawDomainContract? = null,
         calibration: com.bncam.core.quality.FinalSensorCalibration? = null
-    ): Pair<Uri?, Long> {
+    ): Triple<Uri?, Long, String?> {
         return withContext(Dispatchers.IO) {
             val contentValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
@@ -4335,12 +4340,12 @@ class SingleFrameRunner(
                 null
             } ?: run {
                 Log.e(tag, "DNG MediaStore reservation returned null filename=$filename size=${width}x$height rawBytes=${raw16Bytes.size}")
-                return@withContext null to 0L
+                return@withContext Triple(null, 0L, "MediaStore reservation failed")
             }
 
             var bytesWritten = 0L
             try {
-                resolver.openOutputStream(uri)?.use { outputStream ->
+                checkNotNull(resolver.openOutputStream(uri)) { "MediaStore stream unavailable" }.use { outputStream ->
                     bytesWritten = DngWriter.writeDngFromVirtualToStream(
                         width = width,
                         height = height,
@@ -4359,7 +4364,7 @@ class SingleFrameRunner(
                 if (bytesWritten <= 0L) {
                     Log.e(tag, "DngCreator produced zero bytes uri=$uri size=${width}x$height rawBytes=${raw16Bytes.size}")
                     resolver.delete(uri, null, null)
-                    return@withContext null to 0L
+                    return@withContext Triple(null, 0L, "DNG writer or semantic validation failed")
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -4370,11 +4375,11 @@ class SingleFrameRunner(
                     }
                 }
 
-                uri to bytesWritten
+                Triple(uri, bytesWritten, null)
             } catch (t: Throwable) {
                 Log.e(tag, "DNG MediaStore streaming save failed", t)
                 runCatching { resolver.delete(uri, null, null) }
-                null to 0L
+                Triple(null, 0L, "MediaStore: ${t.javaClass.simpleName} ${t.message}")
             }
         }
     }

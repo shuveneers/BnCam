@@ -113,6 +113,7 @@ struct SpectraResidentToneRequest {
     // Mode-specific transport slots remain in the 128-byte shader ABI for the scene observer/YUV
     // compatibility path. RAW Phase 5 does not use them for automatic colour or display tone.
     float rawJpegBaseVibrance = 1.0f;
+    float highlightReserve = 0.0f;
     float baselineSigma = 0.f;
     float shoulderStart = 0.68f;
     float shoulderStrength = 1.0f;

@@ -130,6 +130,7 @@ data class ImageReaderPressureDiagnostics(
 )
 
 class ZslFramePair {
+    var rawGeometry: com.bncam.core.runtime.RawFrameGeometry? = null
     var frameVersion: Long = 0L
     var timestamp: Long = 0L
     var image: Image? = null
@@ -182,6 +183,7 @@ class ZslFramePair {
             sensorMetadataSnapshot = null
             timestamp = 0L
             format = 0
+            rawGeometry = null
             generationId = -1
             controlRequestEpoch = 0L
             requestProvenance = null
@@ -842,7 +844,8 @@ class FrameRingBuffer(private var capacity: Int = 35) {
     fun addImage(
         image: Image,
         generationId: Int = activeGeneration,
-        expectedFormat: Int = image.format
+        expectedFormat: Int = image.format,
+        rawGeometry: com.bncam.core.runtime.RawFrameGeometry? = null
     ): Boolean {
         val imageArrivalElapsedNs = currentElapsedRealtimeNanos()
         // Ownership transfers to the ring only after a valid HardwareBuffer is obtained. Android
@@ -885,6 +888,12 @@ class FrameRingBuffer(private var capacity: Int = 35) {
             null
         }
         if (acquiredBuffer == null) return false
+        if (rawGeometry != null && !rawGeometry.accepts(acquiredBuffer.width, acquiredBuffer.height,
+                actualFormat, generationId, ts)) {
+            Log.e(tag, "RAW_AHB_MISMATCH ts=$ts generation=$generationId image=${image.width}x${image.height} ahb=${acquiredBuffer.width}x${acquiredBuffer.height}")
+            acquiredBuffer.close()
+            return false
+        }
 
         // First accepted RAW producer frames carry the authoritative still-stream dimensions.
         // Prewarm is asynchronous and allocation-only; addImage never waits for it.
@@ -934,6 +943,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
         pair.releaseHardwareBufferOnly()
         pair.image = image
         pair.hardwareBuffer = acquiredBuffer
+        pair.rawGeometry = rawGeometry
         pair.format = actualFormat
         pair.imageArrivalElapsedNs = imageArrivalElapsedNs
         pair.timestampSource = timestampSource
@@ -1046,7 +1056,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
     fun withBorrowedImageFrame(
         timestamp: Long,
         generationId: Int = activeGeneration,
-        block: (android.hardware.HardwareBuffer) -> Unit
+        block: (android.hardware.HardwareBuffer, com.bncam.core.runtime.RawFrameGeometry) -> Unit
     ): Boolean {
         if (generationId != activeGeneration) return false
         val pair = buffer.firstOrNull {
@@ -1056,7 +1066,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
                     it.hardwareBuffer != null
         } ?: return false
         // The same scoped ownership rule applies: retain natively before this callback returns.
-        block(pair.hardwareBuffer!!)
+        block(pair.hardwareBuffer!!, pair.rawGeometry ?: return false)
         return true
     }
 

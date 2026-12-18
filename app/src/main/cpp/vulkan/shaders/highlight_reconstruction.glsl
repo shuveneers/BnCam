@@ -36,16 +36,20 @@ vec3 gradientHighlightAt(ivec2 pixel) {
     for(int c=0;c<3;++c) {
         if(c==guide || q[c]>0.999999) continue;
         float sum=0.0, weights=0.0;
+        float path[8]=float[8](1,1,1,1,1,1,1,1);
         for(int s=0;s<4;++s)for(int d=0;d<8;++d) {
             ivec2 at=clamp(pixel+directions[d]*radii[s],ivec2(0),ivec2(pc.frameWidth,pc.frameHeight)-1);
             vec3 n=residentRgbAt(at.x,at.y), nq=highlightCellReliability(at/2);
-            if(n[guide]<0.02 || n[c]<0.01) continue;
+            ivec2 mid=clamp(pixel+directions[d]*(radii[s]/2),ivec2(0),ivec2(pc.frameWidth,pc.frameHeight)-1);
+            float transmission=min(residentRgbAt(mid.x,mid.y)[guide],n[guide])/center[guide];
+            path[d]=min(path[d],smoothstep(0.10,0.55,transmission));
+            if(path[d]<=0.0 || n[guide]<0.02 || n[c]<0.01) continue;
             float edge=log2(max(0.001,n[guide]/center[guide])), hue=0.0;
             for(int k=0;k<3;++k) if(k!=guide && q[k]>0.75 && nq[k]>0.75) {
                 float a=center[k]/max(0.001,center[guide]), b=n[k]/max(0.001,n[guide]);
                 hue=max(hue,abs(log2(max(0.001,a)/max(0.001,b))));
             }
-            float w=nq[c]*nq[guide]*exp(-1.5*edge*edge-8.0*hue*hue);
+            float w=path[d]*nq[c]*nq[guide]*exp(-1.5*edge*edge-8.0*hue*hue);
             sum+=w*clamp(log2(n[c]/n[guide]),-4.0,4.0); weights+=w;
         }
         float neutral=log2(max(0.001,gains[guide])/max(0.001,gains[c]));

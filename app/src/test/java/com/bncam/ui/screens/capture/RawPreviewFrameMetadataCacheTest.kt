@@ -8,6 +8,20 @@ class RawPreviewFrameMetadataCacheTest {
                     source: ViewfinderEffectiveSource = ViewfinderEffectiveSource.RAW_SENSOR) =
         RawPreviewFrameMetadataCache.Key(generation, sensor, source, timestamp)
 
+    @Test fun postRawGainUsesMatchingSensorGenerationAndFrameOnly() {
+        val cache = RawPreviewFrameMetadataCache()
+        cache.record(key(100), RawPreviewFrameMetadataCache.Entry(null, null, postRawBoost = 180), 1L)
+        assertEquals(1.8f, cache.match(key(100), 2L).displayGain(1f))
+        for (miss in listOf(key(101), key(100, generation = 8), key(100, sensor = "other"),
+                key(100, source = ViewfinderEffectiveSource.RAW10))) {
+            assertEquals(1f, cache.match(miss, 2L).displayGain(1f))
+        }
+        for ((boost, expected) in listOf(0 to 1.5f, 50 to 1f, 100 to 1f, 999 to 8f)) {
+            cache.record(key(101), RawPreviewFrameMetadataCache.Entry(null, null, postRawBoost = boost), 3L)
+            assertEquals(expected, cache.match(key(101), 4L).displayGain(1.5f))
+        }
+    }
+
     @Test fun resultFirstAndImageFirstUseOnlyExactTimestamp() {
         val cache = RawPreviewFrameMetadataCache()
         val black = floatArrayOf(4f, 5f, 6f, 7f)

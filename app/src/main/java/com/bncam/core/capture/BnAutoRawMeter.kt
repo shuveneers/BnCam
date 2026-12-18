@@ -25,9 +25,9 @@ object BnAutoRawMeter {
         val gradientsX = DoubleArray(signals.size)
         val gradientsY = DoubleArray(signals.size)
         val channelSignals = Array(4) { DoubleArray(signals.size) }
-        fun read(x: Int, y: Int): Int? {
+        fun read(x: Int, y: Int): Int {
             val offset = y.toLong() * rowStride + if (packedRaw10) (x / 4L) * 5 else x.toLong() * pixelStride.coerceAtLeast(2)
-            if (offset < 0 || offset + (if (packedRaw10) 4 else 1) >= view.limit()) return null
+            if (offset < 0 || offset + (if (packedRaw10) 4 else 1) >= view.limit()) return -1
             val at = offset.toInt()
             return if (packedRaw10) {
                 ((view.get(at + (x and 3)).toInt() and 255) shl 2) or
@@ -37,7 +37,8 @@ object BnAutoRawMeter {
         fun cellMean(x: Int, y: Int): Double {
             var mean = 0.0
             for (i in 0..3) {
-                val code = read(x + i % 2, y + i / 2) ?: return Double.NaN
+                val code = read(x + i % 2, y + i / 2)
+                if (code < 0) return Double.NaN
                 mean += ((code - blackLevels[i]) / (whiteLevel - blackLevels[i])).coerceIn(0.0, 1.0) / 4
             }
             return mean
@@ -45,12 +46,12 @@ object BnAutoRawMeter {
         for (gy in 0 until 48) for (gx in 0 until 64) {
             val x = 2 + (gx * ((width - 4) / 2) / 64) * 2
             val y = 2 + (gy * ((height - 4) / 2) / 48) * 2
-            val codes = intArrayOf(read(x, y) ?: return null, read(x + 1, y) ?: return null,
-                read(x, y + 1) ?: return null, read(x + 1, y + 1) ?: return null)
             var mean = 0.0
             var maximum = 0.0
             for (i in 0..3) {
-                val signal = ((codes[i] - blackLevels[i]) / (whiteLevel - blackLevels[i])).coerceIn(0.0, 1.0)
+                val code = read(x + (i and 1), y + (i shr 1))
+                if (code < 0) return null
+                val signal = ((code - blackLevels[i]) / (whiteLevel - blackLevels[i])).coerceIn(0.0, 1.0)
                 channelSignals[i][cells] = signal
                 if (signal >= 0.98) clipped[i]++
                 mean += signal / 4
@@ -111,15 +112,34 @@ object BnAutoRawMeter {
             }
         }
         if (points.count { it } > cells * 0.05) points.fill(false)
-        fun quantile(values: List<Double>, fraction: Double): Double = values.sorted().let {
-            if (it.isEmpty()) Double.NaN else it[((it.size - 1) * fraction).toInt()]
+        // Keep quantiles exact. A single primitive pass partitions the
+        // diffuse samples, without per-cell boxing and 12 list rescans.
+        val diffuse = DoubleArray(cells)
+        val peaks = DoubleArray(cells)
+        val regional = DoubleArray(3072)
+        val counts = IntArray(12)
+        var count = 0
+        for (i in 0 until cells) {
+            if (points[i]) continue
+            diffuse[count] = signals[i]
+            peaks[count++] = maxOf(maxOf(channelSignals[0][i],channelSignals[1][i]),
+                maxOf(channelSignals[2][i],channelSignals[3][i]))
+            val region = (i / 1024)*4 + (i % 64)/16
+            regional[region*256 + counts[region]++] = signals[i]
         }
-        val diffuse = (0 until cells).filter { !points[it] }
-        val diffuse80 = quantile(diffuse.map { signals[it] }, 0.80)
-        val diffuse98 = quantile(diffuse.map { i -> channelSignals.maxOf { it[i] } }, 0.98)
-        val medians = DoubleArray(12) { region -> quantile(diffuse.filter {
-            (it / 64 / 16) * 4 + (it % 64 / 16) == region
-        }.map { signals[it] }, 0.50) }
+        diffuse.sort(0,count)
+        peaks.sort(0,count)
+        val diffuse50 = if (count==0) Double.NaN else diffuse[(count-1)/2]
+        val diffuse80 = if (count==0) Double.NaN else diffuse[((count-1)*.80).toInt()]
+        val diffuse98 = if (count==0) Double.NaN else peaks[((count-1)*.98).toInt()]
+        val medians = DoubleArray(12) { region ->
+            val start = region*256
+            val n = counts[region]
+            regional.sort(start,start+n)
+            if (n==0) Double.NaN else regional[start+(n-1)/2]
+        }
+        var shadows = 0
+        while (shadows<count && diffuse[shadows]<diffuse80/8) shadows++
         return BnAutoObservation(timestampNs, exposureNs, iso, percentile(0.20), percentile(0.80),
             percentile(0.98), clipped.map { it.toDouble() / cells }, cells, broadBright,
             noiseSlope, noiseOffset, motion?.cameraExposureCeilingNs, motion?.sceneExposureCeilingNs,
@@ -129,10 +149,10 @@ object BnAutoRawMeter {
             sensorLumaSamples = signals, sensorGradientX = gradientsX, sensorGradientY = gradientsY,
             channelP98Maximum = percentile(0.98, highlightHist),
             quantizationVariance = blackLevels.map { 1.0 / (12 * (whiteLevel - it) * (whiteLevel - it)) }.average(),
-            diffuseP50 = quantile(diffuse.map { signals[it] }, 0.50), diffuseP80 = diffuse80,
+            diffuseP50 = diffuse50, diffuseP80 = diffuse80,
             diffuseP98Maximum = diffuse98, regionMedians = medians,
             pointSourceFraction = points.count { it }.toDouble() / cells,
-            shadowFraction = diffuse.count { signals[it] < diffuse80 / 8 }.toDouble() / diffuse.size.coerceAtLeast(1),
+            shadowFraction = shadows.toDouble() / count.coerceAtLeast(1),
             channelSamples = channelSignals, pointSourceMask = points)
     }
 }

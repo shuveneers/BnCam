@@ -1,5 +1,6 @@
 package com.bncam.ui.screens.settings.lens_profiles
 
+import com.bncam.core.engine.rawSizes
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.graphics.ImageFormat
@@ -384,8 +385,8 @@ private fun scanFrameSourceSupport(context: Context, lensId: String): FrameSourc
         val rawCapability = capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
 
         val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
-        val raw10Sizes = map?.getOutputSizes(ImageFormat.RAW10).orEmpty()
-        val rawSensorSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty()
+        val raw10Sizes = map.rawSizes(ImageFormat.RAW10).toTypedArray()
+        val rawSensorSizes = map.rawSizes(ImageFormat.RAW_SENSOR).toTypedArray()
 
         FrameSourceSupport(
             yuvSupported = yuvSizes.isNotEmpty(),

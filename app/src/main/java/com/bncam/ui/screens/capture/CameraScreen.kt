@@ -1,5 +1,6 @@
 package com.bncam.ui.screens.capture
 
+import com.bncam.core.engine.rawSizes
 import com.bncam.core.capture.MeteringMode
 import com.bncam.core.capture.OutputPolicy
 import com.bncam.core.quality.DefaultIspProfile
@@ -807,9 +808,9 @@ fun CameraScreen(
                     maxFocusDiopters = chars
                         .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
                     supportsRaw10 = rawCapability &&
-                        streamMap?.getOutputSizes(ImageFormat.RAW10)?.isNotEmpty() == true,
+                        streamMap.rawSizes(ImageFormat.RAW10).isNotEmpty(),
                     supportsRawSensor = rawCapability &&
-                        streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.isNotEmpty() == true
+                        streamMap.rawSizes(ImageFormat.RAW_SENSOR).isNotEmpty()
                 )
             }
         }
@@ -3157,15 +3158,17 @@ fun CameraPreview(
         }
     }
 
-    // UI reset identity is deliberately only the producer buffer source. Settings/profile
+    val rawPriority by repository.rawStreamPriorityFlow.collectAsState(
+        initial = com.bncam.core.runtime.RawStreamPriority.RESOLUTION)
+    // A priority change can require a different RAW ImageReader. Settings/profile
     // edits that leave YUV/RAW10/RAW_SENSOR unchanged keep the warm ImageReader/ring buffer.
     // Viewfinder-stream mode is tracked separately because YUV <-> Selected buffer is itself an
     // explicit soft-reset boundary.
     fun pipelineUiKey(frameSource: String): String {
         val normalized = frameSource.uppercase()
         return when {
-            normalized.contains("RAW_SENSOR") -> "RAW_SENSOR"
-            normalized.contains("RAW10") -> "RAW10"
+            normalized.contains("RAW_SENSOR") -> "RAW_SENSOR/${rawPriority.name}"
+            normalized.contains("RAW10") -> "RAW10/${rawPriority.name}"
             else -> "YUV"
         }
     }
@@ -3599,6 +3602,7 @@ fun CameraPreview(
         // ==========================================
         LaunchedEffect(
             preferredFormat,
+            rawPriority,
             viewfinderStream,
             activePipelineKey,
             isFirstLaunch,
