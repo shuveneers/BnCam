@@ -180,7 +180,8 @@ data class ControlRequestSnapshot(
     val meteringPolicySummary: String,
     val exposurePolicySummary: String,
     val submittedElapsedRealtimeNs: Long,
-    val focusOwner: String = "UNKNOWN"
+    val focusOwner: String = "UNKNOWN",
+    val meteringRevision: Long = 0L
 ) {
     fun diagnosticSummary(): String {
         fun List<ImmutableMeteringRegionSnapshot>.formatRegions(): String =
@@ -331,6 +332,7 @@ internal class ControlRequestEpochTracker(
     private val retainedSnapshotLimit: Int = 128
 ) {
     private var submittedEpoch: Long = 0L
+    private var submittedRevision = 0L
     private var lastSubmittedState: ControlRequestState? = null
     private var lastSubmittedIdentity: CameraRequestIdentity? = null
     private val retainedSnapshots =
@@ -349,9 +351,13 @@ internal class ControlRequestEpochTracker(
         meteringPolicySummary: String,
         exposurePolicySummary: String,
         submittedElapsedRealtimeNs: Long,
-        focusOwner: String = "UNKNOWN"
+        focusOwner: String = "UNKNOWN",
+        meteringRevision: Long = 0L
     ): PreparedControlRequest {
-        val advancesEpoch = submittedEpoch == 0L || lastSubmittedState != state
+        // With AE off (or zero HAL regions), two different RAW distributions may
+        // produce byte-identical requests. Selection still needs a reachable new floor.
+        val advancesEpoch = submittedEpoch == 0L || lastSubmittedState != state ||
+            submittedRevision != meteringRevision
         val proposedEpoch = if (advancesEpoch) submittedEpoch + 1L else submittedEpoch
         val identity = CameraRequestIdentity(
             pipelineGeneration = pipelineGeneration,
@@ -365,7 +371,7 @@ internal class ControlRequestEpochTracker(
             meteringPolicySummary = meteringPolicySummary,
             exposurePolicySummary = exposurePolicySummary,
             submittedElapsedRealtimeNs = submittedElapsedRealtimeNs,
-            focusOwner = focusOwner
+            focusOwner = focusOwner, meteringRevision = meteringRevision
         )
         return PreparedControlRequest(
             tag = CameraRequestTag(
@@ -390,6 +396,7 @@ internal class ControlRequestEpochTracker(
         if (prepared.advancesEpoch) {
             submittedEpoch = prepared.tag.controlRequestEpoch
             lastSubmittedState = snapshot.state
+            submittedRevision = snapshot.meteringRevision
         }
         lastSubmittedIdentity = prepared.tag.identity
         retainedSnapshots[prepared.tag.identity] = snapshot

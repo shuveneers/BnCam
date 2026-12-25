@@ -31,30 +31,27 @@ class MeteringExposureOwnershipSourceContractTest {
 
         assertTrue(metering.contains("builder.set(CaptureRequest.CONTROL_AE_REGIONS"))
         assertTrue(metering.contains("builder.setPhysicalCameraKey("))
-        assertTrue(metering.contains("physicalMirror="))
+        assertTrue(metering.contains("physicalAeWritable"))
         assertFalse(metering.contains("Keep the logical domain neutral"))
     }
 
     @Test
-    fun `explicit metering cannot be replaced by a focus tap`() {
+    fun `touch moves the anchor and preserves the selected mode`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val tap = manager.substringAfter("private fun tapToFocusAtOwned(")
-            .substringBefore("private fun releaseTouchAeToStandardMeteringForTracking")
-
-        assertTrue(tap.contains("resolvedMeteringMode == MeteringMode.AUTO_DEFAULT_AE"))
-        assertTrue(tap.contains("Focus taps own AF"))
+            .substringBefore("fun tapToFocusAndStartTracking")
+        assertTrue(tap.contains("changeMetering(mapped.sensorNormPoint)"))
+        assertFalse(tap.contains("MeteringMode.AUTO_DEFAULT_AE"))
+        assertFalse(tap.contains("currentMeteringStyle ="))
         assertTrue(tap.contains("applyMeteringPolicy(request)"))
     }
 
     @Test
-    fun `single manual axis keeps AE alive when a supported priority backend exists`() {
+    fun `single manual axis uses paired spatial feedback`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        val exposure = manager.substringAfter("private fun applyExposurePolicy")
-            .substringBefore("private fun cancelFocusTimingJobs")
-
-        assertTrue(exposure.contains("applyAePriorityKeepingMetering"))
-        assertTrue(manager.contains("CONTROL_AE_PRIORITY_MODE_SENSOR_SENSITIVITY_PRIORITY"))
-        assertTrue(manager.contains("CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY"))
-        assertTrue(exposure.contains("meteringOwner=camera2_ae"))
+        assertTrue(manager.contains("CameraExposurePolicy.priority(plan, requestedManualIso != null"))
+        assertTrue(manager.contains("PhysicalSensorExposureOwner.USER_MANUAL_SENSOR -> partialManual()"))
+        assertTrue(manager.contains("adaptPriority(observation.spatial"))
+        assertFalse(manager.contains("modeMultiplier"))
     }
 }

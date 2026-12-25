@@ -39,6 +39,20 @@ data class FocusOwnershipState(
 }
 
 
+/** A timed tap holds the AF and AE target together. Exposure can still converge. */
+internal class TapFocusHold(
+    private val serial: Long,
+    startMs: Long,
+    durationMs: Long
+) {
+    val deadlineMs = startMs + durationMs.coerceIn(250L, 30_000L)
+
+    fun shouldRestore(nowMs: Long, currentSerial: Long, state: FocusOwnershipState): Boolean =
+        nowMs >= deadlineMs && serial == currentSerial && !state.focusLocked && !state.aeLocked &&
+            !state.trackingPinned && (state.owner == FocusOwner.TAP ||
+                state.owner == FocusOwner.TRACK_ACQUIRING || state.owner == FocusOwner.TRACK_TIMED)
+}
+
 enum class FocusTrackingPhase {
     IDLE,
     ACQUIRING,

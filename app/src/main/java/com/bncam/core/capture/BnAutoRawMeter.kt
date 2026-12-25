@@ -5,28 +5,54 @@ import java.nio.ByteOrder
 
 /** Bounded 64x48 CFA-cell sample, before demosaic, AWB and all rendering. */
 object BnAutoRawMeter {
+    // Only scratch buffers can be shared. Motion anchors retain observation arrays.
+    private class Work {
+        val luma = DoubleArray(3072)
+        val maxima = DoubleArray(3072)
+        val hist = IntArray(4096)
+        val peakHist = IntArray(4096)
+        val bright = BooleanArray(3072)
+        val queue = IntArray(3072)
+        val diffuse = DoubleArray(3072)
+        val peaks = DoubleArray(3072)
+        val regional = DoubleArray(3072)
+    }
+    private val scratch = ThreadLocal.withInitial { Work() }
     fun sample(
         buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int,
         packedRaw10: Boolean, blackLevels: DoubleArray, whiteLevel: Double,
         timestampNs: Long, exposureNs: Long, iso: Int,
         noiseSlope: Double? = null, noiseOffset: Double? = null,
-        motion: RawMotionMeasurement? = null
+        motion: RawMotionMeasurement? = null,
+        intent: MeteringIntent? = null, cfa: Int = 0, zoom: Float = 1f,
+        activeLeft: Int = 0, activeTop: Int = 0, activeRight: Int = width, activeBottom: Int = height, bufferOffset: Int = 0
     ): BnAutoObservation? {
-        if (width < 8 || height < 8 || rowStride <= 0 || blackLevels.size != 4 ||
+        if (width < 8 || height < 8 || rowStride <= 0 || bufferOffset < 0 || blackLevels.size != 4 ||
             !whiteLevel.isFinite() || blackLevels.any { !it.isFinite() || it < 0 || it >= whiteLevel }) return null
+        if (activeLeft < 0 || activeTop < 0 || activeRight > width || activeBottom > height ||
+            activeRight-activeLeft < 8 || activeBottom-activeTop < 8 || !zoom.isFinite() || zoom < 1f) return null
+        // Centre of each equal-area stratum, aligned to the Bayer phase with room for gradients.
+        fun axis(n: Int, start: Int, end: Int) = IntArray(n) { k ->
+            val t = .5 + ((k+.5)/n-.5)/zoom
+            ((start+(end-start)*t).toInt() and -2).coerceIn((start+3) and -2,(end-4) and -2)
+        }
+        val xs = axis(64,activeLeft,activeRight)
+        val ys = axis(48,activeTop,activeBottom)
+        val work = scratch.get()!!
+        val spatial = if (intent != null) work.luma else null
+        val maxima = work.maxima
         val view = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-        val hist = IntArray(4096)
-        val highlightHist = IntArray(4096)
+        val hist = work.hist.apply { fill(0) }
+        val highlightHist = work.peakHist.apply { fill(0) }
         val clipped = IntArray(4)
-        val regionCount = IntArray(12)
-        val regionBright = IntArray(12)
+        var brightCells = 0
         var cells = 0
         val signals = DoubleArray(64 * 48)
         val gradientsX = DoubleArray(signals.size)
         val gradientsY = DoubleArray(signals.size)
         val channelSignals = Array(4) { DoubleArray(signals.size) }
         fun read(x: Int, y: Int): Int {
-            val offset = y.toLong() * rowStride + if (packedRaw10) (x / 4L) * 5 else x.toLong() * pixelStride.coerceAtLeast(2)
+            val offset = bufferOffset + y.toLong() * rowStride + if (packedRaw10) (x / 4L) * 5 else x.toLong() * pixelStride.coerceAtLeast(2)
             if (offset < 0 || offset + (if (packedRaw10) 4 else 1) >= view.limit()) return -1
             val at = offset.toInt()
             return if (packedRaw10) {
@@ -44,8 +70,8 @@ object BnAutoRawMeter {
             return mean
         }
         for (gy in 0 until 48) for (gx in 0 until 64) {
-            val x = 2 + (gx * ((width - 4) / 2) / 64) * 2
-            val y = 2 + (gy * ((height - 4) / 2) / 48) * 2
+            val x = xs[gx]
+            val y = ys[gy]
             var mean = 0.0
             var maximum = 0.0
             for (i in 0..3) {
@@ -57,6 +83,11 @@ object BnAutoRawMeter {
                 mean += signal / 4
                 maximum = maxOf(maximum, signal)
             }
+            if (spatial != null) {
+                // In Camera2 Bayer order the CFA enum is the red site, blue is diagonally opposite.
+                spatial[cells] = if (cfa !in 0..3) mean else SpatialMetering.linearLuma(channelSignals,cells,cfa)
+            }
+            maxima[cells] = maximum
             hist[(mean * 4095).toInt()]++
             highlightHist[(maximum * 4095).toInt()]++
             signals[cells] = mean
@@ -64,9 +95,7 @@ object BnAutoRawMeter {
             // both the temporal difference and the gradient (which would mimic camera drift).
             gradientsX[cells] = (cellMean(x + 2, y) - cellMean(x - 2, y)) / 4
             gradientsY[cells] = (cellMean(x, y + 2) - cellMean(x, y - 2)) / 4
-            val region = (gy / 16) * 4 + gx / 16
-            regionCount[region]++
-            if (maximum >= 0.80) regionBright[region]++
+            if (maximum >= .80) brightCells++
             cells++
         }
         fun percentile(fraction: Double, histogram: IntArray = hist): Double {
@@ -78,24 +107,25 @@ object BnAutoRawMeter {
             }
             return 1.0
         }
-        // Isolated point sources occupy few cells/regions; a broad bright wall/window does not.
-        val broadBright = regionBright.indices.count { regionBright[it] >= regionCount[it] / 8.0 } / 12.0
+        val broadBright = brightCells.toDouble()/cells
         // Brightness alone does not identify a lamp. Require a compact connected component,
         // strong contrast against the body of the scene and a small total spatial footprint.
         val noiseFloor = kotlin.math.sqrt(((noiseSlope ?: 0.0) * percentile(0.50) +
             (noiseOffset ?: 0.0)).coerceAtLeast(0.0))
         val brightThreshold = maxOf(percentile(0.50) * 8, percentile(0.80) * 4, noiseFloor * 6, 1.0 / 4095)
-        val bright = BooleanArray(cells) { i -> channelSignals.maxOf { it[i] } > brightThreshold }
-        val visited = BooleanArray(cells)
+        val bright = work.bright
+        for (i in 0 until cells) bright[i] = maxima[i] > brightThreshold
         val points = BooleanArray(cells)
+        val queue = work.queue
         for (start in 0 until cells) {
-            if (!bright[start] || visited[start]) continue
-            val component = ArrayList<Int>()
-            val queue = java.util.ArrayDeque<Int>()
-            queue.add(start); visited[start] = true
+            if (!bright[start]) continue
+            var head = 0
+            var size = 1
+            queue[0] = start
+            bright[start] = false
             var minX = 63; var maxX = 0; var minY = 47; var maxY = 0
-            while (queue.isNotEmpty()) {
-                val i = queue.removeFirst(); component.add(i)
+            while (head < size) {
+                val i = queue[head++]
                 val x = i % 64; val y = i / 64
                 minX = minOf(minX, x); maxX = maxOf(maxX, x)
                 minY = minOf(minY, y); maxY = maxOf(maxY, y)
@@ -103,20 +133,20 @@ object BnAutoRawMeter {
                     val nx = x + dx; val ny = y + dy
                     if (nx !in 0..63 || ny !in 0..47) continue
                     val next = ny * 64 + nx
-                    if (bright[next] && !visited[next]) { visited[next] = true; queue.add(next) }
+                    if (bright[next]) { bright[next] = false; queue[size++] = next }
                 }
             }
-            if (component.size <= cells * 0.03 &&
+            if (size <= cells * 0.03 &&
                 (maxX - minX + 1) * (maxY - minY + 1) <= cells * 0.06) {
-                component.forEach { points[it] = true }
+                for (i in 0 until size) points[queue[i]] = true
             }
         }
         if (points.count { it } > cells * 0.05) points.fill(false)
         // Keep quantiles exact. A single primitive pass partitions the
         // diffuse samples, without per-cell boxing and 12 list rescans.
-        val diffuse = DoubleArray(cells)
-        val peaks = DoubleArray(cells)
-        val regional = DoubleArray(3072)
+        val diffuse = work.diffuse
+        val peaks = work.peaks
+        val regional = work.regional
         val counts = IntArray(12)
         var count = 0
         for (i in 0 until cells) {
@@ -153,6 +183,8 @@ object BnAutoRawMeter {
             diffuseP98Maximum = diffuse98, regionMedians = medians,
             pointSourceFraction = points.count { it }.toDouble() / cells,
             shadowFraction = shadows.toDouble() / count.coerceAtLeast(1),
-            channelSamples = channelSignals, pointSourceMask = points)
+            channelSamples = channelSignals, pointSourceMask = points,
+            cfa = cfa, meteringIntent = intent, spatial = if (intent != null && spatial != null)
+                SpatialMetering.evaluate(intent, spatial, maxima, points, noiseFloor) else null)
     }
 }

@@ -16,7 +16,9 @@ class FocusInteractionOwnershipSourceContractTest {
         assertTrue(manager.contains("awaitMonotonicDeadline"))
         assertTrue(manager.contains("fun focusAndLockAt"))
         assertTrue(manager.contains("TAP_TO_FOCUS_AND_TRACK"))
-        assertTrue(manager.contains("FOCUS_TRACK_STANDARD_AE_RESTORE"))
+        assertTrue(manager.contains("changeMetering(point, tracked = true)"))
+        assertTrue(manager.contains("serial == tapSerial.get()"))
+        assertTrue(manager.contains("if (wasActive && restoreConfiguredAf) restoreConfiguredAutoFocusAfterTap()"))
         assertFalse(screen.contains("focusLockJob"))
         assertTrue(screen.contains("tapToFocusAndStartTracking("))
     }

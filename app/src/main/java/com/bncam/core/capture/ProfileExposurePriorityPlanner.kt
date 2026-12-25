@@ -148,6 +148,14 @@ object ProfileExposurePriorityPlanner {
 
         val currentProduct = previous.exposureTimeNs.toDouble() * previous.sensitivityIso.toDouble()
         val requestedProduct = currentProduct * 2.0.pow(correctionEv)
+        return allocateProduct(previous, requestedProduct, bounds)
+    }
+
+    fun allocateProduct(previous: ProfileExposurePriorityPlan, requestedProduct: Double,
+        bounds: ExposureBounds): ProfileExposurePriorityPlan {
+        if (previous.autoExposure || !previous.ready || previous.exposureTimeNs == null ||
+            previous.sensitivityIso == null || !requestedProduct.isFinite() || requestedProduct <= 0) return previous
+        val correctionEv = log2(requestedProduct / (previous.exposureTimeNs.toDouble()*previous.sensitivityIso))
         return when (previous.mode) {
             CaptureExposurePriorityMode.SHUTTER_PRIORITY -> {
                 val fixedExposure = (previous.fixedPriorityValue ?: previous.exposureTimeNs.toDouble())

@@ -1099,8 +1099,7 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
 
         val texHandle = handles.texCoord
         texBuffer.position(0)
-        texBuffer.put(
-            if (useRaw) {
+        val coords = if (useRaw) {
                 RawPreviewTextureTransform.coordinates(
                     clockwiseRotationDegrees = rawTextureRotationDegrees,
                     mirrored = mirrorRawPreview,
@@ -1109,7 +1108,14 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
             } else {
                 yuvTextureCoordinates(yuvOrientationCorrectionDegrees)
             }
-        ).position(0)
+        texBuffer.put(coords).position(0)
+        // Publish the exact rendered quad. RAW zoom is applied in the sensor crop, so undo
+        // its UV scale here. OES includes the producer transform (rotation and Y flip).
+        val matrix = if (useRaw) null else yuvStMatrix
+        val current = tapTransform
+        if (current == null || !current.matches(displayVertices,coords,matrix)) {
+            tapTransform = PreviewTapTransform(displayVertices,coords,matrix?.copyOf())
+        }
         GLES20.glEnableVertexAttribArray(texHandle)
         GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, texBuffer)
 
@@ -1301,6 +1307,10 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
             }
         }
     }
+
+    @Volatile private var tapTransform: PreviewTapTransform? = null
+
+    fun visibleTap(x: Float, y: Float, mirrored: Boolean) = tapTransform?.map(x,y,mirrored)
 
     private fun yuvTextureCoordinates(clockwiseRotationDegrees: Int): FloatArray {
         val normalized = normalizeRightAngle(clockwiseRotationDegrees)

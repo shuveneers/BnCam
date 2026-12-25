@@ -20,7 +20,7 @@ import kotlin.math.max
  * enforce the documented metering-region coordinate domain strictly.
  */
 object BnTouchFocusPolicy {
-    private const val REGION_FRACTION = 1f / 8f
+    internal const val REGION_FRACTION = 1f / 8f
 
     data class MappedRegion(
         val requestedNormPoint: NormalizedPoint,
@@ -39,14 +39,17 @@ object BnTouchFocusPolicy {
         previewStreamWidth: Int,
         previewStreamHeight: Int,
         displayRotationDegrees: Int = 0,
-        weight: Int = MeteringRectangle.METERING_WEIGHT_MAX - 1
+        weight: Int = MeteringRectangle.METERING_WEIGHT_MAX - 1,
+        visibleTap: NormalizedPoint? = null,
+        domain: Rect? = null,
+        crop: Rect? = null
     ): MappedRegion? {
         val pixelArraySize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
             ?: return null
         if (pixelArraySize.width <= 0 || pixelArraySize.height <= 0) return null
 
         val pixelBounds = Rect(0, 0, pixelArraySize.width, pixelArraySize.height)
-        val requestBounds = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val requestBounds = domain ?: characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             ?.let(::Rect)
             ?: Rect(pixelBounds)
         if (requestBounds.width() <= 1 || requestBounds.height() <= 1) return null
@@ -59,7 +62,7 @@ object BnTouchFocusPolicy {
 
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val relativeRotation = (sensorOrientation - displayRotationDegrees + 360) % 360
-        val sensorPoint = when (relativeRotation) {
+        val sensorPoint = visibleTap ?: when (relativeRotation) {
             90 -> NormalizedPoint(y, 1f - x)
             180 -> NormalizedPoint(1f - x, 1f - y)
             270 -> NormalizedPoint(1f - y, x)
@@ -69,7 +72,8 @@ object BnTouchFocusPolicy {
         // The exact-touch autofocus path uses a physical-sensor-relative window and
         // does not perform semantic target relocation. Keep that behavior while accounting for a
         // preview aspect crop around the same immutable tap center.
-        val visibleBounds = centerCropToStreamAspect(requestBounds, previewStreamWidth, previewStreamHeight)
+        val visibleBounds = crop ?: centerCropToStreamAspect(requestBounds, previewStreamWidth, previewStreamHeight)
+        if (visibleBounds.width() < 2 || visibleBounds.height() < 2) return null
         val centerX = visibleBounds.left + (sensorPoint.x * visibleBounds.width()).toInt()
         val centerY = visibleBounds.top + (sensorPoint.y * visibleBounds.height()).toInt()
 
@@ -113,7 +117,7 @@ object BnTouchFocusPolicy {
         return Rect(left, top, left + safeWidth, top + safeHeight)
     }
 
-    private fun centerCropToStreamAspect(bounds: Rect, streamWidth: Int, streamHeight: Int): Rect {
+    fun centerCropToStreamAspect(bounds: Rect, streamWidth: Int, streamHeight: Int): Rect {
         if (streamWidth <= 0 || streamHeight <= 0 || bounds.width() <= 0 || bounds.height() <= 0) {
             return Rect(bounds)
         }

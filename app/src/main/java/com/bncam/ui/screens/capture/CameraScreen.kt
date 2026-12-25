@@ -1961,7 +1961,10 @@ fun CameraScreen(
                         }
                     },
                     onFocusPeakingEnabledChange = { enabled -> coroutineScope.launch { repository.setFocusPeak(enabled) } },
-                    onMeteringModeChange = { mode -> coroutineScope.launch { repository.setMeteringStyle(mode.settingValue) } },
+                    onMeteringModeChange = { mode ->
+                        bnCameraManager.setMeteringStyle(mode.settingValue)
+                        coroutineScope.launch { repository.setMeteringStyle(mode.settingValue) }
+                    },
                     onHistogramEnabledChange = { enabled -> coroutineScope.launch { repository.setHistogram(enabled) } },
                     onFocusTrackingEnabledChange = { enabled -> coroutineScope.launch { repository.setFocusTracking(enabled) } },
                     onHorizonLevelerEnabledChange = { enabled -> coroutineScope.launch { repository.setHorizonLeveler(enabled) } },
@@ -2120,6 +2123,9 @@ fun CameraScreen(
                             val previewMirrored =
                                 lensFacing == CameraCharacteristics.LENS_FACING_FRONT && mirrorFrontPreview
 
+                            val visibleTap = previewViewRef[0]?.visibleTap(displayXPct, displayYPct, previewMirrored)
+                                ?: return@detectTapGestures
+
                             // Any new explicit touch exits manual ownership before requesting AF.
                             manualFocusOverrideActive = false
                             // Focus Track owns the visual focus indicator while active. Normal tap
@@ -2138,6 +2144,7 @@ fun CameraScreen(
                                 displayRotationDegrees = displayRotationDegrees,
                                 previewOrientationCorrectionDegrees =
                                     manualPreviewOrientationCorrectionDegrees,
+                                visibleTap = visibleTap,
                                 previewMirrored = previewMirrored
                             )
                             val lockTimeMs =
@@ -2154,8 +2161,7 @@ fun CameraScreen(
                                     durationMs = lockTimeMs
                                 )
                             } else {
-                                bnCameraManager.tapToFocusAt(xPct, yPct, activeLens.id, traceTap)
-                                bnCameraManager.holdTapFocusFor(lockTimeMs)
+                                bnCameraManager.tapToFocusAt(xPct, yPct, activeLens.id, traceTap, lockTimeMs)
                             }
                         },
                         onLongPress = { offset ->

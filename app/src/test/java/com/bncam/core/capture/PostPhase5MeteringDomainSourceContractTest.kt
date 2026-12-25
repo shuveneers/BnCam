@@ -20,8 +20,8 @@ class PostPhase5MeteringDomainSourceContractTest {
 
         assertTrue(method.contains("val logicalPlan = CameraMeteringPolicy.plan"))
         assertTrue(method.contains("val physicalPlan = CameraMeteringPolicy.plan"))
-        assertTrue(method.contains("val logicalBounds = resolveMeteringCoordinateBounds(chars, builder)"))
-        assertTrue(method.contains("val physicalBounds = physicalChars?.let { resolveMeteringCoordinateBounds(it, builder) }"))
+        assertTrue(method.contains("val logicalBounds = visibleMeteringBounds(chars, builder, physical = false)"))
+        assertTrue(method.contains("val physicalBounds = physicalChars?.let { visibleMeteringBounds(it, builder, physical = true) }"))
         assertTrue(method.contains("mapMeteringRegions(logicalPlan, logicalBounds, logicalMaxAeRegions)"))
         assertTrue(method.contains("mapMeteringRegions(physicalPlan, physicalBounds, physicalMaxAeRegions)"))
         assertFalse(method.contains("val meteringBounds = physicalChars"))
@@ -32,12 +32,10 @@ class PostPhase5MeteringDomainSourceContractTest {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val method = manager.substringAfter("fun applyMeteringPolicy(builder: CaptureRequest.Builder)")
             .substringBefore("private fun Rect.clampedInside")
-        val physicalTap = method.substringAfter("touchPhysicalId != null && touchPhysicalId == activePhysicalId")
-            .substringBefore("} else if (touchPhysicalId == null")
-
-        assertTrue(physicalTap.contains("builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)"))
-        assertTrue(physicalTap.contains("builder.setPhysicalCameraKey("))
-        assertTrue(physicalTap.contains("arrayOf(touchRegion)"))
+        assertTrue(method.contains("CameraMeteringPolicy.plan(resolvedMode, logicalMaxAeRegions, anchor)"))
+        assertTrue(method.contains("CameraMeteringPolicy.plan(resolvedMode, physicalMaxAeRegions, anchor)"))
+        assertFalse(method.contains("arrayOf(touchRegion)"))
+        assertTrue(method.contains("builder.set(CaptureRequest.CONTROL_AE_REGIONS, logicalRequestedRegions)"))
     }
 
     @Test

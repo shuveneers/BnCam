@@ -11,8 +11,8 @@ enum class MeteringMode(val settingValue: String) {
     companion object {
         /**
          * Canonicalizes current and historic values onto the four standard AE metering modes.
-         * Removed BnCam-specific evaluative/highlight modes migrate to the camera's native Auto AE
-         * instead of preserving a competing exposure controller.
+         * Legacy evaluative/highlight modes migrate to Auto. The selected exposure
+         * engine retains control of ISO and shutter speed.
          */
         fun fromSetting(value: String): MeteringMode = when (value.trim().lowercase()) {
             "center weighted", "center-weighted", "high key" -> CENTER_WEIGHTED
@@ -77,36 +77,6 @@ object CameraMeteringPolicy {
         maxAeRegions: Int,
         touchOverridePoint: NormalizedPoint? = null
     ): MeteringPlan {
-        // Touch-to-focus is an explicit temporary 3A owner and therefore overrides the selected
-        // standard metering mode, matching PhotonCamera's touch-focus contract.
-        if (touchOverridePoint != null) {
-            if (maxAeRegions <= 0) {
-                return MeteringPlan(
-                    mode = mode,
-                    regions = emptyList(),
-                    source = "touch_override_unsupported_no_ae_regions",
-                    supported = false,
-                    restoreInitialAeRegions = true
-                )
-            }
-            return MeteringPlan(
-                mode = mode,
-                regions = listOf(regionAt(touchOverridePoint.bounded(), 0.125f, 999)),
-                source = "touch_focus_override",
-                supported = true
-            )
-        }
-
-        if (mode == MeteringMode.AUTO_DEFAULT_AE) {
-            return MeteringPlan(
-                mode = mode,
-                regions = emptyList(),
-                source = "camera_default_ae_regions",
-                supported = true,
-                restoreInitialAeRegions = true
-            )
-        }
-
         if (maxAeRegions <= 0) {
             return MeteringPlan(
                 mode = mode,
@@ -117,8 +87,31 @@ object CameraMeteringPolicy {
             )
         }
 
+        if (touchOverridePoint != null) {
+            // Use the same visible coordinates, extent and edge clamp as tap AF. The small
+            // full-frame contribution, when available, leaves ~80% of the weight on the tap.
+            val local = regionAt(touchOverridePoint, BnTouchFocusPolicy.REGION_FRACTION,
+                if (maxAeRegions == 1) 1000 else 996)
+            val regions = if (maxAeRegions == 1) listOf(local) else listOf(regionAt(CENTER, 1f, 4), local)
+            return MeteringPlan(mode, regions, "touch_af_ae", supported = true)
+        }
+
         return when (mode) {
-            MeteringMode.AUTO_DEFAULT_AE -> error("handled above")
+            MeteringMode.AUTO_DEFAULT_AE -> {
+                // In the visible crop, meter a neighborhood around the viewfinder center.
+                // Per-pixel weights add in overlaps. The inner 30% x 30% receives about
+                // 83% (two regions) or 81% (three regions) of the requested total weight.
+                val regions = when (maxAeRegions) {
+                    1 -> listOf(regionAt(CENTER, .30f, 1000))
+                    2 -> listOf(regionAt(CENTER, 1f, 20), regionAt(CENTER, .30f, 980))
+                    else -> listOf(
+                        regionAt(CENTER, 1f, 10),
+                        regionAt(CENTER, .56f, 54),
+                        regionAt(CENTER, .30f, 936)
+                    )
+                }
+                MeteringPlan(mode, regions, "auto_viewfinder_center", supported = true)
+            }
 
             MeteringMode.CENTER_WEIGHTED -> {
                 val regions = if (maxAeRegions >= 3) {
@@ -150,13 +143,11 @@ object CameraMeteringPolicy {
                 supported = true
             )
 
-            MeteringMode.SPOT -> MeteringPlan(
-                mode = mode,
-                // Width and height are 15.8%; area is approximately 2.5% of the sensor.
-                regions = listOf(regionAt(CENTER, 0.158f, 1000)),
-                source = "spot_center_2_5pct_area",
-                supported = true
-            )
+            MeteringMode.SPOT -> {
+                val spot = regionAt(CENTER, SpatialMetering.SPOT, 1000)
+                val regions = if (maxAeRegions == 1) listOf(spot) else listOf(regionAt(CENTER, 1f, 4), spot)
+                MeteringPlan(mode, regions, "spot", supported = true)
+            }
         }
     }
 
@@ -201,6 +192,16 @@ data class ExposurePlan(
 }
 
 object CameraExposurePolicy {
+    fun priority(plan: ExposurePlan, fixedIso: Boolean, product: Double, bounds: ExposureBounds): ExposurePlan {
+        val iso = plan.sensitivityIso ?: return plan
+        val time = plan.exposureTimeNs ?: return plan
+        if (!product.isFinite() || product <= 0) return plan
+        if (!fixedIso) return plan.copy(sensitivityIso = kotlin.math.round(product/time).toInt()
+            .coerceIn(bounds.minIso,bounds.maxIso), isoSource = "spatial")
+        val ns = (product/iso).toLong().coerceIn(bounds.minExposureNs,bounds.maxExposureNs)
+        return plan.copy(exposureTimeNs = ns, frameDurationNs = ns, exposureSource = "spatial")
+    }
+
     fun resolve(
         requestedIso: Int?,
         requestedExposureNs: Long?,
@@ -220,6 +221,12 @@ object CameraExposurePolicy {
             )
         }
 
+        if ((requestedIso == null) != (requestedExposureNs == null) &&
+            (measuredIso == null || measuredIso <= 0 || measuredExposureNs == null || measuredExposureNs <= 0)) {
+            return ExposurePlan(false, null, null, null,
+                if (requestedIso != null) "awaiting_measured_exposureTime" else "awaiting_measured_iso",
+                "pending", "pending")
+        }
         if (requestedIso != null && requestedExposureNs == null) {
             val resolvedIso = requestedIso.coerceIn(bounds.minIso, bounds.maxIso)
             val baseExposureNs = if (measuredIso != null && measuredExposureNs != null && measuredIso > 0) {

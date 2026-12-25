@@ -15,19 +15,20 @@ class ProfileExposurePriorityLiveAdaptationSourceContractTest {
     fun priorityEnablesStatisticsWithoutRequiringHistogramUi() {
         val source = manager()
         val gate = source.substringAfter("private fun needsProfileExposureStatistics()")
-            .substringBefore("private fun maybeAdaptProfileExposurePriority")
+            .substringBefore("private fun adaptPriority")
         assertTrue(gate.contains("activeProfileExposurePreferences.requiresAeBaseline()"))
         assertTrue(gate.contains("requestedManualIso == null"))
-        assertTrue(gate.contains("histogramAnalysisEnabled || needsProfileExposureStatistics()"))
+        assertTrue(source.contains("PhysicalSensorExposureOwner.PROFILE_EXPLICIT_PRIORITY -> needsProfileExposureStatistics()"))
+        assertTrue(source.contains("if (softwareMeteringActive()) bnAutoAnalysisRequests.trySend"))
     }
 
     @Test
     fun liveControllerIsBoundedNonBlockingAndUsesCachedSensorBounds() {
         val source = manager()
-        val controller = source.substringAfter("private fun maybeAdaptProfileExposurePriority")
+        val controller = source.substringAfter("private fun adaptPriority")
             .substringBefore("private fun publishLiveExposureStatistics")
-        assertTrue(controller.contains("250_000_000L"))
-        assertTrue(controller.contains("ProfileExposurePriorityPlanner.adaptToLuma"))
+        assertTrue(controller.contains("65_000_000L"))
+        assertTrue(controller.contains("ProfileExposurePriorityPlanner.allocateProduct"))
         assertTrue(controller.contains("activeProfileExposureBounds ?: return"))
         assertTrue(controller.contains("enqueuePreviewControl(\"profile_exposure_live\""))
         assertFalse(controller.contains("runBlocking"))
@@ -38,12 +39,14 @@ class ProfileExposurePriorityLiveAdaptationSourceContractTest {
     }
 
     @Test
-    fun statisticsPublishFeedsControllerButHistogramUiRemainsOptional() {
+    fun pairedStatisticsFeedControllerIndependentlyOfHistogramUi() {
         val source = manager()
         val publish = source.substringAfter("private fun publishLiveExposureStatistics")
             .substringBefore("private data class PreviewNv21")
         assertTrue(publish.contains("latestExposureStatistics = statistics"))
-        assertTrue(publish.contains("maybeAdaptProfileExposurePriority(statistics)"))
+        assertTrue(source.contains("adaptPriority(observation.spatial"))
+        assertTrue(source.contains("adaptPriority(reading, exposure, iso"))
+        assertFalse(publish.contains("maybeAdaptProfileExposurePriority(statistics)"))
         assertTrue(publish.contains("if (histogramAnalysisEnabled)"))
     }
 }

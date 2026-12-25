@@ -60,6 +60,8 @@ class ProfileExposurePriorityRepeatingSourceContractTest {
         assertFalse(resolver.contains("measuredIso = recentResult"))
         assertTrue(setExposure.contains("Keep the original fresh AE"))
         assertTrue(apply.contains("val explicitManual = requestedManualIso != null || requestedManualExposureNs != null"))
-        assertTrue(apply.contains("if (!explicitManual) resolveProfileExposurePriorityPlan(characteristics) else null"))
+        assertTrue(apply.contains("explicitManualSensorRequest = explicitManual"))
+        assertTrue(apply.contains("authorityDecision.owner == PhysicalSensorExposureOwner.PROFILE_EXPLICIT_PRIORITY"))
+        assertTrue(apply.contains("resolveProfileExposurePriorityPlan(characteristics)"))
     }
 }

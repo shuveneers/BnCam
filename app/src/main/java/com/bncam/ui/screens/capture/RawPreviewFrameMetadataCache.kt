@@ -11,15 +11,20 @@ internal class RawPreviewFrameMetadataCache(
     data class Entry(
         val black: FloatArray?, val white: Int?,
         val lensMap: FloatArray? = null, val lensColumns: Int = 0, val lensRows: Int = 0,
-        val postRawBoost: Int? = null
+        val postRawBoost: Int? = null,
+        val exposureNs: Long? = null, val iso: Int? = null,
+        val previewRatio: Float = 1f
     ) {
         fun snapshot() = copy(black = black?.copyOf(), lensMap = lensMap?.copyOf())
     }
 
     data class Match(val exact: Entry?, val trustedBlack: FloatArray?) {
         // Match IspCore's [50,800] metadata range and unity display floor.
-        fun displayGain(fallback: Float): Float = exact?.postRawBoost?.takeIf { it > 0 }
-            ?.let { it.coerceIn(100, 800) / 100f } ?: fallback.coerceIn(1f, 8f)
+        fun displayGain(fallback: Float): Float {
+            val boost = exact?.postRawBoost?.takeIf { it > 0 }
+                ?.let { it.coerceIn(100,800)/100f } ?: fallback.coerceIn(1f,8f)
+            return (boost*(exact?.previewRatio ?: 1f)).coerceIn(1f,8f)
+        }
     }
 
     private data class Stored(val entry: Entry, val arrivedNs: Long)

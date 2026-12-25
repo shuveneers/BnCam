@@ -15,7 +15,8 @@ data class AfGroundTruthUiTap(
     val displayRotationDegrees: Int,
     val previewOrientationCorrectionDegrees: Int,
     val previewMirrored: Boolean,
-    val inputSource: String = "COMPOSE"
+    val inputSource: String = "COMPOSE",
+    val visibleTap: com.bncam.core.capture.NormalizedPoint? = null
 )
 
 /** Exact geometry needed to invert the transform used by the production touch-focus mapper. */

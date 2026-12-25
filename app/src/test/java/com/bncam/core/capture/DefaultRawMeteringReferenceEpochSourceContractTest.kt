@@ -37,16 +37,15 @@ class DefaultRawMeteringReferenceEpochSourceContractTest {
     }
 
     @Test
-    fun `touch AE first reboots Camera2 AE before default RAW shutter-priority resumes`() {
+    fun `tap advances selection floor without restarting the camera`() {
         val source = manager()
         val tap = source.substringAfter("private fun tapToFocusAtOwned(")
-            .substringBefore("private fun releaseTouchAeToStandardMeteringForTracking")
-
-        assertTrue(tap.contains("restartDefaultRawAeReferenceForMeteringChange(\"TOUCH_AE_REGION_APPLIED\")"))
-        assertTrue(tap.contains("applyExposurePolicy(request)"))
-        assertTrue(
-            tap.indexOf("TOUCH_AE_REGION_APPLIED") < tap.indexOf("CONTROL_AE_PRECAPTURE_TRIGGER_START")
-        )
+            .substringBefore("fun tapToFocusAndStartTracking")
+        assertTrue(tap.contains("changeMetering(mapped.sensorNormPoint)"))
+        assertTrue(tap.indexOf("changeMetering(mapped.sensorNormPoint)") < tap.indexOf("applyMeteringPolicy(request)"))
+        val change = source.substringAfter("private fun changeMetering").substringBefore("private fun updateMeteringZoom")
+        assertTrue(change.contains("currentSubmittedEpoch()+1L"))
+        assertTrue(change.contains("ringBuffer.setSelectionControlEpochFloor(session,epoch)"))
     }
 
     @Test

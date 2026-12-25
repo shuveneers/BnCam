@@ -77,6 +77,10 @@ import com.bncam.core.capture.RawFlickerCadencePolicy
 import com.bncam.core.capture.PreviewFlickerAuthorityPolicy
 import com.bncam.core.capture.DynamicSensorProfile
 import com.bncam.core.capture.MeteringMode
+import com.bncam.core.capture.MeteringIntent
+import com.bncam.core.capture.SpatialMetering
+import com.bncam.core.capture.SpatialReading
+import com.bncam.core.capture.BnTouchFocusPolicy
 import com.bncam.core.capture.MeteringPlan
 import com.bncam.core.capture.NormalizedMeteringRegion
 import com.bncam.core.capture.NormalizedPoint
@@ -1182,7 +1186,7 @@ class BnCameraManager(private val context: Context) {
     @Volatile
     private var profileExposureLastAdaptationElapsedNs: Long = 0L
 
-    private val profileExposureAdaptationLock = Any()
+    @Volatile private var lastPrioritySampleNs = 0L
     private val profileExposurePreferencesRevision = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
@@ -1345,11 +1349,17 @@ class BnCameraManager(private val context: Context) {
     @Volatile
     private var lastPhysicalAwbDiagnosticsMs: Long = 0L
 
-    @Volatile
-    private var activeTapAeRegion: MeteringRectangle? = null
-
-    @Volatile
-    private var activeTapAePhysicalCameraId: String? = null
+    @Volatile private var metering = MeteringIntent(MeteringMode.AUTO_DEFAULT_AE)
+    @Volatile private var spatialDiagnostics = "unobserved"
+    private val tapSerial = java.util.concurrent.atomic.AtomicLong()
+    private var lastMeteringFeedbackNs = 0L
+    private var timedRevision = -1L
+    private var lastMeteringLatency = "pending"
+    @Volatile private var priorityProduct: Double? = null
+    @Volatile private var manualBounds: ExposureBounds? = null
+    private var faceCandidate: Rect? = null
+    private var faceCandidateSince = 0L
+    private var faceLastSeen = 0L
     @Volatile
     private var activePhysicalAfRegion: MeteringRectangle? = null
     @Volatile
@@ -1716,7 +1726,6 @@ class BnCameraManager(private val context: Context) {
     private val focusTimingScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
     )
-    private var trackingTimeoutJob: kotlinx.coroutines.Job? = null
     private var tapFocusTimeoutJob: kotlinx.coroutines.Job? = null
     private var pointLockJob: kotlinx.coroutines.Job? = null
 
@@ -1740,7 +1749,7 @@ class BnCameraManager(private val context: Context) {
     init {
         bufferAnalysisScope.launch {
             for (request in bnAutoAnalysisRequests) {
-                if (!bnAutoEnabled() || request.generation != pipelineGeneration) continue
+                if (!softwareMeteringActive() || request.generation != pipelineGeneration) continue
                 val lease = ringBuffer.leaseLatestCompleteFrameForBnAuto(
                     request.generation, request.expectedFormat) ?: continue
                 try {
@@ -1749,7 +1758,7 @@ class BnCameraManager(private val context: Context) {
                     val metadata = pair.metadata ?: continue
                     observeBnAutoRaw(image, metadata, request.generation, pair.controlRequestEpoch,
                         pair.imageArrivalElapsedNs, pair.metadataArrivalElapsedNs,
-                        pair.sensorTimestampComparableToElapsedRealtime)
+                        pair.sensorTimestampComparableToElapsedRealtime, pair.rawGeometry)
                 } finally { lease.release() }
             }
         }
@@ -2603,6 +2612,31 @@ class BnCameraManager(private val context: Context) {
                 LensShadingGrid.sanitize(values, columns, rows)
             }.getOrNull()
         } else null
+        val ns = physicalResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0 }
+        val iso = physicalResult.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }
+        val request = result.request
+        val snapshot = (request.tag as? com.bncam.core.capture.CameraRequestTag)?.snapshot
+        val limits = bnAutoLimits
+        val decision = bnAutoDecision
+        val ratio = if (decision != null && limits != null && ns != null && iso != null &&
+            bnAutoLastObservationElapsedNs > 0L && android.os.SystemClock.elapsedRealtimeNanos() -
+                bnAutoLastObservationElapsedNs in 0L..500_000_000L &&
+            snapshot?.meteringRevision == metering.generation && snapshot.identity.pipelineGeneration == generation &&
+            snapshot.submissionType == CameraRequestSubmissionType.REPEATING &&
+            physicalResult.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_OFF &&
+            physicalResult.get(CaptureResult.SENSOR_TIMESTAMP) == timestampNs &&
+            activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO && bnAutoEnabled() &&
+            bnAutoControlKey == "$generation:${identity.physicalCameraId ?: identity.logicalCameraId}:$activeZslFormat") {
+            decision.previewRatio(limits,snapshot.meteringRevision,
+                request.get(CaptureRequest.SENSOR_EXPOSURE_TIME) ?: 0L,
+                request.get(CaptureRequest.SENSOR_SENSITIVITY) ?: 0,ns,iso)
+        } else 1f
+        val now = android.os.SystemClock.elapsedRealtimeNanos()
+        if (now-previewRatioLogNs > 1_000_000_000L) {
+            previewRatioLogNs = now
+            Log.i("BNCAM_AE_METERING","previewTimestamp=$timestampNs revision=${snapshot?.meteringRevision} " +
+                "previewCompensationEv=${kotlin.math.log2(ratio)} realizedNs=$ns realizedIso=$iso")
+        }
         rawPreviewRenderer.recordRawFrameMetadata(
             generation = generation,
             sensorId = identity.physicalCameraId ?: identity.logicalCameraId,
@@ -2614,7 +2648,8 @@ class BnCameraManager(private val context: Context) {
             dynamicWhite = physicalResult.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.takeIf { it > 0 },
             lensMap = gains, lensColumns = if (gains == null) 0 else columns,
             lensRows = if (gains == null) 0 else rows,
-            postRawBoost = physicalResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+            postRawBoost = physicalResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+            exposureNs = ns, iso = iso, previewRatio = ratio
         )
     }
 
@@ -3181,7 +3216,7 @@ class BnCameraManager(private val context: Context) {
         generation: Int,
         expectedFormat: Int
     ) {
-        if (bnAutoEnabled()) bnAutoAnalysisRequests.trySend(BufferFrameAnalysisRequest(generation, expectedFormat))
+        if (softwareMeteringActive()) bnAutoAnalysisRequests.trySend(BufferFrameAnalysisRequest(generation, expectedFormat))
         focusAnalysisRequests.trySend(
             BufferFrameAnalysisRequest(
                 generation = generation,
@@ -4033,6 +4068,8 @@ class BnCameraManager(private val context: Context) {
     private data class StillEvidence(val key: String, val measuredNs: Long, val safeNs: Long, val focusing: Boolean)
     @Volatile private var stillEvidence: StillEvidence? = null
     @Volatile private var bnAutoLastObservationElapsedNs: Long = 0L
+    @Volatile private var lastMeteredFrameNs = 0L
+    @Volatile private var previewRatioLogNs = 0L
     @Volatile private var bnAutoRealizationSummary: String = "unobserved"
 
     @Volatile private var globalExposureControl = com.bncam.core.capture.SensorExposureMode.STANDARD_AUTO
@@ -4068,6 +4105,7 @@ class BnCameraManager(private val context: Context) {
         activeProfileExposurePreferences = activeProfileExposurePreferences.copy(exposureMode = mode)
         if (mode == appliedExposureControl) return
         appliedExposureControl = mode
+        changeMetering(null)
         resetRawFlickerAuthority("EXPOSURE_MODE_CHANGED")
         publishedWarmTiming = null
         bnAutoEngine.reset()
@@ -4089,6 +4127,16 @@ class BnCameraManager(private val context: Context) {
             controlRequestEpochTracker.currentSubmittedEpoch() + 1L)
         Log.i(tag, "GLOBAL_EXPOSURE_CONTROL mode=${mode.name} generation=$pipelineGeneration")
     }
+
+    private fun partialManual() = (requestedManualIso == null) != (requestedManualExposureNs == null)
+
+    private fun softwareMeteringActive() = activePhysicalExposureOwnerGeneration == pipelineGeneration &&
+        when (activePhysicalExposureOwner) {
+            PhysicalSensorExposureOwner.BN_AUTO -> bnAutoEnabled()
+            PhysicalSensorExposureOwner.PROFILE_EXPLICIT_PRIORITY -> needsProfileExposureStatistics()
+            PhysicalSensorExposureOwner.USER_MANUAL_SENSOR -> partialManual()
+            else -> false
+        }
 
     private fun bnAutoEnabled(): Boolean =
         activeProfileExposurePreferences.exposureMode == com.bncam.core.capture.SensorExposureMode.BN_AUTO &&
@@ -4474,30 +4522,61 @@ class BnCameraManager(private val context: Context) {
     }
 
     private fun observeBnAutoRaw(image: android.media.Image, metadata: TotalCaptureResult, generation: Int,
-        requestEpoch: Long, rawReceivedNs: Long, resultReceivedNs: Long, sensorClockComparable: Boolean) {
+        requestEpoch: Long, rawReceivedNs: Long, resultReceivedNs: Long, sensorClockComparable: Boolean,
+        geometry: com.bncam.core.runtime.RawFrameGeometry?) {
         val analysisStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
-        if (isCapturing || generation != pipelineGeneration || !bnAutoEnabled()) return
+        val intent = metering
+        if (isCapturing || isTorchActive || generation != pipelineGeneration ||
+            !intent.allowsSensorUpdate(generation, requestEpoch, _focusOwnership.value.aeLocked,
+                requestedManualIso != null && requestedManualExposureNs != null) || !softwareMeteringActive()) return
+        val age = analysisStartedNs - (if (sensorClockComparable) image.timestamp else rawReceivedNs)
+        if (age !in 0L..maxOf(500_000_000L, (metadata.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L)*3)) {
+            spatialDiagnostics = "fallback=stale ageNs=$age"
+            return
+        }
         val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
         val sensorId = identity.physicalCameraId ?: identity.logicalCameraId
         val key = "$generation:$sensorId:$activeZslFormat"
-        if (bnAutoControlKey != key) return
-        val limits = bnAutoLimits ?: return
         val physical = identity.physicalCameraId?.let { physicalCaptureResultOrNull(metadata, it) }
         val result: CaptureResult = if (identity.physicalCameraId != null) physical ?: return else metadata
         // Exclude old HAL frames and metadata from a different physical exposure.
         if (result.get(CaptureResult.CONTROL_AE_MODE) != CaptureResult.CONTROL_AE_MODE_OFF) return
         if (result.get(CaptureResult.SENSOR_TIMESTAMP) != image.timestamp) return
-        // BnC Auto controller cadence follows the REAL physical sensor frame interval,
-        // not an arbitrary 150ms polling delay or the advisory AE_TARGET_FPS_RANGE.
-        bnAutoControlPacing.observeFrame(key, image.timestamp,
-            result.get(CaptureResult.SENSOR_FRAME_DURATION))
+        if (result.get(CaptureResult.FLASH_STATE) == CaptureResult.FLASH_STATE_FIRED ||
+            metadata.request.get(CaptureRequest.FLASH_MODE) == CaptureRequest.FLASH_MODE_TORCH) return
         val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
-        if (!bnAutoFeedbackGate.admit(key, image.timestamp, requestEpoch, exposure, iso,
-                analysisStartedNs, bnAutoControlPacing.measuredFramePeriodNs(key) ?: limits.minStreamFrameDurationNs)) return
-        // Every frame acknowledges the requested sensor timing, but expensive RAW analysis
-        // stays cadence-bounded to keep tap-to-focus and camera controls responsive.
-        if (!bnAutoControlPacing.shouldMeter(key, image.timestamp)) return
+        if (exposure <= 0 || iso <= 0) return
+        val bn = bnAutoEnabled()
+        if (!bn) {
+            if (image.timestamp <= lastPrioritySampleNs || image.timestamp-lastPrioritySampleNs < 65_000_000L ||
+                analysisStartedNs-profileExposureLastAdaptationElapsedNs < 65_000_000L) return
+            lastPrioritySampleNs = image.timestamp
+        }
+        val limits = bnAutoLimits
+        if (bn) {
+            if (bnAutoControlKey != key || limits == null) return
+            // BnC Auto controller cadence follows the REAL physical sensor frame interval,
+            // not an arbitrary 150ms polling delay or the advisory AE_TARGET_FPS_RANGE.
+            bnAutoControlPacing.observeFrame(key, image.timestamp,
+                result.get(CaptureResult.SENSOR_FRAME_DURATION))
+            if (!bnAutoFeedbackGate.admit(key, image.timestamp, requestEpoch, exposure, iso,
+                    analysisStartedNs, bnAutoControlPacing.measuredFramePeriodNs(key) ?: limits.minStreamFrameDurationNs)) return
+            // Every frame acknowledges the requested sensor timing, but expensive RAW analysis
+            // stays cadence-bounded to keep tap-to-focus and camera controls responsive.
+            if (!bnAutoControlPacing.shouldMeter(key, image.timestamp)) return
+        }
+        val plane = image.planes.firstOrNull() ?: return
+        if (image.format == ImageFormat.YUV_420_888) {
+            val space = if (Build.VERSION.SDK_INT >= 33) image.dataSpace else 0
+            val full = Build.VERSION.SDK_INT >= 33 && android.hardware.DataSpace.getRange(space) == android.hardware.DataSpace.RANGE_FULL
+            val srgb = Build.VERSION.SDK_INT >= 33 && android.hardware.DataSpace.getTransfer(space) == android.hardware.DataSpace.TRANSFER_SRGB
+            val reading = SpatialMetering.yPlane(plane.buffer, image.width, image.height, plane.rowStride,
+                plane.pixelStride, full, srgb, intent)
+            adaptPriority(reading, exposure, iso, "YUV_PROXY space=$space", age)
+            return
+        }
+        if (image.format != ImageFormat.RAW_SENSOR && image.format != ImageFormat.RAW10) return
         val charsKey = "$generation:$sensorId"
         val chars = if (bnAutoCharacteristicsKey == charsKey && bnAutoCharacteristics != null) {
             bnAutoCharacteristics!!
@@ -4507,8 +4586,14 @@ class BnCameraManager(private val context: Context) {
                 bnAutoCharacteristics = it
             } ?: return
         }
-        handleDefaultRawWarmFrameMotion(image, generation, image.format)
-        val plane = image.planes.firstOrNull() ?: return
+        if (bn) handleDefaultRawWarmFrameMotion(image, generation, image.format)
+        // Use the very same binned/scaled buffer crop as the rendered lease. Camera2
+        // logical SCALER_CROP_REGION is not a RAW pixel rectangle. GL applies zoom once.
+        if (geometry == null || geometry.sensor != sensorId ||
+            !geometry.accepts(image.width,image.height,image.format,generation,image.timestamp)) return
+        val stream = geometry.stream
+        val phase = ((stream.cfaPhaseX xor stream.cropLeft) and 1) or
+            (((stream.cfaPhaseY xor stream.cropTop) and 1) shl 1)
         val sensorWhite = (result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
             ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL))?.takeIf { it > 0 }?.toDouble() ?: return
         val raw10 = image.format == ImageFormat.RAW10
@@ -4516,7 +4601,8 @@ class BnCameraManager(private val context: Context) {
         val dynamicBlack = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
         val staticBlack = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN) ?: return
         val blacks = DoubleArray(4) { i ->
-            (dynamicBlack?.getOrNull(i)?.toDouble() ?: staticBlack.getOffsetForIndex(i % 2, i / 2).toDouble()) * scale
+            val site = i xor phase
+            (dynamicBlack?.getOrNull(site)?.toDouble() ?: staticBlack.getOffsetForIndex(site % 2, site / 2).toDouble()) * scale
         }
         val noise = result.get(CaptureResult.SENSOR_NOISE_PROFILE)
         val flowAgeNs = android.os.SystemClock.elapsedRealtimeNanos() - motionPublishedNs
@@ -4543,12 +4629,20 @@ class BnCameraManager(private val context: Context) {
         val observation = com.bncam.core.capture.BnAutoRawMeter.sample(
             plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride,
             raw10, blacks, if (raw10) 1023.0 else sensorWhite, image.timestamp, exposure, iso,
-            noise?.map { it.first }?.average(), noise?.map { it.second }?.average(), motion
+            noise?.map { it.first }?.average(), noise?.map { it.second }?.average(), motion,
+            intent, cfa?.ordinal?.xor(phase) ?: -1, intent.zoom, stream.cropLeft, stream.cropTop,
+            stream.cropLeft+stream.cropWidth, stream.cropTop+stream.cropHeight, geometry.layout.position
         )?.copy(measuredSo = measured, colorMatrixWb = transform,
             flowAgeNs = if (motion != null) flowAgeNs else -1L,
             focusChanging = result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING ||
                 result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN,
             candidateModel = com.bncam.data.settings.PhysicalNoiseModelRuntimeRegistry.exposureModel(identity.selectedLensId)) ?: return
+        if (metering !== intent || generation != pipelineGeneration || _focusOwnership.value.aeLocked) return
+        if (!bn) {
+            adaptPriority(observation.spatial, exposure, iso, "RAW", age)
+            return
+        }
+        if (limits == null) return
         val meteredNs = android.os.SystemClock.elapsedRealtimeNanos()
         val previous = bnAutoDecision
         if (rawAntibandingMode() == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) {
@@ -4572,7 +4666,11 @@ class BnCameraManager(private val context: Context) {
             committedDecision = previous, continuousTransitions = true,
             observedFramePeriodNs = bnAutoControlPacing.measuredFramePeriodNs(key) ?: limits.minStreamFrameDurationNs)
         if (generation != pipelineGeneration || key != bnAutoControlKey || !bnAutoEnabled()) return
+        if (intent !== metering || _focusOwnership.value.aeLocked) return
+        spatialDiagnostics = "source=RAW ageNs=$age " + if (observation.spatial == null) "fallback=global_raw" else
+            next.reason.substringAfter("SPATIAL_METERING").substringBefore(";targetProduct")
         val observedAt = if (sensorClockComparable) image.timestamp else rawReceivedNs
+        lastMeteredFrameNs = observedAt
         stillEvidence = StillEvidence(key, observedAt, next.targetExposureNs, observation.focusChanging)
         bnAutoLastObservationElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
         // Keep the last *submitted* target authoritative until pacing accepts the candidate.
@@ -4586,6 +4684,10 @@ class BnCameraManager(private val context: Context) {
             "submissionToFeedbackNs=${bnAutoFeedbackGate.realizationLatencyNs};" +
             "framePeriodNs=${bnAutoControlPacing.measuredFramePeriodNs(key)}"
         if (decisionNs - bnAutoTraceLastLogNs >= 1_000_000_000L) {
+            val crop = stream.visibleRawRect
+            Log.i("BNCAM_AE_METERING", "owner=BN_AUTO sensor=$sensorId crop=$crop zoom=${intent.zoom} " +
+                "revision=${intent.generation} requestedNs=${next.targetExposureNs} iso=${next.targetISO} " +
+                "limit=${next.limitingConstraint} " + next.reason.substringBefore(";targetErrorEv"))
             bnAutoTraceLastLogNs = decisionNs
             Log.i("BNCAM_BN_AUTO_LOOP", bnAutoTraceSummary)
         }
@@ -4600,28 +4702,28 @@ class BnCameraManager(private val context: Context) {
                 key, image.timestamp, previousWarm.exposure, previousWarm.iso,
                 warmRequest.exposureTimeNs, warmRequest.sensitivityIso, next.limitingConstraint)) &&
             bnAutoFeedbackGate.reserve(key, decisionNs)) {
-            bnAutoDecision = next
             enqueuePreviewControl("bn_auto", "BN_AUTO_SENSOR_OBSERVATION") {
                 val controlStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
                 try {
-                    if (generation == pipelineGeneration && key == bnAutoControlKey && bnAutoEnabled())
-                        updateBnAutoTrajectoryRequest()
+                    if (generation == pipelineGeneration && key == bnAutoControlKey && bnAutoEnabled() &&
+                        intent === metering && !_focusOwnership.value.aeLocked && !isTorchActive &&
+                        previous === bnAutoDecision) updateBnAutoTrajectoryRequest(next)
                 } finally {
-                    if (bnAutoFeedbackGate.cancelQueued(key) && key == bnAutoControlKey &&
-                        bnAutoDecision === next) bnAutoDecision = previous
+                    bnAutoFeedbackGate.cancelQueued(key)
                 }
-                Log.d("BNCAM_BN_AUTO_LOOP", "event=CONTROL_DRAIN sensorTimestampNs=${image.timestamp} " +
+                if (controlStartedNs-decisionNs > 50_000_000L) Log.d("BNCAM_BN_AUTO_LOOP", "event=CONTROL_DRAIN sensorTimestampNs=${observation.timestampNs} " +
                     "queueNs=${controlStartedNs - decisionNs} rebuildNs=${android.os.SystemClock.elapsedRealtimeNanos() - controlStartedNs}")
             }
         } else {
             // Keep still quality current even when preview allocation has reached its bounds.
             if (previousWarm != null && warmRequest.exposureTimeNs == previousWarm.exposure &&
-                warmRequest.sensitivityIso == previousWarm.iso) bnAutoDecision = next
+                warmRequest.sensitivityIso == previousWarm.iso && intent === metering && !isCapturing &&
+                previous === bnAutoDecision && !_focusOwnership.value.aeLocked) bnAutoDecision = next
         }
     }
 
     /** Exposure-only ticks reuse configured stream and user AF/AWB/OIS controls. */
-    private fun updateBnAutoTrajectoryRequest() {
+    private fun updateBnAutoTrajectoryRequest(target: com.bncam.core.capture.BnAutoExposureDecision) {
         if (isCapturing || !bnAutoEnabled()) return
         val session = captureSession ?: return
         val builder = currentCaptureRequest ?: return
@@ -4629,7 +4731,7 @@ class BnCameraManager(private val context: Context) {
         val key = bnAutoControlKey ?: return
         if (key != bnAutoRequestIdentityKey) return
         val limits = bnAutoLimits ?: return
-        val target = bnAutoDecision ?: return
+        if (target.meteringRevision != metering.generation) return
         val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
         val sensorId = identity.physicalCameraId ?: identity.logicalCameraId
         if (key != "$pipelineGeneration:$sensorId:$activeZslFormat") return
@@ -4652,6 +4754,7 @@ class BnCameraManager(private val context: Context) {
         updateDefaultRawFrameSelectionExposureConstraint(warm.exposureTimeNs, "BN_AUTO_SENSOR", warm.sensitivityIso)
         lastExposurePlanSummary = "bnAuto=true;owner=BN_AUTO;physicalSensorId=$sensorId;" + target.summary()
         submitRepeatingRequestWithProvenance(session, builder, captureCallback, handler, "BN_AUTO_TRAJECTORY")
+        bnAutoDecision = target
     }
 
     private suspend fun acquireBnAutoLongExposure(
@@ -4836,7 +4939,7 @@ class BnCameraManager(private val context: Context) {
         defaultRawShutterManualFallbackActive && shouldRequestDefaultRawShutterMotionAnalysis()
 
     private fun needsLiveExposureStatistics(): Boolean =
-        histogramAnalysisEnabled || needsProfileExposureStatistics() ||
+        histogramAnalysisEnabled ||
             needsDefaultRawShutterFallbackStatistics() ||
             shouldRequestDefaultRawShutterMotionAnalysis()
 
@@ -5040,64 +5143,63 @@ class BnCameraManager(private val context: Context) {
         }
     }
 
-    private fun maybeAdaptProfileExposurePriority(statistics: ExposureStatistics) {
-        if (isCapturing || !needsProfileExposureStatistics() || profileExposureAwaitingAeBaseline) return
-        if (statistics.sampleCount <= 0) return
-        val currentGeneration = pipelineGeneration
-        val currentPlan = activeProfileExposurePlan
-            ?.takeIf {
-                activeProfileExposurePlanGeneration == currentGeneration &&
-                    it.ready && !it.autoExposure
-            } ?: return
-
-        val observedLuma = statistics.exposureControllerLuma()
-            .takeIf { it.isFinite() && it > 0f } ?: return
-        val totalEv = activeProfileExposureTotalEv()
-        val evScale = Math.pow(2.0, totalEv.toDouble()).toFloat()
-        val baselineLuma = profileExposureAeBaselineControllerLuma
-            ?.takeIf { it.isFinite() && it > 0f }
-            ?: (observedLuma / evScale.coerceAtLeast(0.0625f)).coerceIn(0.002f, 0.90f).also {
-                profileExposureAeBaselineControllerLuma = it
-            }
-        val targetLuma = (baselineLuma * evScale).coerceIn(0.005f, 0.90f)
-        val clipping = (statistics.rawNearClipFraction ?: statistics.maximumDisplayClipFraction)
-            .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-        val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
-
-        val adapted = synchronized(profileExposureAdaptationLock) {
-            if (nowNs - profileExposureLastAdaptationElapsedNs < 250_000_000L) return
-            val latestPlan = activeProfileExposurePlan
-                ?.takeIf {
-                    activeProfileExposurePlanGeneration == currentGeneration &&
-                        it.ready && !it.autoExposure && it.mode == currentPlan.mode
-                } ?: return
-            val bounds = activeProfileExposureBounds ?: return
-            val candidate = ProfileExposurePriorityPlanner.adaptToLuma(
-                previous = latestPlan,
-                observedLuma = observedLuma,
-                targetLuma = targetLuma,
-                clippingFraction = clipping,
-                bounds = bounds
-            )
-            val oldProduct = latestPlan.achievedExposureProduct ?: return
-            val newProduct = candidate.achievedExposureProduct ?: return
-            val deltaEv = kotlin.math.abs(
-                kotlin.math.log2((newProduct / oldProduct).coerceAtLeast(1.0e-9))
-            )
-            if (deltaEv < 0.04 && candidate.limitingConstraint == latestPlan.limitingConstraint) return
-            activeProfileExposurePlan = candidate
-            activeProfileExposurePlanGeneration = currentGeneration
-            profileExposureLastAdaptationElapsedNs = nowNs
-            candidate
+    /** Only matched, physically realized priority frames can advance the free axis. */
+    private fun adaptPriority(reading: SpatialReading?, ns: Long, iso: Int, source: String, age: Long) {
+        if (reading == null) {
+            spatialDiagnostics = "source=$source fallback=invalid_hold"
+            return
         }
-
-        Log.d(
-            tag,
-            "PROFILE_EXPOSURE_LIVE_ADAPT mode=${adapted.mode.persistedValue} source=${statistics.source} " +
-                "observedLuma=$observedLuma targetLuma=$targetLuma clip=$clipping " +
-                "exposureNs=${adapted.exposureTimeNs} iso=${adapted.sensitivityIso} limit=${adapted.limitingConstraint}"
-        )
+        val intent = reading.intent
+        val partial = partialManual()
+        val actual = ns.toDouble()*iso
+        val plan = activeProfileExposurePlan
+        val previous = if (partial) priorityProduct ?: actual else plan?.achievedExposureProduct ?: return
+        val now = android.os.SystemClock.elapsedRealtimeNanos()
+        val elapsed = now-profileExposureLastAdaptationElapsedNs
+        if (intent !== metering || !softwareMeteringActive() || elapsed < 65_000_000L) return
+        if (abs(kotlin.math.log2(previous/actual)) > .055 && elapsed < 350_000_000L) {
+            spatialDiagnostics = "source=$source fallback=awaiting_realization requested=$previous actual=$actual"
+            return
+        }
+        val ev = if (partial) currentEvOffset else activeProfileExposureTotalEv()
+        val bias = Math.pow(2.0,ev.toDouble())
+        val baseline = if (partial) {
+            // Same scene-radiance response as BnC Auto. Avoid a fixed grey target.
+            kotlin.math.sqrt(reading.context*1e9/actual).coerceIn(.015,.65)
+        } else {
+            profileExposureAeBaselineControllerLuma?.toDouble() ?: run {
+                val measured = (profileExposureAeBaselineExposureNs ?: return).toDouble() *
+                    (profileExposureAeBaselineIso ?: return)
+                (reading.context*measured/actual).coerceIn(.002,.90).also {
+                    profileExposureAeBaselineControllerLuma = it.toFloat()
+                }
+            }
+        }
+        val context = actual*baseline/reading.context*bias
+        val goal = context*Math.pow(2.0, reading.totalEv - .35*reading.nearClip)
+        spatialDiagnostics = "source=$source ageNs=$age " +
+            reading.summary(kotlin.math.log2(context),kotlin.math.log2(actual))
+        if (abs(kotlin.math.log2(goal/previous)) < .065) return
+        val next = com.bncam.core.capture.BnAutoExposureTrajectory.nextProduct(previous, actual, goal,
+            elapsed, 120_000_000L, .85, false, intent.target != null)
         enqueuePreviewControl("profile_exposure_live", "PROFILE_EXPOSURE_LIVE_ADAPT") {
+            if (intent !== metering || !softwareMeteringActive() || _focusOwnership.value.aeLocked ||
+                isCapturing || isTorchActive || partial != partialManual()) return@enqueuePreviewControl
+            if (partial) {
+                val bounds = manualBounds ?: return@enqueuePreviewControl
+                val bounded = if (requestedManualIso != null) {
+                    next.coerceIn(bounds.minExposureNs.toDouble()*iso,bounds.maxExposureNs.toDouble()*iso)
+                } else next.coerceIn(ns.toDouble()*bounds.minIso,ns.toDouble()*bounds.maxIso)
+                if (abs(kotlin.math.log2(bounded/previous)) < .01) return@enqueuePreviewControl
+                priorityProduct = bounded
+            } else {
+                if (plan == null || plan !== activeProfileExposurePlan) return@enqueuePreviewControl
+                val bounds = activeProfileExposureBounds ?: return@enqueuePreviewControl
+                val candidate = ProfileExposurePriorityPlanner.allocateProduct(plan,next,bounds)
+                if (candidate.achievedExposureProduct == previous) return@enqueuePreviewControl
+                activeProfileExposurePlan = candidate
+            }
+            profileExposureLastAdaptationElapsedNs = now
             updatePreviewRepeatingRequest()
         }
     }
@@ -5106,7 +5208,6 @@ class BnCameraManager(private val context: Context) {
         if (statistics.sampleCount <= 0) return
         latestExposureStatistics = statistics
         maybeAdaptDefaultRawShutterFallback(statistics)
-        maybeAdaptProfileExposurePriority(statistics)
         updateDefaultRawPhotometricConvergence(statistics)
         updateDefaultRawMeteringArchitecture(statistics)
 
@@ -5287,7 +5388,8 @@ class BnCameraManager(private val context: Context) {
         exposurePolicySummary = lastExposurePlanSummary,
         submittedElapsedRealtimeNs =
             android.os.SystemClock.elapsedRealtimeNanos(),
-        focusOwner = _focusOwnership.value.owner.name
+        focusOwner = _focusOwnership.value.owner.name,
+        meteringRevision = metering.generation
     )
 
     private fun applyOptimalAeTargetFpsRange(
@@ -5295,11 +5397,11 @@ class BnCameraManager(private val context: Context) {
         cameraId: String
     ) {
         runCatching {
-            val deviceCharacteristics = cameraManager.getCameraCharacteristics(cameraId)
+            val deviceCharacteristics = getCachedCameraCharacteristics(cameraId)
             val identity = synchronized(pipelineLock) { activePipelineIdentity }
             val physicalSensorId = identity?.physicalCameraId
             val sensorCharacteristics = physicalSensorId?.let { id ->
-                runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull()
+                runCatching { getCachedCameraCharacteristics(id) }.getOrNull()
             } ?: deviceCharacteristics
 
             // A logical multi-camera may advertise a superset of FPS ranges. Select only a range
@@ -5754,7 +5856,7 @@ class BnCameraManager(private val context: Context) {
             if (key != null && exposure != null && iso != null) {
                 publishedWarmTiming = WarmTiming(key, exposure, iso)
                 bnAutoFeedbackGate.submitted(key, prepared.tag.controlRequestEpoch, submittedNs, exposure, iso)
-                Log.d("BNCAM_BN_AUTO_LOOP", "event=REQUEST_SUBMITTED epoch=${prepared.tag.controlRequestEpoch} " +
+                if (submittedNs-bnAutoLastRequestAuditNs >= 1_000_000_000L) Log.d("BNCAM_BN_AUTO_LOOP", "event=REQUEST_SUBMITTED epoch=${prepared.tag.controlRequestEpoch} " +
                     "submittedNs=$submittedNs camera2SubmitNs=${submittedNs - submitStartedNs}")
             }
         }
@@ -6205,15 +6307,13 @@ class BnCameraManager(private val context: Context) {
                         trackingLostFrames = 0
                         pendingTapX = null
                         pendingTapY = null
-                        val firstAcquisition = _focusOwnership.value.owner == FocusOwner.TRACK_ACQUIRING
+
                         transitionFocusOwner(
                             owner = if (focusTrackingPinned) FocusOwner.TRACK_PINNED else FocusOwner.TRACK_TIMED,
                             reason = "track_acquired",
                             trackingPinned = focusTrackingPinned
                         )
-                        if (firstAcquisition) {
-                            releaseTouchAeToStandardMeteringForTracking()
-                        }
+
                     } else {
                         // Keep acquisition alive for later frames instead of silently killing the
                         // requested tracker. The UI stays on the exact touch point meanwhile.
@@ -6595,6 +6695,15 @@ class BnCameraManager(private val context: Context) {
                 }
                 request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                if (metering.target != null && !_focusOwnership.value.aeLocked &&
+                    _focusTrackingState.value.confidence >= .90f) {
+                    val point = mapped.mappedNormPoint
+                    val last = metering.target
+                    if (last != null && (!metering.tracked || abs(point.x-last.x)+abs(point.y-last.y) > .035f)) {
+                        changeMetering(point, tracked = true)
+                        applyMeteringPolicy(request)
+                    }
+                }
                 traceAfWriter(request, "updateDynamicHardwareFocus", "FOCUS_TRACK_AF_REGION_WRITES")
                 submitRepeatingRequestWithProvenance(
                     session = session,
@@ -10708,7 +10817,7 @@ class BnCameraManager(private val context: Context) {
                 val warmTemplate = resolveWarmRepeatingRequestTemplate(camera, sessionBufferFormat)
                 val requestBuilder = createPipelineCaptureRequestBuilder(camera, warmTemplate.template)
                 // Capture the HAL/template AE region before BnCam applies a standard metering mode.
-                // Auto restores this exact initial state for preview and still requests.
+                // Keep the template as a fallback if the visible crop cannot be mapped.
                 initialAeMeteringRegions = requestBuilder
                     .get(CaptureRequest.CONTROL_AE_REGIONS)
                     ?.copyOf()
@@ -11129,10 +11238,7 @@ class BnCameraManager(private val context: Context) {
                                 profileExposureAeBaselineIso = measuredIso
                                 profileExposureAeBaselineExposureNs = measuredExposureNs
                                 profileExposureAeBaselineGeneration = sessionGeneration
-                                profileExposureAeBaselineControllerLuma = latestExposureStatistics
-                                    ?.takeIf { it.sampleCount > 0 }
-                                    ?.exposureControllerLuma()
-                                    ?.takeIf { it.isFinite() && it > 0f }
+                                profileExposureAeBaselineControllerLuma = null
                                 profileExposureLastAdaptationElapsedNs = 0L
                                 val handler = backgroundHandler
                                 if (handler != null && handler.post { updatePreviewRepeatingRequest() }) {
@@ -11288,6 +11394,7 @@ class BnCameraManager(private val context: Context) {
                             val nextFaceRect = apparentNearestFace?.bounds?.let(::Rect)
                             val previousFaceRect = lastFaceMeteringRect
                             val nowMs = android.os.SystemClock.elapsedRealtime()
+                            val faceAeChanged = updateFaceMetering(apparentNearestFace,nowMs)
                             val materiallyChanged = when {
                                 previousFaceRect == null && nextFaceRect != null -> true
                                 previousFaceRect != null && nextFaceRect == null -> true
@@ -11301,7 +11408,7 @@ class BnCameraManager(private val context: Context) {
                                 }
                                 else -> false
                             }
-                            if (materiallyChanged && nowMs - lastFaceRequestUpdateMs >= 80L) {
+                            if (faceAeChanged || (materiallyChanged && nowMs - lastFaceRequestUpdateMs >= 80L)) {
                                 lastFaceRequestUpdateMs = nowMs
                                 lastFaceMeteringRect = nextFaceRect
                                 lastFaceTrackingId = apparentNearestFace?.id?.takeIf { it != Face.ID_UNSUPPORTED }
@@ -12398,7 +12505,6 @@ class BnCameraManager(private val context: Context) {
 
         owningLifecycle?.lifecycle?.removeObserver(managerLifecycleObserver)
         phoneAssistanceSensorHelper.stopListening()
-        trackingTimeoutJob?.cancel()
         tapFocusTimeoutJob?.cancel()
         pointLockJob?.cancel()
         bnAutoAnalysisRequests.close()
@@ -12462,6 +12568,38 @@ class BnCameraManager(private val context: Context) {
         }
     }
 
+    /** Reuse the existing sticky Camera2 face, with dwell and loss hysteresis.
+     * The callback owns logical coordinates. Never transplant its rectangle into a physical request. */
+    private fun updateFaceMetering(face: Face?, now: Long): Boolean {
+        val intent = metering
+        if (intent.mode != MeteringMode.AUTO_DEFAULT_AE || (intent.target != null && !intent.face) ||
+            _focusOwnership.value.aeLocked || isCapturing || isTorchActive ||
+            (requestedManualIso != null && requestedManualExposureNs != null)) return false
+        val rect = face?.takeIf { it.score >= 75 }?.bounds
+        if (rect == null) {
+            faceCandidate = null
+            if (!intent.face || now-faceLastSeen < 500) return false
+            changeMetering(null)
+            return true
+        }
+        faceLastSeen = now
+        val prior = faceCandidate
+        faceCandidate = rect
+        if (prior == null || trackingIou(prior,rect) < .45f) faceCandidateSince = now
+        if (now-faceCandidateSince < 160 || now-lastFaceRequestUpdateMs < 80) return false
+        val builder = currentCaptureRequest ?: return false
+        val chars = runCatching { cameraManager.getCameraCharacteristics(cameraDevice?.id ?: return false) }
+            .getOrNull() ?: return false
+        val bounds = visibleMeteringBounds(chars,builder,false) ?: return false
+        if (!bounds.contains(rect.centerX(),rect.centerY())) return false
+        val p = NormalizedPoint((rect.exactCenterX()-bounds.left)/bounds.width(),
+            (rect.exactCenterY()-bounds.top)/bounds.height())
+        val old = intent.target
+        if (old != null && abs(p.x-old.x)+abs(p.y-old.y) < .05f) return false
+        changeMetering(p,tracked=true,face=true)
+        return true
+    }
+
     private fun selectStickyPriorityFace(validFaces: List<Face>): Face? {
         if (validFaces.isEmpty()) return null
         val previousId = lastFaceTrackingId
@@ -12512,6 +12650,7 @@ class BnCameraManager(private val context: Context) {
                     requestedForUi = faceDetection,
                     priorityFocus = facePriorityFocus
                 )
+                if (!facePriorityFocus && metering.face) changeMetering(null)
                 if (!facePriorityFocus && !_focusTrackingActive.value) {
                     if (_focusOwnership.value.owner == FocusOwner.FACE_PRIORITY) {
                         transitionFocusOwner(FocusOwner.AUTO, "face_priority_setting_disabled")
@@ -12570,11 +12709,14 @@ class BnCameraManager(private val context: Context) {
         // ========================================================
         fun setMeteringStyle(style: String) {
             val resolved = MeteringMode.fromSetting(style).settingValue
-            if (currentMeteringStyle == resolved) return
+            if (currentMeteringStyle == resolved && metering.mode.settingValue == resolved) return
             currentMeteringStyle = resolved
-            clearTouchAeOverride()
+
             Log.i(tag, "Metering Style updated to: $currentMeteringStyle")
-            enqueuePreviewControl("preview_policy", "SET_METERING_STYLE") {
+            enqueuePreviewControl("metering", "SET_METERING_STYLE") {
+                if (metering.mode.settingValue == currentMeteringStyle && metering.owner == pipelineGeneration)
+                    return@enqueuePreviewControl
+                changeMetering(null)
                 restartDefaultRawAeReferenceForMeteringChange("METERING_STYLE_CHANGED")
                 Log.i(tag, "Metering updated in-place for active generation=$pipelineGeneration.")
                 updatePreviewRepeatingRequest()
@@ -12582,14 +12724,43 @@ class BnCameraManager(private val context: Context) {
         }
 
         private fun clearTouchAeOverride() {
-            activeTapAeRegion = null
-            activeTapAePhysicalCameraId = null
+            priorityProduct = null
+            manualBounds = null
+            faceCandidate = null
+            lastPrioritySampleNs = 0L
+            tapSerial.incrementAndGet()
+            changeMetering(null, requireFresh = false, zoom = 1f)
+        }
+
+        private fun changeMetering(point: NormalizedPoint?, tracked: Boolean = false,
+            requireFresh: Boolean = true, face: Boolean = false, zoom: Float = metering.zoom) {
+            val session = pipelineGeneration
+            val epoch = if (requireFresh) controlRequestEpochTracker.currentSubmittedEpoch()+1L else 0L
+            val now = android.os.SystemClock.elapsedRealtimeNanos()
+            val old = metering
+            metering = MeteringIntent(MeteringMode.fromSetting(currentMeteringStyle), point,
+                old.generation+1, session, epoch, if (tracked && old.tracked) old.acquiredNs else now,
+                tracked, face, zoom, now)
+            if (requireFresh) {
+                ringBuffer.setSelectionControlEpochFloor(session,epoch)
+                stillEvidence = null
+                if (!_focusOwnership.value.aeLocked) bnAutoLastObservationElapsedNs = 0L
+            }
+            spatialDiagnostics = "awaiting_fresh_frame"
+            if (!tracked) Log.i("BNCAM_AE_METERING", "METERING_STATE $metering " +
+                "previousTargetMs=${if (old.target == null) 0 else (now-old.acquiredNs)/1_000_000}")
+        }
+
+        private fun updateMeteringZoom(zoom: Float) {
+            if (abs(zoom-metering.zoom) < .0001f) return
+            changeMetering(null, zoom = zoom)
         }
 
         fun updatePreviewRepeatingRequest() {
             val session = captureSession ?: return
             val request = currentCaptureRequest ?: return
             val handler = backgroundHandler ?: return
+            applyGlobalExposureControl()
             applyMeteringPolicy(request)
             applyExposurePolicy(request)
             applyLiveWhiteBalancePolicy(request)
@@ -12643,6 +12814,27 @@ class BnCameraManager(private val context: Context) {
             return resolved?.let(::Rect)
         }
 
+        private fun visibleMeteringBounds(chars: CameraCharacteristics, builder: CaptureRequest.Builder,
+            physical: Boolean): Rect? {
+            val domain = resolveMeteringCoordinateBounds(chars,builder) ?: return null
+            val crop = Rect(domain)
+            if (!physical) {
+                // With CONTROL_ZOOM_RATIO logical coordinates are already post-zoom.
+                builder.get(CaptureRequest.SCALER_CROP_REGION)?.let { crop.intersect(it) }
+            } else {
+                // Never intersect a logical crop with a physical array.
+                val zoom = metering.zoom.coerceAtLeast(1f)
+                crop.inset(((1-1/zoom)*domain.width()/2).toInt(), ((1-1/zoom)*domain.height()/2).toInt())
+            }
+            val raw = activeZslFormat == ImageFormat.RAW_SENSOR || activeZslFormat == ImageFormat.RAW10
+            val identity = synchronized(pipelineLock) { activePipelineIdentity }
+            val stream = if (raw) com.bncam.core.runtime.RawPipelineRuntimeOwner.getProfile()
+                ?.takeIf { it.sessionGeneration == pipelineGeneration }?.geometry?.captureGeometry else null
+            return BnTouchFocusPolicy.centerCropToStreamAspect(crop,
+                if (raw) stream?.cropWidth ?: identity?.width ?: 0 else configuredPreviewStreamWidth,
+                if (raw) stream?.cropHeight ?: identity?.height ?: 0 else configuredPreviewStreamHeight)
+        }
+
         private fun meteringRegionsSummary(regions: Array<MeteringRectangle>?): String =
             regions?.joinToString(prefix = "[", postfix = "]") { region ->
                 val r = region.rect
@@ -12665,7 +12857,33 @@ class BnCameraManager(private val context: Context) {
         }
 
         private fun validateMeteringResultEcho(result: TotalCaptureResult) {
-            if (!lastLogicalCustomAeRegionsRequested && !lastPhysicalCustomAeRegionsRequested) return
+            val now = android.os.SystemClock.elapsedRealtimeNanos()
+            val snapshot = (result.request.tag as? com.bncam.core.capture.CameraRequestTag)?.snapshot ?: return
+            val intent = metering
+            if (snapshot.meteringRevision != intent.generation ||
+                snapshot.submissionType != CameraRequestSubmissionType.REPEATING ||
+                !intent.accepts(snapshot.identity.pipelineGeneration,snapshot.identity.controlRequestEpoch)) return
+            if (timedRevision != intent.generation && snapshot.submittedElapsedRealtimeNs >= intent.changedNs) {
+                val submitted = snapshot.submittedElapsedRealtimeNs
+                timedRevision = intent.generation
+                lastMeteringLatency = "revision=$timedRevision epoch=${snapshot.identity.controlRequestEpoch} " +
+                    "changeToSubmitNs=${submitted-intent.changedNs} submitToResultNs=${now-submitted}"
+            }
+            if (now-lastMeteringFeedbackNs < 750_000_000L) return
+            lastMeteringFeedbackNs = now
+            val frame = lastRequestedPhysicalAeCameraId?.let { physicalCaptureResultOrNull(result,it) } ?: result
+            Log.i("BNCAM_AE_METERING", "AE_DECISION owner=$activePhysicalExposureOwner $lastMeteringLatency " +
+                "reqNs=${result.request.get(CaptureRequest.SENSOR_EXPOSURE_TIME)} " +
+                "reqIso=${result.request.get(CaptureRequest.SENSOR_SENSITIVITY)} " +
+                "target=$metering camera=${lastRequestedPhysicalAeCameraId ?: cameraDevice?.id} " +
+                "iso=${frame.get(CaptureResult.SENSOR_SENSITIVITY)} ns=${frame.get(CaptureResult.SENSOR_EXPOSURE_TIME)} " +
+                "duration=${frame.get(CaptureResult.SENSOR_FRAME_DURATION)} ae=${frame.get(CaptureResult.CONTROL_AE_MODE)} " +
+                "state=${frame.get(CaptureResult.CONTROL_AE_STATE)} lock=${frame.get(CaptureResult.CONTROL_AE_LOCK)} " +
+                "crop=${frame.get(CaptureResult.SCALER_CROP_REGION)} feedback=echo_only $spatialDiagnostics")
+            if (!lastLogicalCustomAeRegionsRequested && !lastPhysicalCustomAeRegionsRequested) {
+                Log.i("BNCAM_AE_METERING", "no custom HAL regions, mode=${intent.mode} owner=$activePhysicalExposureOwner")
+                return
+            }
 
             val logicalEcho = meteringRegionsSummary(result.get(CaptureResult.CONTROL_AE_REGIONS))
             val physicalId = lastRequestedPhysicalAeCameraId
@@ -12699,14 +12917,29 @@ class BnCameraManager(private val context: Context) {
         fun applyMeteringPolicy(builder: CaptureRequest.Builder) {
             val deviceId = cameraDevice?.id ?: return
             val chars = try {
-                cameraManager.getCameraCharacteristics(deviceId)
+                getCachedCameraCharacteristics(deviceId)
             } catch (_: Exception) {
                 return
             }
+            // Fresh still builders start at the template crop. Inherit the preview FOV
+            // before mapping, without replacing an explicit bracket-specific crop.
+            val preview = currentCaptureRequest
+            if (preview != null && preview !== builder && metering.zoom > 1f) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val zoom = preview.get(CaptureRequest.CONTROL_ZOOM_RATIO)
+                    if (zoom != null && (builder.get(CaptureRequest.CONTROL_ZOOM_RATIO) ?: 1f) == 1f)
+                        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO,zoom)
+                }
+                val crop = preview.get(CaptureRequest.SCALER_CROP_REGION)
+                val existing = builder.get(CaptureRequest.SCALER_CROP_REGION)
+                if (crop != null && (existing == null || existing == resolveMeteringCoordinateBounds(chars,builder))) {
+                    builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(crop))
+                }
+            }
 
-            val logicalMaxAeRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0)
-                .coerceAtLeast(0)
-            val logicalBounds = resolveMeteringCoordinateBounds(chars, builder)
+            val logicalMaxAeRegions = if (CaptureRequest.CONTROL_AE_REGIONS in chars.availableCaptureRequestKeys.orEmpty())
+                (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0).coerceAtLeast(0) else 0
+            val logicalBounds = visibleMeteringBounds(chars, builder, physical = false)
             val cropRegion = builder.get(CaptureRequest.SCALER_CROP_REGION)
             val activePhysicalId = synchronized(pipelineLock) { activePipelineIdentity?.physicalCameraId }
             val physicalAeWritable = if (
@@ -12725,76 +12958,22 @@ class BnCameraManager(private val context: Context) {
             }
             val physicalMaxAeRegions = (physicalChars
                 ?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0).coerceAtLeast(0)
-            val physicalBounds = physicalChars?.let { resolveMeteringCoordinateBounds(it, builder) }
-            val resolvedMode = MeteringMode.fromSetting(currentMeteringStyle)
-            val logicalPlan = CameraMeteringPolicy.plan(
-                mode = resolvedMode,
-                maxAeRegions = logicalMaxAeRegions
-            )
-            val physicalPlan = CameraMeteringPolicy.plan(
-                mode = resolvedMode,
-                maxAeRegions = physicalMaxAeRegions
-            )
-
-            var logicalRequestedRegions: Array<MeteringRectangle>? = null
+            val physicalBounds = physicalChars?.let { visibleMeteringBounds(it, builder, physical = true) }
+            val intent = metering
+            val resolvedMode = intent.mode
+            val anchor = intent.target?.takeIf { intent.owner == pipelineGeneration }
+            val logicalPlan = CameraMeteringPolicy.plan(resolvedMode, logicalMaxAeRegions, anchor)
+            val physicalPlan = CameraMeteringPolicy.plan(resolvedMode, physicalMaxAeRegions, anchor)
+            val touchOverrideApplied = anchor != null && (logicalMaxAeRegions > 0 || physicalMaxAeRegions > 0)
+            val logicalRequestedRegions: Array<MeteringRectangle>?
             var physicalRequestedRegions: Array<MeteringRectangle>? = null
-            var logicalCustomRequested = false
+            val logicalCustomRequested: Boolean
             var physicalCustomRequested = false
-            var touchOverrideApplied = false
-            var source = ""
-
-            // A tap region is already expressed in the coordinate domain of its owner. Never copy
-            // a physical-sensor rectangle into the opened logical camera request (or vice versa).
-            val touchRegion = activeTapAeRegion
-            val touchPhysicalId = activeTapAePhysicalCameraId
-            // Explicit metering selections are authoritative AE owners. A focus tap may
-            // temporarily own AE only while metering is Auto; otherwise it remains AF-only.
-            if (touchRegion != null && resolvedMode != MeteringMode.AUTO_DEFAULT_AE) {
-                clearTouchAeOverride()
-            }
-            if (touchRegion != null && resolvedMode == MeteringMode.AUTO_DEFAULT_AE) {
-                if (
-                    touchPhysicalId != null && touchPhysicalId == activePhysicalId &&
-                    physicalAeWritable && physicalMaxAeRegions > 0
-                ) {
-                    if (logicalMaxAeRegions > 0) {
-                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
-                    }
-                    builder.setPhysicalCameraKey(
-                        CaptureRequest.CONTROL_AE_REGIONS,
-                        arrayOf(touchRegion),
-                        touchPhysicalId
-                    )
-                    physicalRequestedRegions = arrayOf(touchRegion)
-                    physicalCustomRequested = true
-                    touchOverrideApplied = true
-                    source = "touch_focus_override;domain=physical:$touchPhysicalId"
-                } else if (touchPhysicalId == null && logicalMaxAeRegions > 0) {
-                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(touchRegion))
-                    if (
-                        physicalAeWritable && activePhysicalId != null && physicalMaxAeRegions > 0
-                    ) {
-                        builder.setPhysicalCameraKey(
-                            CaptureRequest.CONTROL_AE_REGIONS,
-                            null,
-                            activePhysicalId
-                        )
-                    }
-                    logicalRequestedRegions = arrayOf(touchRegion)
-                    logicalCustomRequested = true
-                    touchOverrideApplied = true
-                    source = "touch_focus_override;domain=logical:$deviceId"
-                } else {
-                    // The route changed or the owner no longer supports AE regions. Retire the
-                    // stale tap owner and fall through to the selected standard metering mode.
-                    clearTouchAeOverride()
-                }
-            }
-
-            if (!touchOverrideApplied) {
+            val source: String
+            run {
                 logicalRequestedRegions = when {
                     logicalMaxAeRegions <= 0 -> null
-                    logicalPlan.restoreInitialAeRegions -> initialAeMeteringRegions
+                    logicalBounds == null || logicalPlan.restoreInitialAeRegions -> initialAeMeteringRegions
                         ?.takeIf { initialAeMeteringGeneration == pipelineGeneration }
                         ?.copyOf()
                     else -> mapMeteringRegions(logicalPlan, logicalBounds, logicalMaxAeRegions)
@@ -12803,14 +12982,14 @@ class BnCameraManager(private val context: Context) {
                     builder.set(CaptureRequest.CONTROL_AE_REGIONS, logicalRequestedRegions)
                 }
                 logicalCustomRequested =
-                    resolvedMode != MeteringMode.AUTO_DEFAULT_AE && logicalRequestedRegions != null
+                    logicalBounds != null && !logicalPlan.restoreInitialAeRegions && logicalRequestedRegions != null
 
                 if (
                     physicalAeWritable && activePhysicalId != null && physicalMaxAeRegions > 0
                 ) {
                     physicalRequestedRegions = if (physicalPlan.restoreInitialAeRegions) {
                         // No physical override exists in the warm template. Clearing the physical
-                        // key restores inheritance/default behavior for Auto.
+                        // key restores inheritance/default behavior for an unsupported plan.
                         null
                     } else {
                         mapMeteringRegions(physicalPlan, physicalBounds, physicalMaxAeRegions)
@@ -12821,13 +13000,13 @@ class BnCameraManager(private val context: Context) {
                         activePhysicalId
                     )
                     physicalCustomRequested =
-                        resolvedMode != MeteringMode.AUTO_DEFAULT_AE && physicalRequestedRegions != null
+                        !physicalPlan.restoreInitialAeRegions && physicalRequestedRegions != null
                 }
 
                 val logicalState = when {
+                    !logicalPlan.supported -> "unsupported"
                     logicalPlan.restoreInitialAeRegions -> "default"
                     logicalCustomRequested -> "custom"
-                    logicalMaxAeRegions <= 0 -> "unsupported"
                     else -> "fallback"
                 }
                 val physicalState = when {
@@ -12856,7 +13035,9 @@ class BnCameraManager(private val context: Context) {
                 requestedManualIso == null && requestedManualExposureNs == null &&
                 !activeProfileExposurePreferences.requiresAeBaseline()
             ) activeProfileExposurePreferences.captureEvBias else 0f
-            val effectiveAeEv = currentEvOffset + profileCaptureEv
+            val effectiveAeEv = if (needsProfileExposureStatistics() ||
+                (bnAutoEnabled() && activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO))
+                0f else currentEvOffset + profileCaptureEv
             if (evRange != null && evStep != null) {
                 val stepEv = evStep.toFloat()
                 val steps = if (stepEv.isFinite() && stepEv > 0f) {
@@ -12873,6 +13054,7 @@ class BnCameraManager(private val context: Context) {
 
             lastMeteringPlanSummary =
                 "mode=${resolvedMode.settingValue};source=$source;touchOverride=$touchOverrideApplied;" +
+                    "intent=$intent;zoom=${intent.zoom};logicalPlan=${logicalPlan.summary()};physicalPlan=${physicalPlan.summary()};" +
                     "logicalMaxAeRegions=$logicalMaxAeRegions;physicalMaxAeRegions=$physicalMaxAeRegions;" +
                     "logicalBounds=$logicalBounds;physicalBounds=$physicalBounds;crop=$cropRegion;" +
                     "logicalRequested=$lastRequestedLogicalAeRegionsSummary;" +
@@ -13302,7 +13484,10 @@ class BnCameraManager(private val context: Context) {
                     profileExposureBootstrapMinControlEpoch = controlRequestEpochTracker.currentSubmittedEpoch() + 1L
                 }
             }
-            enqueuePreviewControl("preview_policy", "SET_EXPOSURE_EV:$cameraId") {
+            enqueuePreviewControl("exposure_ev", "SET_EXPOSURE_EV:$cameraId") {
+                val intent = metering
+                if (!_focusOwnership.value.aeLocked && (requestedManualIso == null || requestedManualExposureNs == null))
+                    changeMetering(intent.target, tracked=intent.tracked, face=intent.face)
                 updatePreviewRepeatingRequest()
             }
         }
@@ -13353,6 +13538,8 @@ class BnCameraManager(private val context: Context) {
             Log.i(tag, "Exposure controls requested lens=$cameraId iso=${iso ?: "AUTO"} shutterNs=${shutterSpeedNs ?: "AUTO"}")
             enqueuePreviewControl("preview_policy", "SET_MANUAL_EXPOSURE:$cameraId") {
                 if (authorityChanged) {
+                    priorityProduct = null
+                    changeMetering(null)
                     bnAutoEngine.reset()
                     bnAutoDecision = null
                     bnAutoControlKey = null
@@ -13371,19 +13558,14 @@ class BnCameraManager(private val context: Context) {
                 lastExposurePlanSummary = "mode=AUTO;manualUnsupported=true;reason=missing_sensor_ranges"
                 return null
             }
-            val resolvedMode = MeteringMode.fromSetting(currentMeteringStyle)
-            val modeMultiplier = when (resolvedMode) {
-                MeteringMode.SPOT -> 0.70f
-                MeteringMode.CENTER_WEIGHTED -> 1.00f
-                MeteringMode.FRAME_AVERAGE -> 1.30f
-                MeteringMode.AUTO_DEFAULT_AE -> 1.00f
-            }
+
             val bounds = ExposureBounds(
                 minIso = isoRange.lower,
                 maxIso = isoRange.upper,
                 minExposureNs = exposureRange.lower,
                 maxExposureNs = exposureRange.upper
             )
+            manualBounds = bounds
             val plan = CameraExposurePolicy.resolve(
                 requestedIso = requestedManualIso,
                 requestedExposureNs = requestedManualExposureNs,
@@ -13397,13 +13579,8 @@ class BnCameraManager(private val context: Context) {
                     ?.takeIf { it > 0L },
                 bounds = bounds
             )
-            if (requestedManualIso != null && requestedManualExposureNs == null && plan.exposureTimeNs != null) {
-                val adaptedExposureNs = (plan.exposureTimeNs * modeMultiplier).toLong()
-                    .coerceIn(bounds.minExposureNs, bounds.maxExposureNs)
-                return plan.copy(
-                    exposureTimeNs = adaptedExposureNs,
-                    frameDurationNs = max(adaptedExposureNs, bounds.minExposureNs)
-                )
+            priorityProduct?.takeIf { partialManual() }?.let { product ->
+                return CameraExposurePolicy.priority(plan, requestedManualIso != null, product, bounds)
             }
             return plan
         }
@@ -13563,7 +13740,7 @@ class BnCameraManager(private val context: Context) {
             applyOptimalAeTargetFpsRange(builder, deviceId)
 
             val deviceCharacteristics = runCatching {
-                cameraManager.getCameraCharacteristics(deviceId)
+                getCachedCameraCharacteristics(deviceId)
             }.getOrNull() ?: return
             val identity = synchronized(pipelineLock) { activePipelineIdentity }
             val physicalSensorId = identity?.physicalCameraId ?: deviceId
@@ -13571,7 +13748,10 @@ class BnCameraManager(private val context: Context) {
                 deviceCharacteristics
             } else {
                 runCatching { cameraManager.getCameraCharacteristics(physicalSensorId) }
-                    .getOrNull() ?: deviceCharacteristics
+                    .getOrNull() ?: run {
+                        Log.w(tag,"No exposure bounds for physical sensor=$physicalSensorId")
+                        return
+                    }
             }
 
             val explicitManual = requestedManualIso != null || requestedManualExposureNs != null
@@ -13608,8 +13788,16 @@ class BnCameraManager(private val context: Context) {
                     ExposureBounds(iso.lower, iso.upper, time.lower, time.upper), maxFrame,
                     maxOf(time.lower, streamMin), profile.maxHandheldShutterNs, sensorCharacteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY) ?: 0)
                 val key = "$pipelineGeneration:$physicalSensorId:$activeZslFormat"
-                val target = if (bnAutoControlKey == key) bnAutoDecision ?: bnAutoEngine.current(key, limits)
+                val previous = if (bnAutoControlKey == key) bnAutoDecision ?: bnAutoEngine.current(key, limits)
                     else bnAutoEngine.current(key, limits)
+                val intent = metering
+                val target = if (builder === currentCaptureRequest && !isTorchActive && !isCapturing &&
+                    !_focusOwnership.value.aeLocked && previous.meteringRevision != intent.generation &&
+                    bnAutoControlKey == key && activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO) {
+                    bnAutoEngine.retarget(key,intent,android.os.SystemClock.elapsedRealtimeNanos()-lastMeteredFrameNs,
+                        bnAutoControlPacing.measuredFramePeriodNs(key) ?: streamMin,previous,limits,
+                        resolveDefaultRawFlickerConstraint(),activeProfileExposureTotalEv()) ?: previous
+                } else previous
                 bnAutoLimits = limits
                 bnAutoControlKey = key
                 bnAutoRequestIdentityKey = key
@@ -13637,6 +13825,18 @@ class BnCameraManager(private val context: Context) {
                 return
             }
 
+            // The repeating builder is reused across owner changes. A previously written
+            // physical override otherwise survives subsequent logical AE/manual writes.
+            if (physicalSensorId != deviceId && activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO) {
+                val writable = deviceCharacteristics.availablePhysicalCameraRequestKeys.orEmpty()
+                fun <T> clear(key: CaptureRequest.Key<T>) {
+                    if (key in writable) builder.setPhysicalCameraKey(key,null,physicalSensorId)
+                }
+                clear(CaptureRequest.CONTROL_AE_MODE)
+                clear(CaptureRequest.SENSOR_EXPOSURE_TIME)
+                clear(CaptureRequest.SENSOR_SENSITIVITY)
+                clear(CaptureRequest.SENSOR_FRAME_DURATION)
+            }
             if (authorityDecision.camera2OwnsCompleteExposure) {
                 // Retire every hidden RAW exposure owner. Observers may still read physical
                 // metadata, but none may write SENSOR_EXPOSURE_TIME / SENSOR_SENSITIVITY /
@@ -14012,8 +14212,6 @@ class BnCameraManager(private val context: Context) {
         }
 
     private fun cancelFocusTimingJobs() {
-        trackingTimeoutJob?.cancel()
-        trackingTimeoutJob = null
         tapFocusTimeoutJob?.cancel()
         tapFocusTimeoutJob = null
         pointLockJob?.cancel()
@@ -14028,14 +14226,21 @@ class BnCameraManager(private val context: Context) {
         }
     }
 
-    /** Camera-engine-owned timeout for a normal tap. Compose no longer owns focus lifetime. */
-    fun holdTapFocusFor(durationMs: Long) {
-        val safeDuration = durationMs.coerceIn(250L, 30_000L)
+    /** Arm only after the camera accepts the tap. Recheck ownership on its control queue. */
+    private fun holdTapFocusFor(durationMs: Long) {
         tapFocusTimeoutJob?.cancel()
-        val deadline = android.os.SystemClock.elapsedRealtime() + safeDuration
+        val hold = TapFocusHold(tapSerial.get(), android.os.SystemClock.elapsedRealtime(), durationMs)
         tapFocusTimeoutJob = focusTimingScope.launch {
-            awaitMonotonicDeadline(deadline)
-            restoreConfiguredAutoFocusAfterTap()
+            awaitMonotonicDeadline(hold.deadlineMs)
+            enqueuePreviewControl("tap_deadline", "TAP_DEADLINE") {
+                val state = _focusOwnership.value
+                if (!hold.shouldRestore(android.os.SystemClock.elapsedRealtime(), tapSerial.get(), state))
+                    return@enqueuePreviewControl
+                if (state.trackingActive) {
+                    clearFocusTrackingState(reason = "focus_lock_timeout", restoreConfiguredAf = true)
+                }
+                restoreConfiguredAutoFocusOwned()
+            }
         }
     }
 
@@ -14044,7 +14249,7 @@ class BnCameraManager(private val context: Context) {
      */
     fun restoreConfiguredAutoFocusAfterTap() {
         enqueuePreviewControl("autofocus_restore", "RESTORE_CONFIGURED_AF_AFTER_TAP") {
-            restoreConfiguredAutoFocusOwned(preserveAeState = false)
+            restoreConfiguredAutoFocusOwned()
         }
     }
 
@@ -14059,25 +14264,20 @@ class BnCameraManager(private val context: Context) {
         traceTap: com.bncam.core.debug.AfGroundTruthUiTap,
         convergenceTimeoutMs: Long = 900L
     ) {
-        tapToFocusAt(xPct, yPct, cameraId, traceTap)
-        pointLockJob?.cancel()
+        val transactionId = com.bncam.core.debug.AfGroundTruthTrace.beginTap(traceTap)
+        enqueuePreviewControl("tap_focus", "FOCUS_AND_LOCK:$cameraId") {
+            if (tapToFocusAtOwned(xPct, yPct, cameraId, transactionId, traceTap))
+                lockPointWhenSettled(convergenceTimeoutMs)
+        }
+    }
+
+    private fun lockPointWhenSettled(convergenceTimeoutMs: Long) {
+        val serial = tapSerial.get()
         val deadline = android.os.SystemClock.elapsedRealtime() + convergenceTimeoutMs.coerceIn(250L, 2_000L)
         pointLockJob = focusTimingScope.launch {
-            var tapOwnershipObserved = false
             var converged = false
             while (android.os.SystemClock.elapsedRealtime() < deadline) {
-                val owner = _focusOwnership.value.owner
-                if (!tapOwnershipObserved) {
-                    if (owner == FocusOwner.TAP) {
-                        tapOwnershipObserved = true
-                    } else {
-                        kotlinx.coroutines.delay(15L)
-                        continue
-                    }
-                } else if (owner != FocusOwner.TAP) {
-                    return@launch
-                }
-
+                if (serial != tapSerial.get() || _focusOwnership.value.owner != FocusOwner.TAP) return@launch
                 val af = lastAfState
                 val ae = lastAeState
                 val afReady = af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
@@ -14092,9 +14292,11 @@ class BnCameraManager(private val context: Context) {
                 }
                 kotlinx.coroutines.delay(30L)
             }
-            if (tapOwnershipObserved && _focusOwnership.value.owner == FocusOwner.TAP) {
-                Log.i(tag, "POINT_LOCK settle=${if (converged) "converged" else "timeout"}")
-                lockFocusAndExposure()
+            enqueuePreviewControl("point_lock", "POINT_LOCK_SETTLED") {
+                if (serial == tapSerial.get() && _focusOwnership.value.owner == FocusOwner.TAP) {
+                    Log.i(tag, "POINT_LOCK settle=${if (converged) "converged" else "timeout"}")
+                    lockFocusAndExposureOwned()
+                }
             }
         }
     }
@@ -14181,15 +14383,15 @@ class BnCameraManager(private val context: Context) {
         }
         try {
             val zoomGeometryCameraId = cameraDevice?.id ?: return
-            val chars = cameraManager.getCameraCharacteristics(zoomGeometryCameraId)
-            val activeRect =
-                chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val chars = getCachedCameraCharacteristics(zoomGeometryCameraId)
+            val activeRect = resolveMeteringCoordinateBounds(chars,request) ?: return
 
             // A hidden physical ultra-wide YUV output lives in the logical camera's zoom space.
             // Treat UI 1.0x as the selected physical lens' native FOV and express further digital
             // zoom through CONTROL_ZOOM_RATIO; cropRegion cannot represent logical zoom-out.
             val physicalYuvDecision = resolvePhysicalYuvFullFovDecision()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && physicalYuvDecision.enabled) {
+                updateMeteringZoom(zoomLevel.coerceAtLeast(1f))
                 val effectiveZoom = physicalYuvDecision.resolveEffectiveZoom(zoomLevel)
                 request.set(CaptureRequest.CONTROL_ZOOM_RATIO, effectiveZoom)
                 request.set(CaptureRequest.SCALER_CROP_REGION, Rect(activeRect))
@@ -14225,8 +14427,9 @@ class BnCameraManager(private val context: Context) {
 
             val cropW = (w / safeZoom).toInt()
             val cropH = (h / safeZoom).toInt()
-            val cropX = (w - cropW) / 2
-            val cropY = (h - cropH) / 2
+            updateMeteringZoom(safeZoom)
+            val cropX = activeRect.left + (w - cropW) / 2
+            val cropY = activeRect.top + (h - cropH) / 2
 
             val cropRegion = Rect(cropX, cropY, cropX + cropW, cropY + cropH)
 
@@ -14284,11 +14487,11 @@ class BnCameraManager(private val context: Context) {
      */
     fun restoreConfiguredAutoFocus() {
         enqueuePreviewControl("autofocus_restore", "RESTORE_CONFIGURED_AF") {
-            restoreConfiguredAutoFocusOwned(preserveAeState = false)
+            restoreConfiguredAutoFocusOwned()
         }
     }
 
-    private fun restoreConfiguredAutoFocusOwned(preserveAeState: Boolean = false) {
+    private fun restoreConfiguredAutoFocusOwned() {
         val session = captureSession ?: return
         val request = currentCaptureRequest ?: return
         val handler = backgroundHandler ?: return
@@ -14297,11 +14500,11 @@ class BnCameraManager(private val context: Context) {
             tapFocusTimeoutJob = null
             pointLockJob?.cancel()
             pointLockJob = null
-            transitionFocusOwner(FocusOwner.AUTO, if (preserveAeState) "tap_timeout" else "configured_af_restore")
+            transitionFocusOwner(FocusOwner.AUTO, "configured_af_restore")
 
-            val retiringTouchAeOverride = !preserveAeState && activeTapAeRegion != null
-            if (!preserveAeState) {
-                clearTouchAeOverride()
+            val retiringTouchAeOverride = metering.target != null
+            if (retiringTouchAeOverride) {
+                changeMetering(null)
             }
 
             clearPhysicalAfRegionState(request)
@@ -14318,24 +14521,13 @@ class BnCameraManager(private val context: Context) {
                 request.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
             }
 
-            if (preserveAeState) {
-                // A normal tap timeout owns AF only. Rewriting AE_LOCK, AE_REGIONS, AE mode,
-                // compensation, or sensor timing here makes the HAL discard a converged exposure
-                // transaction and visibly hunt again. Torch shutdown is independent and retains
-                // the existing post-focus flash behaviour without replacing AE ownership.
-                if (isTorchActive) {
-                    request.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                }
-                isTorchActive = false
-            } else {
-                request.set(CaptureRequest.CONTROL_AE_LOCK, false)
-                isTorchActive = false
-                applyMeteringPolicy(request)
-                if (retiringTouchAeOverride) {
-                    restartDefaultRawAeReferenceForMeteringChange("TOUCH_AE_REGION_RETIRED")
-                }
-                applyExposurePolicy(request)
+            request.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            isTorchActive = false
+            applyMeteringPolicy(request)
+            if (retiringTouchAeOverride) {
+                restartDefaultRawAeReferenceForMeteringChange("TOUCH_AE_REGION_RETIRED")
             }
+            applyExposurePolicy(request)
 
             request.set(
                 CaptureRequest.CONTROL_AF_TRIGGER,
@@ -14377,11 +14569,13 @@ class BnCameraManager(private val context: Context) {
         xPct: Float,
         yPct: Float,
         cameraId: String,
-        traceTap: com.bncam.core.debug.AfGroundTruthUiTap
+        traceTap: com.bncam.core.debug.AfGroundTruthUiTap,
+        durationMs: Long
     ) {
         val transactionId = com.bncam.core.debug.AfGroundTruthTrace.beginTap(traceTap)
         enqueuePreviewControl("tap_focus", "TAP_TO_FOCUS:$cameraId") {
-            tapToFocusAtOwned(xPct, yPct, cameraId, transactionId, traceTap)
+            if (tapToFocusAtOwned(xPct, yPct, cameraId, transactionId, traceTap))
+                holdTapFocusFor(durationMs)
         }
     }
 
@@ -14391,14 +14585,17 @@ class BnCameraManager(private val context: Context) {
         cameraId: String,
         transactionId: String,
         traceTap: com.bncam.core.debug.AfGroundTruthUiTap
-    ) {
+    ): Boolean {
+        if (xPct !in 0f..1f || yPct !in 0f..1f || _focusOwnership.value.aeLocked) return false
+        val selected = synchronized(pipelineLock) { activePipelineIdentity?.selectedLensId }
+        if (selected != null && cameraId != selected && cameraId != cameraDevice?.id) return false
         portraitTapSeedX = xPct.coerceIn(0f, 1f)
         portraitTapSeedY = yPct.coerceIn(0f, 1f)
         latestPortraitMask.set(null)
-        val session = captureSession ?: return
-        val request = currentCaptureRequest ?: return
-        val handler = backgroundHandler ?: return
-        val controlCameraId = cameraDevice?.id ?: return
+        val session = captureSession ?: return false
+        val request = currentCaptureRequest ?: return false
+        val handler = backgroundHandler ?: return false
+        val controlCameraId = cameraDevice?.id ?: return false
 
         // Use the characteristics of the selected physical sensor for touch
         // geometry even when Camera2 is opened through a logical owner. The logical camera remains
@@ -14423,16 +14620,20 @@ class BnCameraManager(private val context: Context) {
                 controlChars
             }
 
-            val maxAfRegions = controlChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
-            val maxAeRegions = controlChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+            val maxAfRegions = if (CaptureRequest.CONTROL_AF_REGIONS in controlChars.availableCaptureRequestKeys.orEmpty())
+                controlChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0 else 0
             val mapped = com.bncam.core.capture.BnTouchFocusPolicy.map(
                 normPoint = NormalizedPoint(xPct, yPct),
                 characteristics = geometryChars,
                 previewStreamWidth = configuredPreviewStreamWidth,
-                previewStreamHeight = configuredPreviewStreamHeight
+                previewStreamHeight = configuredPreviewStreamHeight,
+                visibleTap = traceTap.visibleTap,
+                displayRotationDegrees = traceTap.displayRotationDegrees,
+                domain = resolveMeteringCoordinateBounds(geometryChars,request),
+                crop = visibleMeteringBounds(geometryChars,request,geometryCameraId != controlCameraId)
             ) ?: run {
                 Log.w(tag, "Exact-touch AF rejected: physical sensor geometry unavailable")
-                return
+                return false
             }
 
             val traceIdentity = synchronized(pipelineLock) { activePipelineIdentity }
@@ -14442,8 +14643,7 @@ class BnCameraManager(private val context: Context) {
             val traceMapping = com.bncam.core.debug.AfGroundTruthMappingContext(
                 transactionId = transactionId,
                 uiTap = traceTap,
-                // BnTouchFocusPolicy.map currently receives its production default (zero).
-                mappingDisplayRotationDegrees = 0,
+                mappingDisplayRotationDegrees = traceTap.displayRotationDegrees,
                 sensorOrientationDegrees = geometryChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 lensFacingFront = geometryChars.get(CameraCharacteristics.LENS_FACING) ==
                     CameraCharacteristics.LENS_FACING_FRONT,
@@ -14522,7 +14722,8 @@ class BnCameraManager(private val context: Context) {
                 emptySet()
             }
             val physicalAfRegionWritable =
-                CaptureRequest.CONTROL_AF_REGIONS in physicalRequestKeys
+                CaptureRequest.CONTROL_AF_REGIONS in physicalRequestKeys &&
+                    (geometryChars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0
             val physicalAeRegionWritable =
                 CaptureRequest.CONTROL_AE_REGIONS in physicalRequestKeys
             val logicalOwnerBounds = if (fallbackPhysicalCameraId != null) {
@@ -14544,15 +14745,15 @@ class BnCameraManager(private val context: Context) {
                 logicalOwnerBounds?.let { ownerBounds ->
                     CameraOwnerDomainMapper.mapMeteringRectangle(
                         physicalRegion = mapped.meteringRectangle,
-                        physicalBounds = mapped.requestBounds,
-                        logicalOwnerBounds = ownerBounds
+                        physicalBounds = mapped.visibleSensorBounds,
+                        logicalOwnerBounds = visibleMeteringBounds(controlChars,request,false) ?: ownerBounds
                     )
                 } ?: run {
                     Log.e(
                         tag,
                         "Exact-touch AF rejected: fallback route has no valid logical-owner metering domain"
                     )
-                    return
+                    return false
                 }
             } else {
                 null
@@ -14560,23 +14761,18 @@ class BnCameraManager(private val context: Context) {
 
             // Acquire TAP ownership only after geometry/routing validation succeeds, but before the
             // first Camera2 transaction, so callbacks cannot replace the region mid-transaction.
+            cancelFocusTimingJobs()
+            tapSerial.incrementAndGet()
+            if (_focusTrackingActive.value) clearFocusTrackingState("new_tap", restoreConfiguredAf = false)
             transitionFocusOwner(FocusOwner.TAP, "touch_focus")
 
             // Retire any prior touch regions before CANCEL. A logical/physical fallback must never
             // carry a physical-sensor rectangle in the global logical request domain.
             if (fallbackPhysicalCameraId != null) {
-                request.set(CaptureRequest.CONTROL_AF_REGIONS, null)
-                request.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+                if (maxAfRegions > 0) request.set(CaptureRequest.CONTROL_AF_REGIONS, null)
                 if (physicalAfRegionWritable) {
                     request.setPhysicalCameraKey(
                         CaptureRequest.CONTROL_AF_REGIONS,
-                        null,
-                        fallbackPhysicalCameraId
-                    )
-                }
-                if (physicalAeRegionWritable) {
-                    request.setPhysicalCameraKey(
-                        CaptureRequest.CONTROL_AE_REGIONS,
                         null,
                         fallbackPhysicalCameraId
                     )
@@ -14600,8 +14796,8 @@ class BnCameraManager(private val context: Context) {
 
             request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             request.set(CaptureRequest.CONTROL_AF_MODE, resolvedTapMode)
-            request.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            if (maxAfRegions > 0 && resolvedTapMode != CaptureRequest.CONTROL_AF_MODE_OFF) {
+
+            if ((maxAfRegions > 0 || physicalAfRegionWritable) && resolvedTapMode != CaptureRequest.CONTROL_AF_MODE_OFF) {
                 if (fallbackPhysicalCameraId != null && physicalAfRegionWritable) {
                     request.set(CaptureRequest.CONTROL_AF_REGIONS, null)
                     request.setPhysicalCameraKey(
@@ -14621,18 +14817,16 @@ class BnCameraManager(private val context: Context) {
                 }
             } else {
                 clearPhysicalAfRegionState(request)
-                request.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+                if (maxAfRegions > 0) request.set(CaptureRequest.CONTROL_AF_REGIONS, null)
             }
 
             val manualExposureActive = requestedManualIso != null || requestedManualExposureNs != null
 
-            // Focus taps own focus only. Global exposure remains owned by the selected metering
-            // policy. This prevents tapping a clipped highlight from darkening the whole frame and
-            // prevents tapping a shadow from globally raising exposure. Explicit metering modes
-            // continue to work through applyMeteringPolicy(); manual exposure remains untouched.
-            val touchAeRegionApplied = false
-            clearTouchAeOverride()
+            val touchAeRegionApplied = !(requestedManualIso != null && requestedManualExposureNs != null) &&
+                request.get(CaptureRequest.CONTROL_AE_LOCK) != true
+            if (touchAeRegionApplied) changeMetering(mapped.sensorNormPoint)
             applyMeteringPolicy(request)
+            if (touchAeRegionApplied && bnAutoEnabled()) applyExposurePolicy(request)
 
             // Tap-to-focus may use the flash LED only as a temporary AF assist. Do not assume
             // every physical lens has a usable flash route: the shutter-time flash planner remains
@@ -14685,7 +14879,7 @@ class BnCameraManager(private val context: Context) {
             } else {
                 // Tap-to-focus AUTO mode: START once, return triggers to IDLE with another one-shot,
                 // then keep the region/mode alive in the repeating request.
-                if (!manualExposureActive) {
+                if (!manualExposureActive && request.get(CaptureRequest.CONTROL_AE_MODE) != CaptureRequest.CONTROL_AE_MODE_OFF) {
                     request.set(
                         CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                         CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START
@@ -14743,31 +14937,15 @@ class BnCameraManager(private val context: Context) {
                     "physicalAfKey=$physicalAfRegionWritable physicalAeKey=$physicalAeRegionWritable " +
                     "${mapped.coordinateSpaceLabel}"
             )
+            return true
         } catch (e: Exception) {
-            transitionFocusOwner(FocusOwner.AUTO, "touch_focus_failed")
             Log.e(tag, "Failed to apply exact-touch autofocus", e)
+            if (_focusOwnership.value.owner == FocusOwner.TAP) restoreConfiguredAutoFocusOwned()
+            return false
         }
     }
 
-    private fun releaseTouchAeToStandardMeteringForTracking() {
-        enqueuePreviewControl("focus_tracking_ae", "FOCUS_TRACK_RELEASE_TOUCH_AE") {
-            if (!_focusOwnership.value.trackingActive) return@enqueuePreviewControl
-            val session = captureSession ?: return@enqueuePreviewControl
-            val request = currentCaptureRequest ?: return@enqueuePreviewControl
-            val handler = backgroundHandler ?: return@enqueuePreviewControl
-            clearTouchAeOverride()
-            request.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            applyMeteringPolicy(request)
-            applyExposurePolicy(request)
-            submitRepeatingRequestWithProvenance(
-                session = session,
-                builder = request,
-                callback = captureCallback,
-                handler = handler,
-                reason = "FOCUS_TRACK_STANDARD_AE_RESTORE"
-            )
-        }
-    }
+
 
     // --- Tracking Variabelen ---
     private var trackingOffsetPctX = 0.5f
@@ -14790,8 +14968,12 @@ class BnCameraManager(private val context: Context) {
     ) {
         val transactionId = com.bncam.core.debug.AfGroundTruthTrace.beginTap(traceTap)
         enqueuePreviewControl("tap_focus", "TAP_TO_FOCUS_AND_TRACK:$cameraId") {
-            tapToFocusAtOwned(xPct, yPct, cameraId, transactionId, traceTap)
-            startFocusTrackingTargetOwned(xPct, yPct, pinned, mirrorX, durationMs)
+            if (!tapToFocusAtOwned(xPct, yPct, cameraId, transactionId, traceTap)) return@enqueuePreviewControl
+            if (objectTrackingAnalysisEnabled) {
+                startFocusTrackingTargetOwned(xPct, yPct, pinned, mirrorX, durationMs)
+            } else if (!pinned && durationMs != null) {
+                holdTapFocusFor(durationMs)
+            }
         }
     }
 
@@ -14816,8 +14998,6 @@ class BnCameraManager(private val context: Context) {
         durationMs: Long?
     ) {
         if (!objectTrackingAnalysisEnabled) return
-        trackingTimeoutJob?.cancel()
-        trackingTimeoutJob = null
         tapFocusTimeoutJob?.cancel()
         tapFocusTimeoutJob = null
         pointLockJob?.cancel()
@@ -14866,16 +15046,7 @@ class BnCameraManager(private val context: Context) {
         )
         refreshRawPreviewCompactAnalysisRequest()
         Log.i(tag, "FOCUS_TRACK_START x=$safeX y=$safeY pinned=$pinned mirrorX=$mirrorX durationMs=$durationMs")
-        if (!pinned && durationMs != null) {
-            val safeDuration = durationMs.coerceIn(250L, 30_000L)
-            val deadline = android.os.SystemClock.elapsedRealtime() + safeDuration
-            trackingTimeoutJob = focusTimingScope.launch {
-                awaitMonotonicDeadline(deadline)
-                if (_focusOwnership.value.trackingActive && !focusTrackingPinned) {
-                    stopFocusTracking(reason = "focus_lock_timeout", restoreConfiguredAf = true)
-                }
-            }
-        }
+        if (!pinned && durationMs != null) holdTapFocusFor(durationMs)
     }
 
     private fun restoreTrackingOwnershipAfterPipelineTransition(reason: String) {
@@ -14930,9 +15101,11 @@ class BnCameraManager(private val context: Context) {
     }
 
     private fun clearFocusTrackingState(reason: String, restoreConfiguredAf: Boolean): Boolean {
-        trackingTimeoutJob?.cancel()
-        trackingTimeoutJob = null
         val wasActive = _focusTrackingActive.value || _focusOwnership.value.trackingActive
+        if (wasActive) {
+            tapFocusTimeoutJob?.cancel()
+            tapFocusTimeoutJob = null
+        }
         focusTrackingPinned = false
         focusTrackingMirrorX = false
         pendingTapX = null
@@ -14979,8 +15152,6 @@ class BnCameraManager(private val context: Context) {
         val request = currentCaptureRequest ?: return
         val handler = backgroundHandler ?: return
         try {
-            trackingTimeoutJob?.cancel()
-            trackingTimeoutJob = null
             tapFocusTimeoutJob?.cancel()
             tapFocusTimeoutJob = null
             predictiveAfTracker.clear()
@@ -17418,7 +17589,8 @@ class BnCameraManager(private val context: Context) {
             val rawSingle = effectiveCaptureStrategy == CaptureStrategy.SINGLE_FRAME_ZSL &&
                 !computationalHdrRouteEnabled && !dedicatedFlashStill &&
                 (frameOrigin == FrameOrigin.RAW10 || frameOrigin == FrameOrigin.RAW_SENSOR)
-            val shutterDecision = bnAutoDecision?.takeIf { rawSingle && bnAutoEnabled() }
+            val shutterDecision = bnAutoDecision?.takeIf { rawSingle && bnAutoEnabled() &&
+                (it.meteringRevision == metering.generation || _focusOwnership.value.aeLocked) }
             shutterDecisionSummary = shutterDecision?.summary()
             val bnAutoLongTarget = shutterDecision?.takeIf {
                 rawSingle && bnAutoEnabled() &&
@@ -18473,7 +18645,9 @@ class BnCameraManager(private val context: Context) {
             "pipelineGeneration" to pipelineGeneration,
             "rawPreviewConfiguredGeneration" to rawPreviewConfiguredGeneration,
             "currentMeteringStyle" to currentMeteringStyle,
-            "activeTapAeRegion" to activeTapAeRegion?.toString(),
+            "activeTapAeRegion" to metering.target?.toString(),
+            "spatialMetering" to spatialDiagnostics,
+            "meteringFeedback" to lastMeteringEchoLogSignature,
             "requestedManualIso" to requestedManualIso,
             "requestedManualExposureNs" to requestedManualExposureNs,
             "lastMeteringPlanSummary" to lastMeteringPlanSummary,

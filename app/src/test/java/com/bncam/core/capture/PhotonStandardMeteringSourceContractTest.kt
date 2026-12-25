@@ -28,19 +28,19 @@ class PhotonStandardMeteringSourceContractTest {
     }
 
     @Test
-    fun `manager restores template AE for auto and applies metering to still requests`() {
+    fun `manager keeps a template AE fallback and applies metering to still requests`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
 
         assertTrue(manager.contains("initialAeMeteringRegions = requestBuilder"))
-        assertTrue(manager.contains("builder.set(CaptureRequest.CONTROL_AE_REGIONS, initialRegions)"))
+        assertTrue(manager.contains("logicalPlan.restoreInitialAeRegions -> initialAeMeteringRegions"))
         assertTrue(manager.contains("applyMeteringPolicy(stillBuilder)"))
         assertTrue(manager.contains("applyMeteringPolicy(builder)"))
-        assertTrue(manager.contains("activeTapAeRegion"))
-        assertTrue(manager.contains("touch_focus_override"))
+        assertTrue(manager.contains("changeMetering(mapped.sensorNormPoint)"))
+        assertTrue(manager.contains("val anchor = intent.target"))
         assertTrue(manager.contains("physicalAeWritable"))
-        assertTrue(manager.contains("domain=physical:\$activePhysicalId"))
+        assertTrue(manager.contains("mapMeteringRegions(physicalPlan, physicalBounds"))
         assertTrue(manager.contains("builder.setPhysicalCameraKey("))
-        assertTrue(manager.contains("val touchAeRegionApplied = !manualExposureActive && maxAeRegions > 0"))
+        assertTrue(manager.contains("val touchAeRegionApplied = !(requestedManualIso != null && requestedManualExposureNs != null)"))
         assertFalse(manager.contains("recalculateAe"))
     }
 

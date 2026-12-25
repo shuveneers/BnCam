@@ -13,20 +13,25 @@ class EveningMeteringSequenceTest {
             val exposure = PhysicalSensorExposureAuthorityPolicy.resolve(false, false)
             val metering = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, 1)
             assertTrue(exposure.camera2OwnsCompleteExposure)
-            assertTrue(metering.restoreInitialAeRegions)
-            assertTrue(metering.regions.isEmpty())
+            val middle = metering.regions.single()
+            if (lamp != null) {
+                val inside = lamp.x in middle.left..middle.right && lamp.y in middle.top..middle.bottom
+                assertEquals(lamp == NormalizedPoint(.5f, .5f), inside)
+            }
             println("ACTIVE_AUTO_SEQUENCE lamp=$lamp source=${statistics.source} owner=${exposure.owner} regions=${metering.source}")
         }
     }
 
-    @Test fun `touch temporarily selects local metering and auto restores HAL regions`() {
-        val auto = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, 1)
-        val touch = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, 1, NormalizedPoint(.8f, .15f))
-        val restored = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, 1)
-        assertTrue(auto.restoreInitialAeRegions)
-        assertFalse(touch.restoreInitialAeRegions)
-        assertEquals(1, touch.regions.size)
-        assertTrue(restored.restoreInitialAeRegions)
+    @Test fun `touch temporarily overrides center and release restores auto on each sensor`() {
+        val point = NormalizedPoint(.94f, .05f)
+        for (limit in 1..3) {
+            val auto = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, limit)
+            val touch = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, limit, point)
+            assertNotEquals(auto, touch)
+            val local = touch.regions.last()
+            assertTrue(point.x in local.left..local.right && point.y in local.top..local.bottom)
+            assertEquals(auto, CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, limit, null))
+        }
         assertTrue(PhysicalSensorExposureAuthorityPolicy.resolve(false, false).camera2OwnsCompleteExposure)
     }
 

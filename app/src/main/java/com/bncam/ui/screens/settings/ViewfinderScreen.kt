@@ -151,7 +151,7 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
 
             ViewfinderChoiceSettingRow(
                 title = "Focus lock",
-                description = "Duration to hold focus and a normal Focus Track target after a tap.",
+                description = "How long focus and exposure follow a tap or tracked subject before returning to automatic metering.",
                 value = focusLock,
                 options = listOf("3s", "5s", "8s", "12s", "20s"),
                 onSelected = { scope.launch { repository.setFocusLock(it) } }
@@ -174,7 +174,7 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
 
         // KAART 3: EXPOSURE
         SettingsCard("Exposure") {
-            SettingValueRow("Metering style", "Standard Camera2 AE metering: Auto, center-weighted, full-frame average or spot.", meteringStyle) {
+            SettingValueRow("Metering style", "With Standard Auto, Auto meters the center of the viewfinder on supported cameras. Tap to meter elsewhere.", meteringStyle) {
                 scope.launch {
                     repository.setMeteringStyle(
                         cycle(meteringStyle, listOf("Auto", "Center Weighted", "Frame Average", "Spot"))

@@ -60,7 +60,10 @@ data class BnAutoObservation(
     val colorMatrixWb: DoubleArray? = null,
     val focusChanging: Boolean = false,
     val flowAgeNs: Long = 0,
-    val confirmedRowModulation: Boolean = false
+    val confirmedRowModulation: Boolean = false,
+    val spatial: SpatialReading? = null, val cfa: Int = 0,
+    // Preserve the request revision even if the whole sensor is black or saturated.
+    val meteringIntent: MeteringIntent? = spatial?.intent
 ) {
     fun valid(): Boolean = timestampNs > 0 && exposureNs > 0 && iso > 0 && sampleCount >= 128 &&
         listOf(p20, p80, p98, spatialHighlightFraction).all { it.isFinite() && it in 0.0..1.0 } &&
@@ -76,7 +79,8 @@ data class BnAutoExposureDecision(
     val limitingConstraint: String,
     val meteringConfidence: Float,
     val reason: String,
-    val fullCycleFrequency: RawFlickerFrequency = RawFlickerFrequency.NONE
+    val fullCycleFrequency: RawFlickerFrequency = RawFlickerFrequency.NONE,
+    val meteringRevision: Long = -1L
 ) {
     val exposureProduct: Double get() = targetExposureNs.toDouble() * targetISO
     fun warmAllocation(limits: BnAutoSensorLimits, flicker: RawFlickerConstraint): DefaultRawExposureAllocation {
@@ -93,6 +97,18 @@ data class BnAutoExposureDecision(
         } else ceiling
         return requireNotNull(DefaultRawExposureAllocator.allocate(exposureProduct,
             warmCeiling, limits.physicalBounds, flicker, preferHeldFlickerShutter = false))
+    }
+
+    /** Only approximate an actual stream shortfall. Never mask a rejected sensor request. */
+    fun previewRatio(limits: BnAutoSensorLimits, revision: Long, requestedNs: Long, requestedIso: Int,
+        realizedNs: Long, realizedIso: Int): Float {
+        if (revision != meteringRevision || targetExposureNs <= limits.minStreamFrameDurationNs ||
+            realizedNs <= 0 || realizedIso <= 0 || requestedNs <= 0 || requestedIso <= 0 ||
+            abs(realizedNs-requestedNs) > maxOf(100_000L,requestedNs/50) ||
+            abs(realizedIso-requestedIso) > maxOf(2,requestedIso/50)) return 1f
+        val requested = requestedNs.toDouble()*requestedIso
+        if (requested >= exposureProduct*.98 || requestedIso < limits.bounds.maxIso*.98) return 1f
+        return (exposureProduct/(realizedNs.toDouble()*realizedIso)).coerceIn(1.0,4.0).toFloat()
     }
 
     fun summary(): String = "targetExposureNs=$targetExposureNs;targetISO=$targetISO;" +
@@ -116,8 +132,8 @@ class BnAutoExposureEngine {
         var quietSinceNs: Long = 0, var lastStableNs: Long? = null,
         var nonMotionSinceNs: Long = 0L,
         val residualPulse: BnAutoFlickerSafetyPolicy.ResidualPulse = BnAutoFlickerSafetyPolicy.ResidualPulse(),
-        var highlightRadianceCeiling: Double = 0.0,
-        var highlightSceneRadiance: Double = 0.0,
+        var meteringRevision: Long = -1L,
+        var zoom: Float = 1f,
         val isoSamples: java.util.TreeMap<Int, DoubleArray> = java.util.TreeMap(),
         val recentSceneRadiance: java.util.ArrayDeque<Double> = java.util.ArrayDeque())
     private val states = linkedMapOf<String, State>()
@@ -138,6 +154,36 @@ class BnAutoExposureEngine {
             // Pipeline generations are independent; bound retained diagnostic history.
             while (states.size > 8) states.remove(states.keys.first())
         }
+
+    private fun subjectProduct(radiance: Double, baselineEv: Double) =
+        sqrt(radiance*1e9).coerceIn(.015,.65)/radiance * 2.0.pow(baselineEv)
+
+    /** First step only. Reuse an exact recent grid without adding a fake frame to motion,
+     * flicker or noise history. Never extend the last safe shutter on recycled evidence. */
+    @Synchronized
+    fun retarget(key: String, intent: MeteringIntent, ageNs: Long, periodNs: Long,
+        previous: BnAutoExposureDecision, limits: BnAutoSensorLimits, flicker: RawFlickerConstraint,
+        userEv: Float): BnAutoExposureDecision? {
+        val o = states[key]?.observation ?: return null
+        val prior = o.spatial?.intent ?: return null
+        if (prior.owner != intent.owner || prior.generation+1 != intent.generation ||
+            prior.zoom != intent.zoom || ageNs !in 0L..minOf(150_000_000L,2*periodNs) ||
+            o.focusChanging || o.confirmedRowModulation || !userEv.isFinite()) return null
+        val reading = SpatialMetering.reweight(o,intent) ?: return null
+        val actual = o.exposureNs.toDouble()*o.iso
+        val subject = subjectProduct(reading.context/actual,reading.baselineEv)
+        val protection = SpatialMetering.highlightEv(o,reading,subject/actual)
+        val desired = subject*2.0.pow(protection+reading.correctionEv+userEv.coerceIn(-4f,4f))
+        val product = BnAutoExposureTrajectory.nextProduct(previous.exposureProduct,actual,desired,
+            periodNs,periodNs,previous.meteringConfidence.toDouble(),reading.clipped >= .25,intent.target != null)
+        val allocation = DefaultRawExposureAllocator.allocate(product,previous.targetExposureNs,
+            limits.physicalBounds,flicker,preferHeldFlickerShutter = false) ?: return null
+        return previous.copy(targetISO=allocation.sensitivityIso,targetExposureNs=allocation.exposureTimeNs,
+            frameDurationNs=maxOf(allocation.frameDurationNs,limits.minStreamFrameDurationNs),
+            meteringRevision=intent.generation, limitingConstraint="REWEIGHT_SAFE_SHUTTER",
+            reason=reading.summary(log2(desired)-reading.totalEv,log2(actual)) +
+                ";subjectTarget=$subject;highlightEv=$protection;userEv=$userEv;targetProduct=$desired;gridAgeNs=$ageNs")
+    }
 
     @Synchronized
     fun observe(
@@ -181,6 +227,23 @@ class BnAutoExposureEngine {
         val feedbackIntervalNs = if (state.lastTimestamp > 0L) o.timestampNs - state.lastTimestamp
             else observedFramePeriodNs
         state.lastTimestamp = o.timestampNs
+        val spatial = o.spatial
+        val intent = spatial?.intent ?: o.meteringIntent
+        val revised = intent != null && intent.generation != state.meteringRevision
+        if (revised) {
+            state.recentSceneRadiance.clear()
+            state.meteringRevision = intent.generation
+            if (state.zoom != intent.zoom) {
+                state.observation = null
+                state.stabilityAnchor = null
+                state.stabilitySecondaryAnchor = null
+                state.lastStableNs = null
+                state.quietFrames = 0
+                state.quietSinceNs = 0
+                state.residualPulse.reset()
+                state.zoom = intent.zoom
+            }
+        }
         val priorObservation = state.observation
         val evidence = BnAutoMotionEvidence.Measurement()
         val motionEvidence = if (o.confirmedRowModulation && flicker.periodNs != null &&
@@ -254,7 +317,7 @@ class BnAutoExposureEngine {
             (o.noiseSlope ?: 0.0) * body).coerceAtLeast(0.0) / 4).takeIf { it.isFinite() } ?: 0.0
         val measuredScene80 = upper - minOf(.35 * upper,
             spread - sqrt(maxOf(0.0, spread * spread - (.842 * sigma).pow(2))))
-        val radiance = measuredScene80 / product
+        val radiance = (spatial?.context ?: measuredScene80) / product
         if (radiance.isFinite() && radiance > 0) {
             val history = state.recentSceneRadiance.toList().sorted()
             val baseline = history.getOrNull(history.size / 2)
@@ -263,8 +326,7 @@ class BnAutoExposureEngine {
                 abs(log2(radiance / baseline)) > 0.60 &&
                 abs(log2(last / baseline)) > 0.60 &&
                 (radiance > baseline) == (last > baseline) && abs(log2(radiance / last)) < 0.25
-            if (sustainedStep || (o.channelClipFractions.maxOrNull() ?: 0.0) >= 0.025 &&
-                o.spatialHighlightFraction >= 0.08) state.recentSceneRadiance.clear()
+            if (sustainedStep || (spatial?.clipped ?: 0.0) > .25) state.recentSceneRadiance.clear()
             state.recentSceneRadiance.addLast(radiance)
             while (state.recentSceneRadiance.size > 6) state.recentSceneRadiance.removeFirst()
         }
@@ -277,7 +339,7 @@ class BnAutoExposureEngine {
             else radiance
         val noiseS = o.noiseSlope?.takeIf { it.isFinite() && it >= 0 }
         val noiseO = o.noiseOffset?.takeIf { it.isFinite() && it >= 0 }
-        val diffuse80 = (medianRadiance * product).takeIf { it.isFinite() && it > 0 }
+        val diffuse80 = (medianRadiance * product).takeIf { spatial == null && it.isFinite() && it > 0 }
             ?: measuredScene80
         val diffuse50 = (o.diffuseP50.takeIf { it.isFinite() && it > 0 } ?: measuredScene80) *
             (diffuse80 / measuredScene80.coerceAtLeast(1e-8))
@@ -301,41 +363,35 @@ class BnAutoExposureEngine {
             (1 - 0.12 * lowKeyWeight - 0.12 * brightRegionFraction)
         // Blend toward the body in log space only for a well-measured foreground
         // separated from a bright upper quantile. Keep genuinely low-key scenes dark.
-        val separation = log2(diffuse80 / diffuse50.coerceAtLeast(1.0 / 65536))
+        // Below the quantization floor both quantiles can be zero. Avoid 0 * -Inf
+        // in the body blend and let the bounded trajectory lift the next observation.
+        val separation = log2(diffuse80.coerceAtLeast(1.0 / 65536) / diffuse50.coerceAtLeast(1.0 / 65536))
         val bodyWeight = ((separation - 1.0) / 2.0).coerceIn(0.0, 1.0) *
             confidence * (1.0 - lowKeyWeight) * (1.0 - brightRegionFraction)
         val meteredBody = diffuse80 / 2.0.pow(bodyWeight * minOf(0.75, separation * 0.30))
         var desired = product * naturalUpperMid / meteredBody.coerceAtLeast(1.0 / 65536)
-        desired *= 2.0.pow(evBias.takeIf { it.isFinite() }?.coerceIn(-2f, 2f)?.toDouble() ?: 0.0)
-        if (diffuse98.isFinite() && diffuse98 > 0) {
-            val occupancy = (o.spatialHighlightFraction / .08).coerceIn(0.0, 1.0)
-            val limit98 = .85 - .10 * occupancy * occupancy
-            desired = minOf(desired, product * limit98 / diffuse98)
+        val clipping = projectedDiffuseClipping(o, 1.0) ?: o.channelClipFractions.maxOrNull() ?: 0.0
+        val urgentClip = clipping >= .25 || (spatial == null && clipping >= .025 &&
+            o.spatialHighlightFraction >= .08)
+        val compensation = evBias.takeIf { it.isFinite() }?.coerceIn(-4f, 4f)?.toDouble() ?: 0.0
+        val highlightEv: Double
+        if (spatial != null) {
+            // Suppress periodic illumination without averaging across composition changes.
+            val reference = if (motionEvidence == BnAutoMotionEvidence.Status.LIGHT_MODULATION)
+                medianRadiance else radiance
+            desired = subjectProduct(reference,spatial.baselineEv)
+            highlightEv = SpatialMetering.highlightEv(o, spatial, desired/product)
+        } else {
+            // Legacy observations without a grid, including a completely saturated frame.
+            val peak = if (o.spatialHighlightFraction > .20 && o.channelP98Maximum.isFinite())
+                o.channelP98Maximum else diffuse98
+            val bound = if (peak.isFinite() && peak > 0) minOf(desired,product*.85/peak)
+                else desired
+            highlightEv = log2((if (urgentClip) minOf(bound,product*.5) else bound)/desired)
         }
-        val broadHighlights = o.spatialHighlightFraction >= 0.08
-        val diffuseClipping = projectedDiffuseClipping(o, 1.0)
-        val clipping = diffuseClipping ?: o.channelClipFractions.maxOrNull() ?: 0.0
-        val urgentClip = clipping >= 0.025 && broadHighlights
-        val highlight98 = o.channelP98Maximum.takeIf { it.isFinite() && it > 0 } ?: o.p98
-        val physicalHighlightRadiance = highlight98 / product
-        // Broad clipping is a physical radiance constraint, retained across a reduction.
-        // Otherwise a newly unclipped sky can become a "point source", remove the cap,
-        // and cause an endless half/double ISO cycle on a stationary scene.
-        if (state.highlightSceneRadiance > 0 &&
-            abs(log2(radiance / state.highlightSceneRadiance)) > 0.75) {
-            state.highlightRadianceCeiling = 0.0
-            state.highlightSceneRadiance = 0.0
-        }
-        if (urgentClip) {
-            state.highlightRadianceCeiling = maxOf(state.highlightRadianceCeiling, physicalHighlightRadiance)
-            state.highlightSceneRadiance = radiance
-            desired = minOf(desired, product * 0.5)
-        } else if (state.highlightRadianceCeiling > 0.0) {
-            // Once unclipped, recover the previously censored highlight radiance.
-            state.highlightRadianceCeiling = maxOf(state.highlightRadianceCeiling, physicalHighlightRadiance)
-        }
-        if (state.highlightRadianceCeiling > 0.0)
-            desired = minOf(desired, 0.85 / state.highlightRadianceCeiling)
+        val subjectTarget = desired
+        val contextEv = log2(desired) - (spatial?.baselineEv ?: 0.0) + highlightEv + compensation
+        desired *= 2.0.pow(highlightEv + compensation + (spatial?.correctionEv ?: 0.0))
         val sceneClass = when {
             brightRegionFraction > 0.08 && contrastEv > 4 -> "BACKLIT"
             naturalUpperMid < 0.025 -> "NIGHT"
@@ -388,7 +444,7 @@ class BnAutoExposureEngine {
         // Corrections are bounded against the exposure that generated this RAW frame.
         // A submitted target is not evidence that the HAL has realized that product.
         val errorEv = log2(desired / product)
-        val deadbandEv = maxOf(0.08, midSnr?.takeIf { it > 0 }?.let {
+        val deadbandEv = if (revised) .004 else if (spatial != null) .035 else maxOf(0.08, midSnr?.takeIf { it > 0 }?.let {
             log2(1 + 1 / it).coerceAtMost(0.25)
         } ?: 0.08)
         // Fast on a proven scene step; conservative around the noise floor. All steps
@@ -407,7 +463,8 @@ class BnAutoExposureEngine {
                 val goal = if (abs(errorEv) < deadbandEv &&
                     abs(log2(previous.exposureProduct / product)) < deadbandEv) previous.exposureProduct else desired
                 BnAutoExposureTrajectory.nextProduct(previous.exposureProduct, product, goal,
-                    feedbackIntervalNs, observedFramePeriodNs, confidence, urgentClip)
+                    feedbackIntervalNs, observedFramePeriodNs, confidence, urgentClip,
+                    touchActive = spatial?.intent?.target != null)
             } else product * 2.0.pow(correction)
         val conservative = requireNotNull(DefaultRawExposureAllocator.allocate(
             targetProduct, minOf(ceiling, limits.fallbackHandheldNs), bounds, flicker,
@@ -515,8 +572,8 @@ class BnAutoExposureEngine {
             val baseRisk = (conservative.exposureTimeNs.toDouble() / motionBound).pow(2)
             val latency = maxOf(candidate.frameDurationNs, limits.minStreamFrameDurationNs).toDouble()
             val baseLatency = maxOf(conservative.frameDurationNs, limits.minStreamFrameDurationNs).toDouble()
-            val candidateClip = if (diffuse98.isFinite() && diffuse98 * candidate.realizedExposureProduct / product < .98)
-                clipping else projectedDiffuseClipping(o, candidate.realizedExposureProduct / product) ?: clipping
+            // The product already incorporates the measured highlight risk. Penalizing
+            // projected clip a second time can select a much darker ISO-limited candidate.
             val naturalError = abs(log2(candidate.realizedExposureProduct / targetProduct))
             // Exposure is a box integration filter: at a known modulation period, its
             // residual sinusoidal response is |sin(pi*t/P)/(pi*t/P)|. Penalize that
@@ -540,7 +597,7 @@ class BnAutoExposureEngine {
             val photonGain = gain ?: sqrt(candidate.exposureTimeNs.toDouble() / conservative.exposureTimeNs)
             .8*ln(photonGain) + .2*chromaGain - analogCost - blurCost * (detailRisk - baseRisk) -
                 extensionCost - .008 * change -
-                0.08 * ln(latency / baseLatency) - 12 * candidateClip - naturalError -
+                0.08 * ln(latency / baseLatency) - naturalError -
                 0.8 * flickerResponse * flickerResponse
         }
         // Choose among safe, equally exposed candidates. A tiny SNR or
@@ -584,6 +641,8 @@ class BnAutoExposureEngine {
             }, confidence.toFloat(),
             "natural_distribution;sceneClass=$sceneClass;contrastEv=$contrastEv;pointSources=${o.pointSourceFraction};" +
                 "sceneBody=$meteredBody;bodyWeight=$bodyWeight;diffuse98=$diffuse98;focusChanging=${o.focusChanging};" +
+                (spatial?.summary(contextEv, log2(product))?.plus(";") ?: "") +
+                "subjectTarget=$subjectTarget;highlightEv=$highlightEv;diffuseClip=$clipping;userEv=$compensation;" +
                 "targetProduct=$desired;trajectoryProduct=$targetProduct;plannedProduct=${allocation.realizedExposureProduct};" +
                 "targetErrorEv=${log2(allocation.realizedExposureProduct / desired)};unconstrainedNs=${desired / bounds.minIso};" +
                 "cameraCeilingNs=$cameraSafe;subjectCeilingNs=$subjectCeiling;finalCeilingNs=$ceiling;" +
@@ -598,6 +657,7 @@ class BnAutoExposureEngine {
                 "stabilitySpanNs=$stabilitySpan;longDetailEvidence=$longDetailEvidence;" +
                 "flickerFrequency=${flicker.frequency};fullCycle=$fullCycle;" +
                 "predictedShadowSnrShort=$snrShort;predictedShadowSnrLong=$snrLong;predictedSnrGain=$snrGain",
+            meteringRevision = intent?.generation ?: -1L,
             fullCycleFrequency = if (fullCycle) flicker.frequency else RawFlickerFrequency.NONE)
         state.decision = result
         return result

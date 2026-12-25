@@ -244,7 +244,8 @@ class RawPreviewRenderer(
     private data class ResolvedCalibration(
         val black: FloatArray, val white: Int, val blackAuthority: String,
         val whiteAuthority: String, val lensMap: FloatArray?, val lensColumns: Int,
-        val lensRows: Int, val activeRect: IntArray?, val lensAuthority: String, val displayGain: Float
+        val lensRows: Int, val activeRect: IntArray?, val lensAuthority: String, val displayGain: Float,
+        val exposureNs: Long?, val iso: Int?
     )
 
     private data class ResolvedColors(
@@ -805,11 +806,13 @@ class RawPreviewRenderer(
     fun recordRawFrameMetadata(
         generation: Int, sensorId: String, source: ViewfinderEffectiveSource,
         sensorTimestampNs: Long, dynamicBlack: FloatArray?, dynamicWhite: Int?,
-        lensMap: FloatArray?, lensColumns: Int, lensRows: Int, postRawBoost: Int? = null
+        lensMap: FloatArray?, lensColumns: Int, lensRows: Int, postRawBoost: Int? = null,
+        exposureNs: Long? = null, iso: Int? = null, previewRatio: Float = 1f
     ) {
         if (closed) return
         frameMetadata.record(RawPreviewFrameMetadataCache.Key(generation, sensorId, source, sensorTimestampNs),
-            RawPreviewFrameMetadataCache.Entry(dynamicBlack, dynamicWhite, lensMap, lensColumns, lensRows, postRawBoost),
+            RawPreviewFrameMetadataCache.Entry(dynamicBlack, dynamicWhite, lensMap, lensColumns, lensRows, postRawBoost,
+                exposureNs,iso,previewRatio),
             SystemClock.elapsedRealtimeNanos())
         if (hasPendingRequest()) scheduleDrain()
     }
@@ -1069,7 +1072,8 @@ class RawPreviewRenderer(
                     "RAW_PREVIEW_CALIBRATION generation=${request.config.pipelineGeneration} " +
                         "sensor=${request.config.calibrationSensorId} timestampNs=${request.sensorTimestampNs} " +
                         "BLACK_LEVEL_AUTHORITY=${it.blackAuthority} WHITE_LEVEL_AUTHORITY=${it.whiteAuthority} " +
-                        "LENS_SHADING_AUTHORITY=${it.lensAuthority}")
+                        "LENS_SHADING_AUTHORITY=${it.lensAuthority} realizedNs=${it.exposureNs} " +
+                        "realizedIso=${it.iso} displayGain=${it.displayGain}")
             }
             val localBlackLevels = pending?.localBlackLevels ?: if (phaseMask == 0 || calibration.black.size < 4) {
                 calibration.black
@@ -1207,8 +1211,8 @@ class RawPreviewRenderer(
                 colorMatrix = effectiveColorMatrix,
                 exposureGain = calibration.displayGain,
                 preserveExactWb = request.config.preserveExactCamera2Pair && exactFramePair != null,
-                captureSensitivityIso = request.config.captureSensitivityIso,
-                captureExposureTimeNs = request.config.captureExposureTimeNs,
+                captureSensitivityIso = calibration.iso ?: request.config.captureSensitivityIso,
+                captureExposureTimeNs = calibration.exposureNs ?: request.config.captureExposureTimeNs,
                 physicalGreenNoiseSo = request.config.physicalGreenNoiseSo,
                 focusDetailPriority = request.config.focusDetailPriority,
                 profileSaturation = request.config.profileSaturation,
@@ -1951,7 +1955,8 @@ class RawPreviewRenderer(
             if (applyMap) exactMap?.lensMap?.copyOf() else null,
             if (applyMap) exactMap?.lensColumns ?: 0 else 0,
             if (applyMap) exactMap?.lensRows ?: 0 else 0,
-            config.lensMapActiveRect?.copyOf(), lensAuthority, match.displayGain(config.exposureGain))
+            config.lensMapActiveRect?.copyOf(), lensAuthority, match.displayGain(config.exposureGain),
+            match.exact?.exposureNs, match.exact?.iso)
     }
 
     private fun retireClosedSlots() {

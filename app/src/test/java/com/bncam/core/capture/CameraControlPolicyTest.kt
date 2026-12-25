@@ -8,14 +8,15 @@ import org.junit.Test
 
 class CameraControlPolicyTest {
     @Test
-    fun standardMeteringModesMatchPhotonCameraRegionContract() {
+    fun standardMeteringModesUseContextAndDistinctRegions() {
         val auto = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, maxAeRegions = 3)
         val center = CameraMeteringPolicy.plan(MeteringMode.CENTER_WEIGHTED, maxAeRegions = 3)
         val average = CameraMeteringPolicy.plan(MeteringMode.FRAME_AVERAGE, maxAeRegions = 3)
         val spot = CameraMeteringPolicy.plan(MeteringMode.SPOT, maxAeRegions = 3)
 
-        assertTrue(auto.restoreInitialAeRegions)
-        assertTrue(auto.regions.isEmpty())
+        assertFalse(auto.restoreInitialAeRegions)
+        assertEquals(3, auto.regions.size)
+        assertEquals(.30f, auto.regions.last().right - auto.regions.last().left, .0001f)
 
         assertEquals(3, center.regions.size)
         assertEquals(listOf(200, 300, 500), center.regions.map { it.weight })
@@ -26,10 +27,45 @@ class CameraControlPolicyTest {
         assertEquals(1, average.regions.size)
         assertEquals(NormalizedMeteringRegion(0f, 0f, 1f, 1f, 1000), average.regions.single())
 
-        assertEquals(1, spot.regions.size)
-        assertEquals(1000, spot.regions.single().weight)
-        assertEquals(0.158f, spot.regions.single().right - spot.regions.single().left, 0.0001f)
-        assertEquals(0.158f, spot.regions.single().bottom - spot.regions.single().top, 0.0001f)
+        assertEquals(2, spot.regions.size)
+        assertEquals(1f, spot.regions.first().right, 0f)
+        assertEquals(1000, spot.regions.last().weight)
+        assertEquals(0.158f, spot.regions.last().right - spot.regions.last().left, 0.0001f)
+        assertEquals(0.158f, spot.regions.last().bottom - spot.regions.last().top, 0.0001f)
+    }
+
+    @Test
+    fun autoGivesMostOfTheRequestedWeightToTheViewfinderCenter() {
+        for (limit in 1..5) {
+            val plan = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, limit)
+            assertTrue(plan.supported)
+            assertFalse(plan.restoreInitialAeRegions)
+            assertEquals(minOf(limit, 3), plan.regions.size)
+            for (region in plan.regions) {
+                assertEquals(.5f, (region.left + region.right) / 2, .0001f)
+                assertEquals(.5f, (region.top + region.bottom) / 2, .0001f)
+            }
+            // Camera2 weights add per pixel in overlapping rectangles.
+            fun weightAt(x: Float, y: Float) = plan.regions.sumOf {
+                if (x >= it.left && x < it.right && y >= it.top && y < it.bottom) it.weight else 0
+            }
+            var total = 0L
+            var middle = 0L
+            var upperRight = 0L
+            for (x in 0 until 100) for (y in 0 until 100) {
+                val weight = weightAt((x + .5f) / 100, (y + .5f) / 100)
+                total += weight
+                if (x in 35..64 && y in 35..64) middle += weight
+                if (x >= 80 && y < 10) upperRight += weight
+            }
+            assertTrue(total > 0)
+            assertTrue(middle >= .80 * total)
+            assertTrue(upperRight <= .005 * total)
+            if (limit > 1) {
+                assertTrue(upperRight > 0)
+                assertTrue(middle <= .90 * total)
+            }
+        }
     }
 
     @Test
@@ -48,7 +84,7 @@ class CameraControlPolicyTest {
 
     @Test
     fun unsupportedCustomMeteringFallsBackToInitialCameraAeState() {
-        listOf(MeteringMode.CENTER_WEIGHTED, MeteringMode.FRAME_AVERAGE, MeteringMode.SPOT).forEach { mode ->
+        MeteringMode.entries.forEach { mode ->
             val plan = CameraMeteringPolicy.plan(mode, maxAeRegions = 0)
             assertFalse(plan.supported)
             assertTrue(plan.restoreInitialAeRegions)
@@ -58,13 +94,43 @@ class CameraControlPolicyTest {
 
     @Test
     fun touchFocusOverrideOwnsAeIndependentlyOfSelectedMeteringMode() {
-        val tap = NormalizedPoint(0.82f, 0.18f)
-        MeteringMode.entries.forEach { mode ->
-            val plan = CameraMeteringPolicy.plan(mode, maxAeRegions = 1, touchOverridePoint = tap)
-            assertTrue(plan.supported)
-            assertEquals("touch_focus_override", plan.source)
-            assertEquals(1, plan.regions.size)
-            assertEquals(999, plan.regions.single().weight)
+        for (tap in listOf(NormalizedPoint(.82f, .18f), NormalizedPoint(.99f, .01f),
+            NormalizedPoint(0f, 1f), NormalizedPoint(.5f, .5f))) {
+            for (mode in MeteringMode.entries) for (limit in 1..3) {
+                val plan = CameraMeteringPolicy.plan(mode, limit, tap)
+                assertEquals(mode, plan.mode)
+                assertEquals(minOf(2, limit), plan.regions.size)
+                val local = plan.regions.last()
+                assertEquals(.125f, local.right - local.left, .0001f)
+                assertEquals(.125f, local.bottom - local.top, .0001f)
+                assertEquals(tap.x.coerceIn(.0625f, .9375f), (local.left + local.right)/2, .0001f)
+                assertEquals(tap.y.coerceIn(.0625f, .9375f), (local.top + local.bottom)/2, .0001f)
+                if (limit > 1) {
+                    val context = plan.regions.first()
+                    val localMass = local.weight / 64f
+                    assertTrue(localMass / (localMass + context.weight) > .79f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun tappingACornerHighlightMovesTheDominantAreaUntilRelease() {
+        val mode = MeteringMode.AUTO_DEFAULT_AE
+        val highlight = NormalizedPoint(.94f, .05f)
+        for (limit in 1..3) {
+            fun weights(tap: NormalizedPoint?): Pair<Int, Int> {
+                val regions = CameraMeteringPolicy.plan(mode, limit, tap).regions
+                fun at(p: NormalizedPoint) = regions.filter {
+                    p.x in it.left..it.right && p.y in it.top..it.bottom
+                }.sumOf { it.weight }
+                return at(NormalizedPoint(.5f, .5f)) to at(highlight)
+            }
+            val idle = weights(null)
+            val tapped = weights(highlight)
+            assertTrue(idle.first > 20 * idle.second)
+            assertTrue(tapped.second > 20 * tapped.first)
+            assertEquals(idle, weights(null))
         }
     }
 
@@ -79,20 +145,20 @@ class CameraControlPolicyTest {
     }
 
     @Test
-    fun partialManualUsesMeasuredCounterpartWithoutGuessing() {
+    fun partialManualPreservesMeasuredProductBeforeFeedback() {
         val isoManual = CameraExposurePolicy.resolve(800, null, 125, 8_000_000L, bounds())
         val shutterManual = CameraExposurePolicy.resolve(null, 20_000_000L, 320, 5_000_000L, bounds())
 
         assertFalse(isoManual.autoExposure)
         assertTrue(isoManual.ready)
         assertEquals(800, isoManual.sensitivityIso)
-        assertEquals(8_000_000L, isoManual.exposureTimeNs)
-        assertEquals("last_capture_result", isoManual.exposureSource)
+        assertEquals(1_250_000L, isoManual.exposureTimeNs)
+        assertEquals("camera_ae_auto_shutter", isoManual.exposureSource)
 
         assertTrue(shutterManual.ready)
-        assertEquals(320, shutterManual.sensitivityIso)
+        assertEquals(80, shutterManual.sensitivityIso)
         assertEquals(20_000_000L, shutterManual.exposureTimeNs)
-        assertEquals("last_capture_result", shutterManual.isoSource)
+        assertEquals("camera_ae_auto_iso", shutterManual.isoSource)
     }
 
     @Test
