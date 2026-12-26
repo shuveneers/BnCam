@@ -715,9 +715,15 @@ SpectraResidentDemosaicResult VulkanSpectraResidentDemosaicBackend::executeInter
     push.ccm[9] = std::max(0.0f, std::isfinite(request.noiseSigmaY) ? request.noiseSigmaY : 0.0f);
     push.ccm[10] = std::max(0.0f, std::isfinite(request.noiseSigmaChroma) ? request.noiseSigmaChroma : 0.0f);
     push.ccm[11] = std::clamp(std::isfinite(request.noisePressure) ? request.noisePressure : 0.0f, 0.0f, 1.0f);
-    // ccm[3..4] were Phase-6 mutation controls. Keep them zero until ABI cleanup.
-    push.ccm[3] = 0.0f;
-    push.ccm[4] = 0.0f;
+    // Demosaic-only aliases. Colour dispatch builds a separate push block.
+    push.padding0 = request.protectReconstruction ? 1.f : 0.f;
+    for (int c = 0; c < 3; ++c) {
+        push.ccm[3+c] = std::isfinite(request.shot[c]) ? std::max(0.f,request.shot[c]) : 0.f;
+        push.ccm[6+c] = std::isfinite(request.readVariance[c]) ? std::max(0.f,request.readVariance[c]) : 0.f;
+    }
+    push.residualStride = residualSampling.stride;
+    push.residualColumns = residualSampling.columns;
+    push.residualRows = residualSampling.rows;
     if (effectiveAlgorithm == SpectraGpuDemosaicAlgorithm::AUTO_HYBRID) {
         float malvarPrior = std::clamp(std::isfinite(request.autoMalvarPrior) ? request.autoMalvarPrior : 0.0f, 0.0f, 1.0f);
         float amazePrior = std::clamp(std::isfinite(request.autoAmazePrior) ? request.autoAmazePrior : 0.0f, 0.0f, 1.0f);
@@ -793,16 +799,13 @@ SpectraResidentDemosaicResult VulkanSpectraResidentDemosaicBackend::executeInter
 
     // Keep the full RGB device-resident. Only the compact residual candidate field is
     // generated/read back here, so AWB+CCM can consume deviceOutput_ without a ~150 MB roundtrip.
-    VkBufferMemoryBarrier outputBarrier{};
-    outputBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    // Mode 4 reads RGB plus the sparse weight in slot 4, then rewrites that record.
+    VkMemoryBarrier outputBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     outputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    outputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    outputBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    outputBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    outputBarrier.buffer = deviceOutput_.buffer;
-    outputBarrier.size = VK_WHOLE_SIZE;
+    outputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 1u, &outputBarrier, 0u, nullptr);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &outputBarrier, 0u, nullptr, 0u, nullptr);
+    push.padding1 = request.protectReconstruction && push.mode != 0u ? 1u : 0u;
     push.mode = 4u;
     push.residualStride = residualSampling.stride;
     push.residualColumns = residualSampling.columns;

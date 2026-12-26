@@ -6263,12 +6263,36 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             ? autoContext.noiseSigmaChroma : 0.0f;
     const float demosaicPhysicalNoisePressure = demosaicPhysicalNoiseContextAvailable
             ? autoContext.physicalNoisePressure : 0.0f;
-    const DemosaicNoiseContext demosaicNoiseContext{
+    DemosaicNoiseContext demosaicNoiseContext{
             demosaicPhysicalNoiseContextAvailable,
             demosaicPhysicalSigmaY,
             demosaicPhysicalSigmaChroma,
             demosaicPhysicalNoisePressure
     };
+    // A student posterior already owns the remaining noise and detail.
+    demosaicNoiseContext.protectReconstruction = !neuralPosteriorSeedApplied;
+    if (demosaicPhysicalNoiseContextAvailable && !neuralPosteriorSeedApplied) {
+        // Transport the calibrated S/O model through lens shading, local
+        // exposure and fusion. Use the existing covariance if gain is unknown.
+        const double fusion = std::max(0.f, meta.calibration.physicalFusionVarianceScale);
+        for (int ch=0; ch<4; ++ch) {
+            const int c = ch == 0 ? 0 : (ch == 3 ? 2 : 1);
+            const double fraction = c == 1 ? .5 : 1.;
+            double shot = 0;
+            double intercept = residualNoiseState.preDemosaic.covariance.at(c,c);
+            if (finalVisibleVarianceReady && rawVariance[ch] > 1.e-16) {
+                double gain2 = finalVisibleVarianceByChannel[ch] / rawVariance[ch];
+                double gain = std::sqrt(gain2) * spatialExposureNoiseScale;
+                shot = workingMeta.calibration.effectiveS[ch] * gain;
+                intercept = workingMeta.calibration.effectiveO[ch] * gain * gain +
+                        quantizationFloor(ch) * spatialExposureNoiseScale * spatialExposureNoiseScale;
+            }
+            if (std::isfinite(shot) && std::isfinite(intercept)) {
+                demosaicNoiseContext.shot[c] += float(fraction * fusion * std::max(0., shot));
+                demosaicNoiseContext.readVariance[c] += float(fraction * fusion * std::max(0., intercept));
+            }
+        }
+    }
     // Demosaic reconstruction precedes the common physical chroma owner at pre-AWB.
 
 
@@ -6328,6 +6352,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.noiseSigmaY = demosaicNoiseContext.sigmaY;
         request.noiseSigmaChroma = demosaicNoiseContext.sigmaChroma;
         request.noisePressure = demosaicNoiseContext.pressure;
+        request.protectReconstruction = demosaicNoiseContext.protectReconstruction;
+        request.shot = demosaicNoiseContext.shot;
+        request.readVariance = demosaicNoiseContext.readVariance;
         request.autoMalvarPrior = demosaicResolution.autoMalvarPrior;
         request.autoBncNeuralPrior = demosaicResolution.autoBncNeuralPrior;
         request.autoAmazePrior = demosaicResolution.autoAmazePrior;
@@ -6421,6 +6448,17 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     residualNoiseState.preDemosaic,
                     resolvedDemosaicNoiseModel(demosaicResolution.algorithm),
                     "POST_DEMOSAIC_RGB");
+    bncam::physical::ReconstructionField reconstructionWeights;
+    if (demosaicNoiseContext.protectReconstruction) {
+        if (vulkanDemosaicResident) {
+            reconstructionWeights.collect(vulkanDemosaic.residualCandidates);
+        } else {
+            reconstructionWeights.mean = {demosaicRunStats.sampledMalvar, demosaicRunStats.sampledAmaze,
+                    demosaicRunStats.sampledDirectionEnergy, demosaicRunStats.reconstructionSamples};
+        }
+        residualNoiseState.postDemosaic = bncam::physical::propagateProtected(
+                residualNoiseState.preDemosaic, residualNoiseState.postDemosaic, reconstructionWeights);
+    }
     residualNoiseState.demosaicPropagationMs = elapsedMs(demosaicPropagationStart);
     if (physicalNoiseStatisticsActive) {
         const auto measuredPostDemosaicStart = IspClock::now();

@@ -4,6 +4,92 @@
 #include <sstream>
 
 namespace bncam::physical {
+// Sparse statistics of the actual two missing-component kernels. The
+// fractional tile ID is exactly representable even at tile 191 (15 bits).
+struct ReconstructionWeights {
+    double malvar = 0, amaze = 0, energy = 0;
+    unsigned count = 0;
+    void observe(unsigned code) {
+        malvar += (code & 31u) / 31.;
+        amaze += ((code >> 5) & 31u) / 31.;
+        energy += .25 + ((code >> 10) & 15u) / 60.;
+        ++count;
+    }
+};
+
+struct ReconstructionField {
+    ReconstructionWeights mean{};
+    std::array<ReconstructionWeights,192> tiles{};
+    void collect(const std::vector<float>& data) {
+        for (size_t i=0; i+7<data.size(); i+=8) {
+            float key = data[i+4];
+            if (!(key >= 0 && key < 192)) continue;
+            unsigned tile = unsigned(key);
+            unsigned code = unsigned((key - tile) * 32768.f + .5f);
+            if (code >= 16384u) continue;
+            mean.observe(code);
+            tiles[tile].observe(code);
+        }
+    }
+};
+
+// Frozen-weight estimate for stationary independent input planes. Use tap
+// products at the SAME sensel for MHC: measured/corrected terms scale by q,
+// shared correction/correction terms by q^2. The directional interpolant
+// shares all positive taps. Only its zero-sum imbalance adds new energy.
+inline spectra2::Covariance3 protectedCovariance(double r, double g, double b,
+                                                 const ReconstructionWeights& weights) {
+    using namespace spectra2;
+    double n = std::max(1u, weights.count);
+    double a = std::clamp(weights.amaze/n, 0., 1.);
+    double q = std::clamp(weights.malvar / std::max(1.e-9, n-weights.amaze), 0., 1.);
+    // Half of missing components are axial pairs with constant energy 1/2.
+    double pair = std::clamp(2.*weights.energy/n - .5, .25, .5);
+    double e = .25 + (pair-.25)*(1.-q)*(1.-q);
+    double qq = q*q;
+    Covariance3 c = diagonalCovariance(
+            (.5+.25*e)*r + qq*(.24609375*g+.17578125*b),
+            (.5+.5*e)*g + qq*.078125*(r+b),
+            (.5+.25*e)*b + qq*(.24609375*g+.17578125*r));
+    c.at(0,1)=c.at(1,0)=q*(.125*r+.3125*g)+qq*.1171875*b;
+    c.at(1,2)=c.at(2,1)=q*(.125*b+.3125*g)+qq*.1171875*r;
+    c.at(0,2)=c.at(2,0)=q*.1875*(r+b)+qq*.2109375*g;
+    if (a > 0) {
+        // AMaZE's nonlinear guide has no fixed Jacobian. A convex covariance
+        // envelope bounds the shared-input blend (Jensen), without inventing
+        // independent frames or perfect correlation across colour planes.
+        auto proxy = multiply(demosaicNoiseTransferMatrix(DemosaicModel::AmazeInspired),
+                              diagonalCovariance(r,g,b));
+        for (int i=0;i<9;++i) c.values[i] += a*(proxy.values[i]-c.values[i]);
+    }
+    return c;
+}
+
+inline spectra2::NoiseState propagateProtected(const spectra2::NoiseState& input,
+        const spectra2::NoiseState& prior, const ReconstructionField& field) {
+    if (!field.mean.count || !(prior.confidence > 0)) return prior;
+    const auto& c = input.covariance;
+    for (int i=0;i<3;i++) for (int j=0;j<3;j++)
+        if (!std::isfinite(c.at(i,j)) || (i==j ? c.at(i,j)<0 : c.at(i,j)!=0)) return prior;
+    // Average covariances after evaluating the local kernel. Squaring a
+    // frame-wide weight would underestimate energy across dissimilar tiles.
+    spectra2::Covariance3 result{};
+    unsigned count = 0;
+    for (const auto& tile : field.tiles) {
+        if (!tile.count) continue;
+        auto local = protectedCovariance(c.at(0,0),c.at(1,1),c.at(2,2),tile);
+        for (int k=0;k<9;++k) result.values[k] += local.values[k]*tile.count;
+        count += tile.count;
+    }
+    if (count) {
+        for (auto& coefficient : result.values) coefficient /= count;
+    } else {
+        result = protectedCovariance(c.at(0,0),c.at(1,1),c.at(2,2),field.mean);
+    }
+    return spectra2::makeState("POST_DEMOSAIC_RGB","CFA_ADAPTIVE_SHARED_TAPS","APPROXIMATE",
+            prior.confidence,result);
+}
+
 // Diagnostic prediction only; never a filter input. Kernel energy roots are NOT a colour transform:
 // covariance requires products of coefficients at the SAME CFA sample.
 // Exact phase-averaged interior covariance for independent, locally stationary

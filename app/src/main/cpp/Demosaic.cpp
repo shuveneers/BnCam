@@ -1,4 +1,5 @@
 #include "Demosaic.h"
+#include "CfaReconstruction.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,55 @@ float sampleClamped(const cv::Mat& mosaic, int x, int y) {
     const int cx = std::clamp(x, 0, mosaic.cols - 1);
     const int cy = std::clamp(y, 0, mosaic.rows - 1);
     return mosaic.ptr<float>(cy)[cx];
+}
+
+// Accumulate sparse frozen-weight statistics in the existing worker loop.
+struct CfaWorker {
+    double m = 0, a = 0, energy = 0;
+    unsigned count = 0;
+    void publish(DemosaicRunStats* stats, std::mutex& mutex) const {
+        if (!stats || !count) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        stats->sampledMalvar += m;
+        stats->sampledAmaze += a;
+        stats->sampledDirectionEnergy += energy;
+        stats->reconstructionSamples += count;
+    }
+};
+
+cv::Vec3f protectStill(const cv::Mat& raw, int pattern, int x, int y, cv::Vec3f rgb,
+                       const DemosaicNoiseContext* noise, bool amaze, CfaWorker& samples) {
+    if (!noise || !noise->protectReconstruction || raw.cols < 2 || raw.rows < 2) return rgb;
+    using namespace bncam::cfa;
+    // Reflect without repeating the edge sensel, preserving Bayer parity.
+    auto at = [&](int dx, int dy) {
+        int sx = x + dx, sy = y + dy;
+        if (unsigned(sx) >= unsigned(raw.cols)) sx = cv::borderInterpolate(sx,raw.cols,cv::BORDER_REFLECT_101);
+        if (unsigned(sy) >= unsigned(raw.rows)) sy = cv::borderInterpolate(sy,raw.rows,cv::BORDER_REFLECT_101);
+        return raw.ptr<float>(sy)[sx];
+    };
+    CfaPatch p{at(0,0),at(-1,0),at(1,0),at(0,-1),at(0,1),at(-2,0),at(2,0),
+               at(0,-2),at(0,2),at(-1,-1),at(1,-1),at(-1,1),at(1,1)};
+    const int center = cfaColorAt(pattern, x, y);
+    const int first = center == 1 ? cfaColorAt(pattern, x ^ 1, y) : 1;
+    const int second = 3 - center - first;
+    const float v = noise->readVariance[center] + noise->shot[center] * std::max(0.f,p.c);
+    auto resolve = [&](int k, int kind) {
+        return cfaResolve(p,kind,rgb[k],rgb[k],amaze ? 0.f : 1.f,amaze ? 1.f : 0.f,
+                          v,noise->shot[k],noise->readVariance[k]);
+    };
+    const auto one = resolve(first, center == 1 ? 2 : 0);
+    const auto two = resolve(second, center == 1 ? 3 : 1);
+    if (!std::isfinite(one.value) || !std::isfinite(two.value)) return rgb;
+    rgb[first] = one.value;
+    rgb[second] = two.value;
+    if (x % 17 == 0 && y % 17 == 0) {
+        samples.m += one.malvar + two.malvar;
+        samples.a += one.amaze + two.amaze;
+        samples.energy += one.directionEnergy + two.directionEnergy;
+        samples.count += 2;
+    }
+    return rgb;
 }
 
 int reflectIndex(int value, int length) {
@@ -812,11 +862,15 @@ AmazeAxisGuide amazeAxisGuideAt(
     const float adaptivePos = amazeAdaptiveOneSidedGreen(center, nearPos, farPos, haPos);
 
     const float sigma = amazeNoiseSigmaY(noiseContext);
-    const float costNeg = std::max(1.0e-5f,
+    // A positive uncertainty floor prevents reciprocal weights from
+    // flipping directions on two nearly equal noisy gradients.
+    const float costFloor = noiseContext && noiseContext->protectReconstruction
+            ? 1.5f * sigma : 0.f;
+    const float costNeg = std::max(1.0e-5f + costFloor,
             std::abs(nearNeg - nearPos) + std::abs(center - farNeg) +
             0.5f * std::abs(nearNeg - sampleClamped(mosaic, x - 3 * dx, y - 3 * dy)) -
             1.10f * sigma);
-    const float costPos = std::max(1.0e-5f,
+    const float costPos = std::max(1.0e-5f + costFloor,
             std::abs(nearNeg - nearPos) + std::abs(center - farPos) +
             0.5f * std::abs(nearPos - sampleClamped(mosaic, x + 3 * dx, y + 3 * dy)) -
             1.10f * sigma);
@@ -830,7 +884,7 @@ AmazeAxisGuide amazeAxisGuideAt(
     const float adaptiveAuthority = 1.0f - demosaicSmoothstep(
             0.015f + 2.0f * sigma, 0.080f + 8.0f * sigma, texture);
     out.green = finiteSceneLinear(ha + 0.55f * adaptiveAuthority * (adaptive - ha));
-    out.cost = std::max(1.0e-5f,
+    out.cost = std::max(1.0e-5f + costFloor,
             std::abs(nearNeg - nearPos) + 0.65f * std::abs(curvature) +
             0.35f * std::abs(farNeg - farPos) - 0.90f * sigma);
     return out;
@@ -937,7 +991,7 @@ float amazeChromaWeight(
     const float risk = std::clamp(chromaRisk, 0.0f, 1.0f);
     const float gradient = std::max(0.0f,
             greenDelta + (0.30f + 0.25f * risk) * differenceDisagreement - sigma);
-    const float floor = std::max(1.5e-4f + 5.0e-4f * risk, 0.60f * sigma);
+    const float floor = std::max(1.5e-4f + 5.0e-4f * risk, (noiseContext && noiseContext->protectReconstruction ? 1.5f : 0.60f) * sigma);
     return 1.0f / std::max(1.0e-12f, (floor + gradient) * (floor + gradient));
 }
 
@@ -1053,8 +1107,13 @@ float amazeInterpolateDifferenceDiagonal(
     const float gSW = amazeGreenPlaneAt(green, x - 1, y + 1);
     const float gSE = amazeGreenPlaneAt(green, x + 1, y + 1);
     const float disagreement = std::abs(diagA - diagB);
-    const float wA = amazeChromaWeight(std::abs(gNW - gSE), disagreement, chromaRisk, noiseContext);
-    const float wB = amazeChromaWeight(std::abs(gNE - gSW), disagreement, chromaRisk, noiseContext);
+    float costA = std::abs(gNW - gSE), costB = std::abs(gNE - gSW);
+    if (noiseContext && noiseContext->protectReconstruction) {
+        costA += 0.5f * std::abs(d[0] - d[3]);
+        costB += 0.5f * std::abs(d[1] - d[2]);
+    }
+    const float wA = amazeChromaWeight(costA, disagreement, chromaRisk, noiseContext);
+    const float wB = amazeChromaWeight(costB, disagreement, chromaRisk, noiseContext);
     float difference = (wA * diagA + wB * diagB) / std::max(1.0e-8f, wA + wB);
 
     const float highA = (-d[4] + 9.0f * dNW + 9.0f * dSE - d[7]) * (1.0f / 16.0f);
@@ -1070,7 +1129,13 @@ float amazeInterpolateDifferenceDiagonal(
     float area = 0.0f;
     for (int i = 0; i < 4; ++i) area += 0.1875f * d[i] + 0.0625f * d[4 + i];
     difference += 0.72f * nyquist * (area - difference);
-    difference = amazeClampDifference(difference, d, 8, noiseContext);
+    if (noiseContext && noiseContext->protectReconstruction) {
+        difference = amazeClampDifference(difference, d, 4, noiseContext);
+        std::array<float,8> far{d[4],d[5],d[6],d[7]};
+        difference = amazeClampDifference(difference, far, 4, noiseContext);
+    } else {
+        difference = amazeClampDifference(difference, d, 8, noiseContext);
+    }
     return finiteSceneLinear(gCenter + difference);
 }
 
@@ -1761,10 +1826,9 @@ cv::Mat demosaicMalvar2004ToRgb32f(
 ) {
     const auto setupStart = DemosaicClock::now();
     if (normalizedBayer.empty() || normalizedBayer.type() != CV_32FC1) return {};
-    // Phase 5 / Delta 0045 identity contract: this route is pure deterministic
-    // Malvar-He-Cutler 2004. Shared adaptive context remains in the call ABI only.
+    // Compute the unmodified MHC reference first. Only the still pipeline
+    // opts into protection of the two interpolated components.
     (void)cfaEvidence;
-    (void)noiseContext;
     const int pattern = safeCfaPattern(effectiveCfaPattern);
 
     std::unique_lock<std::mutex> scratchLock(gMalvarScratchMutex);
@@ -1779,11 +1843,17 @@ cv::Mat demosaicMalvar2004ToRgb32f(
     const auto kernelStart = DemosaicClock::now();
     const int rows = normalizedBayer.rows;
     const int cols = normalizedBayer.cols;
+    std::mutex sampleMutex;
+    if (stats) {
+        stats->sampledMalvar = stats->sampledAmaze = stats->sampledDirectionEnergy = 0;
+        stats->reconstructionSamples = 0;
+    }
     cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
+        CfaWorker samples;
         for (int y = range.start; y < range.end; ++y) {
             cv::Vec3f* out = rgb.ptr<cv::Vec3f>(y);
             const float* rowCurr = normalizedBayer.ptr<float>(y);
-            const bool isBorderRow = (y < 2 || y >= rows - 2);
+            const bool isBorderRow = (cols < 4 || y < 2 || y >= rows - 2);
 
             if (!isBorderRow) {
                 const float* rowPrev2 = normalizedBayer.ptr<float>(y - 2);
@@ -1810,7 +1880,9 @@ cv::Mat demosaicMalvar2004ToRgb32f(
                         r = horizontalRed ? chromaAtGreenHorizontal(normalizedBayer, x, y) : chromaAtGreenVertical(normalizedBayer, x, y);
                         b = horizontalRed ? chromaAtGreenVertical(normalizedBayer, x, y) : chromaAtGreenHorizontal(normalizedBayer, x, y);
                     }
-                    out[x] = cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b));
+                    out[x] = protectStill(normalizedBayer, pattern, x, y,
+                            cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b)),
+                            noiseContext, false, samples);
                 }
 
                 // Fast interior loop (99.8% of image pixels)
@@ -1843,11 +1915,9 @@ cv::Mat demosaicMalvar2004ToRgb32f(
                         b = horizontalRed ? chromaV : chromaH;
                     }
 
-                    out[x] = cv::Vec3f(
-                            finiteSceneLinear(r),
-                            finiteSceneLinear(g),
-                            finiteSceneLinear(b)
-                    );
+                    out[x] = protectStill(normalizedBayer, pattern, x, y,
+                            cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b)),
+                            noiseContext, false, samples);
                 }
 
                 // Boundary columns (x=cols-2, x=cols-1)
@@ -1869,7 +1939,9 @@ cv::Mat demosaicMalvar2004ToRgb32f(
                         r = horizontalRed ? chromaAtGreenHorizontal(normalizedBayer, x, y) : chromaAtGreenVertical(normalizedBayer, x, y);
                         b = horizontalRed ? chromaAtGreenVertical(normalizedBayer, x, y) : chromaAtGreenHorizontal(normalizedBayer, x, y);
                     }
-                    out[x] = cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b));
+                    out[x] = protectStill(normalizedBayer, pattern, x, y,
+                            cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b)),
+                            noiseContext, false, samples);
                 }
             } else {
                 // Boundary rows (y < 2 or y >= rows - 2)
@@ -1891,10 +1963,13 @@ cv::Mat demosaicMalvar2004ToRgb32f(
                         r = horizontalRed ? chromaAtGreenHorizontal(normalizedBayer, x, y) : chromaAtGreenVertical(normalizedBayer, x, y);
                         b = horizontalRed ? chromaAtGreenVertical(normalizedBayer, x, y) : chromaAtGreenHorizontal(normalizedBayer, x, y);
                     }
-                    out[x] = cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b));
+                    out[x] = protectStill(normalizedBayer, pattern, x, y,
+                            cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b)),
+                            noiseContext, false, samples);
                 }
             }
         }
+        samples.publish(stats, sampleMutex);
     });
     if (stats != nullptr) {
         stats->kernelMs = elapsedDemosaicMs(kernelStart);
@@ -2050,7 +2125,13 @@ cv::Mat demosaicAmazeInspiredToRgb32f(
     const float redChromaRisk = amazeNoiseAwareChromaRisk(cfaEvidence, 0);
     const float blueChromaRisk = amazeNoiseAwareChromaRisk(cfaEvidence, 2);
     const auto reconstructStart = DemosaicClock::now();
+    std::mutex sampleMutex;
+    if (stats) {
+        stats->sampledMalvar = stats->sampledAmaze = stats->sampledDirectionEnergy = 0;
+        stats->reconstructionSamples = 0;
+    }
     cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
+        CfaWorker samples;
         for (int y = range.start; y < range.end; ++y) {
             cv::Vec3f* out = rgb.ptr<cv::Vec3f>(y);
             const float* raw = normalizedBayer.ptr<float>(y);
@@ -2078,9 +2159,12 @@ cv::Mat demosaicAmazeInspiredToRgb32f(
                             normalizedBayer, green, guide, pattern, x, y, 2,
                             !horizontalRed, blueChromaRisk, noiseContext);
                 }
-                out[x] = cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b));
+                out[x] = protectStill(normalizedBayer, pattern, x, y,
+                        cv::Vec3f(finiteSceneLinear(r), finiteSceneLinear(g), finiteSceneLinear(b)),
+                        noiseContext, true, samples);
             }
         }
+        samples.publish(stats, sampleMutex);
     });
     const float reconstructMs = elapsedDemosaicMs(reconstructStart);
 

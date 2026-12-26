@@ -56,9 +56,8 @@ struct SpectraResidentDemosaicRequest {
     float noiseSigmaChroma = 0.0f;
     float noisePressure = 0.0f;
 
-    // Phase 6: topology-gated post-demosaic opponent cleanup. This is not generic NR: it
-    // may only shrink physically significant isolated/zipper/overshoot chroma residuals.
-    // Green/luma reconstruction is never mutated and the route is disabled without physical sigma.
+    bool protectReconstruction = false;
+    std::array<float, 3> shot{}, readVariance{};
 
     // Delta 0048: scene-level soft priors. AUTO_HYBRID combines them with local
     // structure/Nyquist/chroma/noise evidence; they are never hard route selectors.

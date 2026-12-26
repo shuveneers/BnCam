@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 
 #include <opencv2/core.hpp>
@@ -122,9 +123,15 @@ struct DemosaicNoiseContext {
     float sigmaY = 0.0f;
     float sigmaChroma = 0.0f;
     float pressure = 0.0f;
+    // Opt in only at the conventional still-image entry point. Reference
+    // kernels, preview and neural outputs retain their existing contracts.
+    bool protectReconstruction = false;
+    std::array<float, 3> shot{}, readVariance{};
 };
 
 struct DemosaicRunStats {
+    double sampledMalvar = 0, sampledAmaze = 0, sampledDirectionEnergy = 0;
+    unsigned reconstructionSamples = 0;
     float setupMs = 0.0f;
     float kernelMs = 0.0f;
     float finalizeMs = 0.0f;
@@ -171,8 +178,8 @@ cv::Mat demosaicBilinearToRgb32f(
         int effectiveCfaPattern,
         DemosaicRunStats* stats = nullptr
 );
-// Pure Malvar-He-Cutler 2004. Adaptive evidence/noise arguments are retained only for
-// common call-site compatibility and must not influence this route's output.
+// Exact Malvar-He-Cutler reference unless the production still context
+// explicitly enables protection of interpolated components.
 cv::Mat demosaicMalvar2004ToRgb32f(
         const cv::Mat& normalizedBayer,
         int effectiveCfaPattern,

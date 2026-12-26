@@ -7,7 +7,7 @@ layout(std430, binding = 0) readonly buffer InputMosaic { float inputMosaic[]; }
 layout(std430, binding = 1) buffer DemosaicRgb { float outputRgb[]; };
 layout(std430, binding = 2) buffer ColorRgb { float colorRgb[]; };
 layout(std430, binding = 3) writeonly buffer ColorStats { float colorStats[]; };
-layout(std430, binding = 4) writeonly buffer ResidualCandidates { float residualCandidates[]; };
+layout(std430, binding = 4) buffer ResidualCandidates { float residualCandidates[]; };
 // Reused compact storage: x = physical spatial sigma ratio; yzw reserved.
 layout(std430, binding = 5) readonly buffer CloudCorrectionMap { vec4 cloudCorrectionMap[]; };
 // Phase 9 compact counters. Per-pixel clipping/gamut evidence stays resident on GPU.
@@ -169,22 +169,19 @@ vec3 bilinearAt(int x, int y) {
 
 
 // Pure deterministic Malvar-He-Cutler 2004. No CFA-evidence/noise authority in this route.
-vec3 malvarAt(int x, int y) {
+#include "../../CfaReconstruction.h"
+
+vec3 malvarAt(int x, int y, CfaPatch p) {
     const float scale = 0.125;
     uint color = cfaColorAt(pc.cfaPattern, x, y);
-    float c = sampleClamped(x, y);
-    float axial1 = sampleClamped(x - 1, y) + sampleClamped(x + 1, y) +
-                   sampleClamped(x, y - 1) + sampleClamped(x, y + 1);
-    float axial2 = sampleClamped(x - 2, y) + sampleClamped(x + 2, y) +
-                   sampleClamped(x, y - 2) + sampleClamped(x, y + 2);
-    float diagonals = sampleClamped(x - 1, y - 1) + sampleClamped(x + 1, y - 1) +
-                      sampleClamped(x - 1, y + 1) + sampleClamped(x + 1, y + 1);
+    float c = p.c;
+    float axial1 = p.l + p.r + p.u + p.d;
+    float axial2 = p.ll + p.rr + p.uu + p.dd;
+    float diagonals = p.nw + p.ne + p.sw + p.se;
     float greenRB = (4.0 * c + 2.0 * axial1 - axial2) * scale;
     float oppositeRB = (6.0 * c + 2.0 * diagonals - 1.5 * axial2) * scale;
-    float horizontal1 = sampleClamped(x - 1, y) + sampleClamped(x + 1, y);
-    float horizontal2 = sampleClamped(x - 2, y) + sampleClamped(x + 2, y);
-    float vertical1 = sampleClamped(x, y - 1) + sampleClamped(x, y + 1);
-    float vertical2 = sampleClamped(x, y - 2) + sampleClamped(x, y + 2);
+    float horizontal1 = p.l + p.r, horizontal2 = p.ll + p.rr;
+    float vertical1 = p.u + p.d, vertical2 = p.uu + p.dd;
     float chromaH = (5.0 * c + 4.0 * horizontal1 - horizontal2 - diagonals + 0.5 * vertical2) * scale;
     float chromaV = (5.0 * c + 4.0 * vertical1 - vertical2 - diagonals + 0.5 * horizontal2) * scale;
 
@@ -202,21 +199,54 @@ vec3 malvarAt(int x, int y) {
     return vec3(finiteLinear(r), finiteLinear(g), finiteLinear(b));
 }
 
+CfaPatch cfaPatchAt(int x, int y, bool mirror) {
+    int w = int(pc.frameWidth), h = int(pc.frameHeight);
+    // MHC uses the reference clamped border. Only support needs reflect-101.
+    int l = mirror ? abs(x-1) : x-1, u = mirror ? abs(y-1) : y-1;
+    int ll = mirror ? abs(x-2) : x-2, uu = mirror ? abs(y-2) : y-2;
+    int r = mirror && x+1 >= w ? w-2 : x+1, d = mirror && y+1 >= h ? h-2 : y+1;
+    int rr = mirror && x+2 >= w ? abs(2*w-4-x) : x+2;
+    int dd = mirror && y+2 >= h ? abs(2*h-4-y) : y+2;
+    return CfaPatch(sampleClamped(x,y),sampleClamped(l,y),sampleClamped(r,y),
+            sampleClamped(x,u),sampleClamped(x,d),sampleClamped(ll,y),sampleClamped(rr,y),
+            sampleClamped(x,uu),sampleClamped(x,dd),sampleClamped(l,u),sampleClamped(r,u),
+            sampleClamped(l,d),sampleClamped(r,d));
+}
 
+void recordCfaWeights(int x, int y, vec3 weights) {
+    if (pc.mode == 12u || pc.residualStride == 0u || x < 1 || y < 1) return;
+    uvec2 p = uvec2(x-1,y-1);
+    // When the observation stride is even, stagger only the weight sample
+    // by one pixel to avoid aliasing the entire field to one Bayer phase.
+    uint stride = pc.residualStride;
+    uvec2 q = stride == 1u ? max(p,uvec2(1))-1u : p / stride;
+    uvec2 shift = (stride & 1u) == 0u ? q & 1u : uvec2(0);
+    if (any(notEqual(p + shift, q*stride + 1u)) ||
+        q.x >= pc.residualColumns || q.y >= pc.residualRows) return;
+    uvec3 code = uvec3(round(clamp(vec3(weights.xy,4.0*weights.z-1.0),0.0,1.0)*vec3(31,31,15)));
+    uint packed = code.x | (code.y << 5u) | (code.z << 10u);
+    residualCandidates[8u*(q.y*pc.residualColumns+q.x)+4u] = float(packed) / 32768.0;
+}
 
-
-
-// Delta 26: only RCD missing-chroma interpolation consumes the Delta-25 CFA evidence.
-// Green reconstruction remains identical to Delta 25.
-
-
-
-
-
-
-
-// Phase 4: retired Neural JDD pixel mutation code removed.
-// Legacy mode 2, if ever received, is coerced to the non-denoising Malvar reconstruction path.
+vec3 protectedRgb(int x, int y, CfaPatch p, vec3 m, vec3 a, float pm, float pa) {
+    if (pc.padding0 < 0.5 || pc.frameWidth < 2u || pc.frameHeight < 2u) return pm*m + pa*a;
+    if (x < 2 || y < 2 || x+2 >= int(pc.frameWidth) || y+2 >= int(pc.frameHeight))
+        p = cfaPatchAt(x,y,true);
+    uint center = cfaColorAt(pc.cfaPattern,x,y);
+    uint k = center == 1u ? cfaColorAt(pc.cfaPattern,x^1,y) : 1u;
+    uint j = 3u-center-k;
+    vec3 shot = vec3(pc.ccm3,pc.ccm4,pc.ccm5);
+    vec3 intercept = vec3(pc.ccm6,pc.ccm7,pc.ccm8);
+    float v = intercept[center] + shot[center]*max(0.0,p.c);
+    CfaResult one = cfaResolve(p,center == 1u ? 2 : 0,m[k],a[k],pm,pa,v,shot[k],intercept[k]);
+    CfaResult two = cfaResolve(p,center == 1u ? 3 : 1,m[j],a[j],pm,pa,v,shot[j],intercept[j]);
+    recordCfaWeights(x,y,0.5*vec3(one.malvar+two.malvar,one.amaze+two.amaze,
+                                  one.directionEnergy+two.directionEnergy));
+    vec3 rgb = vec3(finiteLinear(p.c));
+    rgb[k] = finiteLinear(one.value);
+    rgb[j] = finiteLinear(two.value);
+    return rgb;
+}
 
 float amazeSigmaY() { return demosaicNoiseSigmaY(); }
 float amazeSigmaChroma() { return demosaicNoiseSigmaChroma(); }
@@ -266,9 +296,10 @@ vec2 amazeAxisGuide(int x, int y, bool horizontal) {
     float an = amazeAdaptiveOneSided(center, n, fn, han);
     float ap = amazeAdaptiveOneSided(center, p, fp, hap);
     float sigma = amazeSigmaY();
-    float costN = max(1.0e-5, abs(n - p) + abs(center - fn) +
+    float costFloor = 1.0e-5 + pc.padding0 * 1.5 * sigma;
+    float costN = max(costFloor, abs(n - p) + abs(center - fn) +
                       0.5 * abs(n - sampleClamped(x - 3 * dx, y - 3 * dy)) - 1.10 * sigma);
-    float costP = max(1.0e-5, abs(n - p) + abs(center - fp) +
+    float costP = max(costFloor, abs(n - p) + abs(center - fp) +
                       0.5 * abs(p - sampleClamped(x + 3 * dx, y + 3 * dy)) - 1.10 * sigma);
     float wn = 1.0 / (costN * costN + 1.0e-10);
     float wp = 1.0 / (costP * costP + 1.0e-10);
@@ -278,7 +309,7 @@ vec2 amazeAxisGuide(int x, int y, bool horizontal) {
                     max(1.0e-6, (0.080 + 8.0 * sigma) - (0.015 + 2.0 * sigma)), 0.0, 1.0);
     float adaptiveAuthority = 1.0 - t * t * (3.0 - 2.0 * t);
     float g = finiteLinear(ha + 0.55 * adaptiveAuthority * (adaptive - ha));
-    float cost = max(1.0e-5, abs(n - p) + 0.65 * abs(curvature) +
+    float cost = max(costFloor, abs(n - p) + 0.65 * abs(curvature) +
                      0.35 * abs(fn - fp) - 0.90 * sigma);
     return vec2(g, cost);
 }
@@ -385,7 +416,7 @@ bool amazeDifferenceAt(int x, int y, uint channel, out float difference) {
 float amazeChromaWeight(float greenDelta, float disagreement, float risk) {
     float sigma = amazeSigmaChroma();
     float gradient = max(0.0, greenDelta + (0.30 + 0.25 * risk) * disagreement - sigma);
-    float floorValue = max(1.5e-4 + 5.0e-4 * risk, 0.60 * sigma);
+    float floorValue = max(1.5e-4 + 5.0e-4 * risk, mix(0.60,1.5,pc.padding0) * sigma);
     float v = floorValue + gradient;
     return 1.0 / max(1.0e-12, v * v);
 }
@@ -449,8 +480,8 @@ float amazeDiagonalDifference(int x, int y, uint channel) {
     float gNW=amazeGuideGreen(x-1,y-1),gNE=amazeGuideGreen(x+1,y-1);
     float gSW=amazeGuideGreen(x-1,y+1),gSE=amazeGuideGreen(x+1,y+1);
     float risk=amazeChromaRisk(channel); float disagreement=abs(diagA-diagB);
-    float wA=amazeChromaWeight(abs(gNW-gSE),disagreement,risk);
-    float wB=amazeChromaWeight(abs(gNE-gSW),disagreement,risk);
+    float wA=amazeChromaWeight(abs(gNW-gSE)+pc.padding0*0.5*abs(dNW-dSE),disagreement,risk);
+    float wB=amazeChromaWeight(abs(gNE-gSW)+pc.padding0*0.5*abs(dNE-dSW),disagreement,risk);
     float d=(wA*diagA+wB*diagB)/max(1.0e-8,wA+wB);
     float highA=(-fNW+9.0*dNW+9.0*dSE-fSE)*(1.0/16.0);
     float highB=(-fNE+9.0*dNE+9.0*dSW-fSW)*(1.0/16.0);
@@ -495,7 +526,7 @@ float autoHybridSecondLargest(vec3 v) {
     return v.r + v.g + v.b - hi - lo;
 }
 
-vec3 autoHybridAt(int x, int y) {
+vec2 autoHybridWeights(int x, int y, vec3 malvarRgb, vec3 amazeRgb) {
     vec3 prior3 = autoHybridGlobalPrior();
     float priorMalvar = max(0.0, prior3.r);
     float priorAmaze = max(0.0, prior3.b);
@@ -521,8 +552,8 @@ vec3 autoHybridAt(int x, int y) {
                                   0.10 * lowSignal + 0.08 * (1.0 - structure));
     float amaze = priorAmaze * (0.74 + 0.58 * structure + 0.72 * nyquist -
                                 0.42 * noise - 0.18 * chromaRisk - 0.08 * lowSignal);
-    malvar = max(malvar, 0.015);
-    amaze = max(amaze, 0.015);
+    malvar = max(malvar, 0.0);
+    amaze = max(amaze, 0.0);
     float weightSum = max(1.0e-6, malvar + amaze);
     malvar /= weightSum;
     amaze /= weightSum;
@@ -531,15 +562,10 @@ vec3 autoHybridAt(int x, int y) {
     float nearTie = 1.0 - smoothstep(0.045, 0.16, abs(malvar - amaze));
     malvar = mix(malvar, priorMalvar, 0.35 * nearTie);
     amaze = mix(amaze, priorAmaze, 0.35 * nearTie);
-    malvar = max(malvar, 0.035 * priorMalvar);
-    amaze = max(amaze, 0.035 * priorAmaze);
     weightSum = max(1.0e-6, malvar + amaze);
     malvar /= weightSum;
     amaze /= weightSum;
 
-    vec3 malvarRgb = malvarAt(x, y);
-    vec3 amazeRgb = amazeReconstructAt(x, y);
-    vec3 value = malvar * malvarRgb + amaze * amazeRgb;
     // Explicit diagnostic pass after reconstruction. Ordinary mode 8 never writes this field.
     if (pc.mode == 12u) {
         uint pixel = uint(y) * pc.frameWidth + uint(x);
@@ -561,7 +587,7 @@ vec3 autoHybridAt(int x, int y) {
         residualCandidates[i+18u] = float(x);
         residualCandidates[i+19u] = float(y);
     }
-    return vec3(finiteLinear(value.r), finiteLinear(value.g), finiteLinear(value.b));
+    return vec2(malvar, amaze);
 }
 
 
@@ -740,6 +766,8 @@ void writeResidualCandidate(uvec2 sampleGid, bool postColourDomain) {
     residualCandidates[base + 1u] = 0.0;
     residualCandidates[base + 2u] = 0.0;
     residualCandidates[base + 3u] = 0.0;
+    // Fraction < 0.5 preserves both integer truncation and nearest-tile decoding.
+    float kernel = !postColourDomain && pc.padding4 != 0u ? residualCandidates[base + 4u] : 0.0;
     residualCandidates[base + 4u] = 0.0;
     residualCandidates[base + 5u] = 0.0;
     residualCandidates[base + 6u] = 0.0;
@@ -748,6 +776,12 @@ void writeResidualCandidate(uvec2 sampleGid, bool postColourDomain) {
     int x = 2 + int(sampleGid.x * pc.residualStride);
     int y = 2 + int(sampleGid.y * pc.residualStride);
     if (x >= int(pc.frameWidth) - 2 || y >= int(pc.frameHeight) - 2) return;
+
+    uint tileX = min(15u, uint(x) * 16u / max(1u, pc.frameWidth));
+    uint tileY = min(11u, uint(y) * 12u / max(1u, pc.frameHeight));
+    // Keep dark and bright kernels even when the residual estimator rejects
+    // the observation. Slot 5 independently indicates residual validity.
+    residualCandidates[base + 4u] = float(tileY * 16u + tileX) + kernel;
 
     // Mode 4 is the immutable post-demosaic observation and MUST read outputRgb.
     // Mode 11 is the post-AWB/CCM observation and reads colorRgb. AMaZE/AUTO_HYBRID
@@ -774,14 +808,10 @@ void writeResidualCandidate(uvec2 sampleGid, bool postColourDomain) {
     vec3 maxDelta = max(max(abs(center - left), abs(center - right)),
                         max(abs(center - up), abs(center - down)));
     float structure = max(maxDelta.x, 0.45 * max(maxDelta.y, maxDelta.z));
-    uint tileX = min(15u, uint(x) * 16u / max(1u, pc.frameWidth));
-    uint tileY = min(11u, uint(y) * 12u / max(1u, pc.frameHeight));
-
     residualCandidates[base + 0u] = hp.x;
     residualCandidates[base + 1u] = hp.y;
     residualCandidates[base + 2u] = hp.z;
     residualCandidates[base + 3u] = structure;
-    residualCandidates[base + 4u] = float(tileY * 16u + tileX);
     // Keep the compact record at eight floats: invalid records remain 0.0, while valid
     // records encode 1.0 + center linear luma in slot 5 (range [1,2]).
     residualCandidates[base + 5u] = 1.0 + clamp(center.x, 0.0, 1.0);
@@ -827,49 +857,27 @@ void main() {
     bool inside = gid.x < pc.frameWidth && gid.y < pc.frameHeight;
     uint localIndex = gl_LocalInvocationIndex;
 
-    if (pc.mode == 5u) {
-        if (!inside) return;
-        amazeGuidePass(int(gid.x), int(gid.y));
+    if (pc.mode == 5u || pc.mode == 7u) {
+        if (inside) amazeGuidePass(int(gid.x), int(gid.y));
         return;
     }
-
-    if (pc.mode == 6u) {
+    if (pc.mode < 3u || pc.mode == 6u || pc.mode == 8u || pc.mode == 12u) {
         if (!inside) return;
-        vec3 rgb = amazeReconstructAt(int(gid.x), int(gid.y));
-        uint index = (gid.y * pc.frameWidth + gid.x) * 3u;
-        outputRgb[index + 0u] = rgb.r;
-        outputRgb[index + 1u] = rgb.g;
-        outputRgb[index + 2u] = rgb.b;
-        return;
-    }
-
-    if (pc.mode == 7u) {
-        if (!inside) return;
-        amazeGuidePass(int(gid.x), int(gid.y));
-        return;
-    }
-
-    if (pc.mode == 12u) {
-        if (!inside) return;
-        autoHybridAt(int(gid.x), int(gid.y));
-        return;
-    }
-
-    if (pc.mode == 8u) {
-        if (!inside) return;
-        vec3 rgb = autoHybridAt(int(gid.x), int(gid.y));
-        uint index = (gid.y * pc.frameWidth + gid.x) * 3u;
-        outputRgb[index + 0u] = rgb.r;
-        outputRgb[index + 1u] = rgb.g;
-        outputRgb[index + 2u] = rgb.b;
-        return;
-    }
-
-    if (pc.mode < 3u) {
-        if (!inside) return;
-        int x = int(gid.x);
-        int y = int(gid.y);
-        vec3 rgb = pc.mode == 0u ? bilinearAt(x, y) : malvarAt(x, y);
+        int x = int(gid.x), y = int(gid.y);
+        vec3 rgb;
+        if (pc.mode == 0u) {
+            rgb = bilinearAt(x,y);
+        } else {
+            // One copy of the protection kernel after route selection.
+            vec3 m = vec3(0.0), a = vec3(0.0);
+            CfaPatch patchData = cfaPatchAt(x,y,false);
+            if (pc.mode != 6u) m = malvarAt(x,y,patchData);
+            if (pc.mode >= 6u) a = amazeReconstructAt(x,y);
+            vec2 prior = pc.mode == 6u ? vec2(0,1) : vec2(1,0);
+            if (pc.mode >= 8u) prior = autoHybridWeights(x,y,m,a);
+            if (pc.mode == 12u) return;
+            rgb = protectedRgb(x,y,patchData,m,a,prior.x,prior.y);
+        }
         uint index = (gid.y * pc.frameWidth + gid.x) * 3u;
         outputRgb[index + 0u] = rgb.r;
         outputRgb[index + 1u] = rgb.g;
