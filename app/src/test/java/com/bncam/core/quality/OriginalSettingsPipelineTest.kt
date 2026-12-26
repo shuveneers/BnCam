@@ -76,7 +76,7 @@ class OriginalSettingsPipelineTest {
         assertFalse(core.contains("applyProfileTonalRanges("))
         assertFalse(core.contains("GTM_SCENE_PLACEMENT"))
         assertFalse(shader.contains("applyAgXTonemap"))
-        val mapper = shader.indexOf("softHighlightTone(rgb)")
+        val mapper = shader.indexOf("rawDisplayTone(rgb,pc.highlightReserve)")
         assertTrue(mapper > 0 && shader.indexOf("applyProfileColor(", mapper) > mapper)
         assertFalse(catalog.byKey.keys.any { it.startsWith("tone_") || it.startsWith("curve_") })
     }

@@ -20,7 +20,7 @@ foreach(header IN ITEMS PhysicalNoiseAuthority.h PhysicalChromaDenoise.h Physica
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/baseline_8aee2d2/${header}" "${reference}")
 endforeach()
 foreach(test IN ITEMS AdaptiveNoiseAuthorityTest PhysicalNoisePropagationTest PhysicalNoisePixelIdentityTest
-        PhysicalChromaDenoiseTest PhysicalLumaDenoiseTest PhysicalNoiseNativeContractTest
+        PhysicalChromaDenoiseTest PhysicalLumaDenoiseTest ResidualDetailTest PhysicalNoiseNativeContractTest
         RawCfaLevelMappingTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../main/cpp")

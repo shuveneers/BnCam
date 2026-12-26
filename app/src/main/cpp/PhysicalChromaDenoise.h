@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 
+#include "vulkan/shaders/ResidualDetail.glsl"
 namespace bncam::chroma {
 #if defined(BNCAM_ENABLE_GPU_BENCHMARKS) && BNCAM_ENABLE_GPU_BENCHMARKS
 // Process/thread-local test harness only; absent from release builds and profiles.
@@ -186,23 +187,18 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true)
     }
     float gap=std::sqrt((a-d)*(a-d)+4*b*b);
     float lo=std::max(0.f,.5f*(a+d-gap)),hi=.5f*(a+d+gap);
-    // Unit variance in whitened coordinates is noise. >=16 is coherent,
-    // >=4-sigma colour structure and is left exactly unchanged.
-    auto shrink=[](float eigen){return eigen>=16.f?0.f:std::min(1.f,1.f/std::max(1.f,eigen));};
-    float sl=shrink(lo),sh=shrink(hi),dr=sl*mr,db=sl*mb;
+    float sl=residual::eigenRemoval(lo),sh=residual::eigenRemoval(hi),dr=sl*mr,db=sl*mb;
     if(gap>1e-5f){float k=(sh-sl)/gap;dr+=k*((a-lo)*mr+b*mb);db+=k*(b*mr+(d-lo)*mb);}
-    float v=.5f*(m.rg+m.bg)*s;
-    float authority=std::min(.90f,v/(v+.01f*p[0]*p[0]));
+    float trust=1.f;
+    float conditional=sb*sb*tail*tail;
+    float authority=residual::chromaBudget(sr*sr,p[0],hi,mr,trust);
+    float blue=residual::chromaBudget(conditional,p[0],hi,mb,trust);
+    float redFactor=1.f,blueFactor=1.f;
     if(m.protectCoherentDetail && interior) {
         auto protection=coherentDetail(patch,patchVariance,patchY);
-        dr*=1-protection[0];db*=1-protection[1];
+        redFactor=1-protection[0];blueFactor=1-protection[1];
+        dr*=redFactor;db*=blueFactor;
     }
-    if(authority<1e-6f)return {in};
-    // Only the conditional BG innovation is independent of RG. Its variance
-    // already includes WB, matrix and spatial gain. Fade out at colour edges.
-    float conditional=sb*sb*tail*tail;
-    float excess=std::max(0.f,conditional-sr*sr)/(conditional+sr*sr);
-    float blue=authority+(.95f-authority)*excess*sh*sh;
     float cr=p[1]+authority*sr*dr,cb=p[2]+sb*(authority*rho*dr+blue*tail*db);
     Pixel delta=rgb({0,cr-p[1],cb-p[2]});
     if(m.colorDomain)delta=transformPixel(m.inverse,delta);

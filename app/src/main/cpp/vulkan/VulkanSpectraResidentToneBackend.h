@@ -1,5 +1,6 @@
 #include "../PhotographicProfile.h"
 #pragma once
+#include "shaders/DisplayResidual.glsl"
 
 #include "VulkanVmaIntegration.h"
 
@@ -163,6 +164,7 @@ struct SpectraResidentToneRequest {
     float perceptualDetailModelConfidence = 0.0f;
     bool isRawBayer = true;
     bncam::photo::Plan photographic{};
+    bncam::display::Table displayNoise{};
     float profileColorSaturation = 0.0f;
     float profileColorContrast = 0.0f;
     // Two floats per LUT entry: curvedLuma, safeMidtoneGate. Exactly 4096 entries.

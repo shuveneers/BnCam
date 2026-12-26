@@ -151,7 +151,7 @@ inline CalibrationComparison comparePredictionToObservation(
     const bool exactStageMatch = observed.stage == predicted.stage;
     const bool recognizedStageBoundary =
             predicted.stage == "POST_COLOUR_MATRIX_RGB" &&
-            observed.stage == "POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP";
+            observed.stage == "POST_COLOUR_MATRIX_SIGNED_RGB";
     const bool comparableStage = exactStageMatch || recognizedStageBoundary;
     comparison.ready = observationReady && predictionReady && enoughSupport &&
             comparableStage && predicted.confidence > 0.0 &&

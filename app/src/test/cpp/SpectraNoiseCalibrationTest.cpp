@@ -90,7 +90,7 @@ void explicitStageBoundaryRemainsObservationOnly() {
             bncam::spectra2::diagonalCovariance(0.001, 0.001, 0.001)
     );
     auto observation = readyObservation();
-    observation.stage = "POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP";
+    observation.stage = "POST_COLOUR_MATRIX_SIGNED_RGB";
     const auto comparison = bncam::spectra2::comparePredictionToObservation(
             predicted,
             observation

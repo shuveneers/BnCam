@@ -33,9 +33,7 @@ mat3 physicalChromaTransform() {
                 vec3(pc.ccm1,pc.ccm4,pc.ccm7)*pc.wbG,
                 vec3(pc.ccm2,pc.ccm5,pc.ccm8)*pc.wbB);
 }
-float physicalChromaShrink(float eigen) {
-    return eigen>=16.0?0.0:min(1.0,1.0/max(1.0,eigen));
-}
+#include "ResidualDetail.glsl"
 // Specialize away every extra register/read on existing non-detail routes.
 layout(constant_id=0) const bool bncamCoherentDetail=false;
 // CPU oracle: coherentDetail in PhysicalChromaDenoise.h. Reread the immutable
@@ -125,16 +123,15 @@ vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
     }
     float gap=sqrt((a-d)*(a-d)+4.0*b*b);
     float lo=max(0.0,0.5*(a+d-gap)),hi=0.5*(a+d+gap);
-    float sl=physicalChromaShrink(lo),sh=physicalChromaShrink(hi);
+    float sl=eigenRemoval(lo),sh=eigenRemoval(hi);
     vec2 delta=sl*mean;
     if(gap>1e-5)delta+=(sh-sl)/gap*vec2((a-lo)*mean.x+b*mean.y,b*mean.x+(d-lo)*mean.y);
-    float v=0.5*(m.y+m.z)*s;
-    float strength=min(0.90,v/(v+0.01*p.x*p.x));
-    if(protect)delta*=vec2(1)-physicalChromaCoherence(xy,transform,p,m,s,sr,sb,rho,tail);
-    if(strength<1e-6)return inputRgb;
     float conditional=sb*sb*tail*tail;
-    float excess=max(0.0,conditional-sr*sr)/(conditional+sr*sr);
-    float blue=strength+(.95-strength)*excess*sh*sh;
+    float strength=chromaBudget(sr*sr,p.x,hi,mean.x,1.0);
+    float blue=chromaBudget(conditional,p.x,hi,mean.y,1.0);
+    vec2 factors=vec2(1);
+    if(protect)factors-=physicalChromaCoherence(xy,transform,p,m,s,sr,sb,rho,tail);
+    delta*=factors;
     vec2 chromaDelta=vec2(strength*sr*delta.x,sb*(strength*rho*delta.x+blue*tail*delta.y));
     float gd=-0.2126*chromaDelta.x-0.0722*chromaDelta.y;
     vec3 correction=vec3(gd+chromaDelta.x,gd,gd+chromaDelta.y);

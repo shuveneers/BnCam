@@ -511,6 +511,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/spectra_tone_resident.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/DisplayResidual.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawShoulder.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawBaselineColor.glsl"
@@ -549,6 +550,7 @@ if(BNCAM_GLSLC)
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/highlight_reconstruction.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/physical_luma_denoise.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/luma_reconstruction.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/ResidualDetail.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
     )

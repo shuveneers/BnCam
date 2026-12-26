@@ -688,6 +688,7 @@ vec3 applyToneLookLut(vec3 rgb) {
 
 #define PHOTO_AT(i) toneLut[12289+(i)]
 #include "Photographic.glsl"
+#include "DisplayResidual.glsl"
 // Same scale-invariant opponent norm at each display pipeline boundary.
 uint chromaSample(vec3 p) {
     return uint(round(4096.0*clamp(length(p.rb-p.gg)/max(.001,length(p)),0.0,2.0)));
@@ -1185,7 +1186,19 @@ void proposePerceptualDetail(uvec2 gid) {
     localMin = min(localMin, min(min(l4, r4), min(u4, d4)));
     localMax = max(localMax, max(max(l4, r4), max(u4, d4)));
     float localRange = max(0.0, localMax - localMin);
-    float sigma = max(perceptualDetailSigma(), 1.0 / 255.0);
+    bool modeled=PHOTO_AT(15)!=0.0;
+    float localSigma=modeled?displaySample(centerY,0):0.0;
+    float sigma=localSigma>0.0 ? max(localSigma,1.e-5) : max(perceptualDetailSigma(),1.0/255.0);
+    float mediumSigma=sigma*(modeled?clamp(toneLut[12734+65],.5,2.0):1.0);
+    // Opposed samples exclude the centre so an impulse cannot vote for itself.
+    // The squared filter norms include the four shared axial neighbours.
+    float ring=.25*(displaySquare(l-r)+displaySquare(u-d)+displaySquare(ul-dr)+displaySquare(ur-dl));
+    float broad=.5*(displaySquare(l2-r2)+displaySquare(u2-d2));
+    float fineNoise=1.1828*sigma*sigma;
+    float mediumNoise=1.08615*mediumSigma*mediumSigma;
+    float reliable=modeled?sqrt(clamp(toneLut[12734+64],0.0,1.0)):1.0;
+    float fineGate=bandConfidence(.5*ring,fineNoise,.5*max(ring,broad))*reliable;
+    float mediumGate=bandConfidence(.5*broad,mediumNoise,.5*max(ring,broad))*reliable;
 
     // Phase 4 — text/glyph ownership mask. The detector looks for paired opposing edges
     // at a small, approximately symmetric stroke width. Evidence is gathered at the centre
@@ -1339,7 +1352,7 @@ void proposePerceptualDetail(uvec2 gid) {
         if (legibilityAuthority < 0.0) {
             legibilityY = mix(centerY, glyphBase, 0.90 * legibilityStrength);
         } else {
-            float rawGlyphDelta = glyphResidual * (0.50 + 1.35 * legibilityAuthority) * legibilityStrength;
+            float rawGlyphDelta = fineGate * glyphResidual * (0.50 + 1.35 * legibilityAuthority) * legibilityStrength;
             float glyphCap = min(0.090, 0.010 + 0.30 * localRange);
             legibilityY = clamp(centerY + clamp(rawGlyphDelta, -glyphCap, glyphCap), localMin, localMax);
         }
@@ -1515,7 +1528,7 @@ void proposePerceptualDetail(uvec2 gid) {
                 float sharpenDeltaCap = 0.18 * stepHeight;
                 sharpenDelta = clamp(sharpenDelta, -sharpenDeltaCap, sharpenDeltaCap);
                 float sharpGate = sharpStructuralGate * transitionGate;
-                edgeY = edgeY + sharpenDelta * radiusAuthority * sharpGate;
+                edgeY = edgeY + mediumGate * sharpenDelta * radiusAuthority * sharpGate;
                 edgeY = clamp(edgeY, 0.0, 1.0);
             }
         }
@@ -1599,7 +1612,7 @@ void proposePerceptualDetail(uvec2 gid) {
         float signedStrength = pow(abs(detailAuthority), 0.78);
         if (detailAuthority > 0.0) {
             float detailGain = (0.55 + 1.05 * detailAuthority) * signedStrength * positiveNoiseSafety;
-            float rawDetailDelta = microResidual * detailGain * positiveTextureGate;
+            float rawDetailDelta = fineGate * microResidual * detailGain * positiveTextureGate;
             float detailCap = min(0.080, 0.010 + 0.28 * localRange);
             float detailDelta = clamp(rawDetailDelta, -detailCap, detailCap);
             detailY = clamp(edgeY + detailDelta, localMin, localMax);
@@ -1648,26 +1661,23 @@ void proposePerceptualDetail(uvec2 gid) {
         float mediumMean = 0.58 * boxMean + 0.42 * farCross;
         float highPassFine = detailY - fineMean;
         float highPassMedium = detailY - mediumMean;
-        float highPass = 0.74 * highPassFine + 0.26 * highPassMedium;
+        float highPass = 0.74 * fineGate * highPassFine + 0.26 * mediumGate * highPassMedium;
 
         float gx = 0.5 * (r - l);
         float gy = 0.5 * (d - u);
         float gradient = sqrt(max(0.0, gx * gx + gy * gy));
-        float residualSnr = abs(highPass) / sigma;
-        float gradientSnr = gradient / sigma;
-        float residualGate = smoothstep(0.80, 2.00, residualSnr);
-        float edgeGate = smoothstep(0.70, 1.85, gradientSnr);
-        float rangeGate = smoothstep(0.004, 0.022, localRange);
-        float structureGate = max(rangeGate * 0.55, max(residualGate, edgeGate));
+        float residualGate = smoothstep(0.8,2.0,abs(highPass)/sigma);
+        float edgeGate = smoothstep(1.0,3.0,gradient/mediumSigma);
+        float structureGate = max(residualGate,edgeGate);
 
         float sharpStrength = amount * (1.05 + 1.75 * amount);
         float rawDelta = highPass * sharpStrength * structureGate;
         float hardHalo = clamp(telemetryFloat(46u, 0.10), 0.025, 0.14);
         float adaptiveHalo = min(hardHalo, 0.018 + 0.46 * localRange);
-        float delta = clamp(rawDelta, -adaptiveHalo, adaptiveHalo);
-        proposedY = clamp(detailY + delta,
-                          max(0.0, localMin - adaptiveHalo),
-                          min(1.0, localMax + adaptiveHalo));
+        float room = rawDelta>0.0 ? localMax-detailY : detailY-localMin;
+        float limit = max(0.0,min(room,adaptiveHalo));
+        float delta = rawDelta*limit/max(1.e-8,limit+abs(rawDelta));
+        proposedY = detailY+delta;
         if (abs(delta - rawDelta) > 1.0e-7) atomicAdd(telemetry[52], 1u);
         if (structureGate > 0.20) atomicAdd(telemetry[50], 1u);
         if (residualGate < 0.05 && edgeGate < 0.05) atomicAdd(telemetry[51], 1u);
@@ -1676,6 +1686,15 @@ void proposePerceptualDetail(uvec2 gid) {
     // Global Sharpness is text-aware: detected glyph pixels remain owned exclusively by
     // Legibility, so Edge/Detail/Global cannot stack on letters or symbols.
     proposedY = mix(detailY, proposedY, nonTextMask);
+    // Bound the combined positive controls to the immediate support even
+    // when several owners are requested. Preserve signed softening edits.
+    if(max(max(amount,detailAuthority),max(legibilityAuthority,edgeAuthority))>0.0) {
+        float lo=min(centerY,min(min(l,r),min(u,d)));
+        float hi=max(centerY,max(max(l,r),max(u,d)));
+        float bounded=clamp(proposedY,lo,hi);
+        if(bounded!=proposedY)atomicAdd(telemetry[52],1u);
+        proposedY=bounded;
+    }
     proposedY = clamp(proposedY, 0.0, 1.0);
 
     // DELTA 0207 — Anti-zipper is the FINAL sharpness artifact guard.
@@ -1766,7 +1785,6 @@ void proposePerceptualDetail(uvec2 gid) {
             }
         }
     }
-    float delta = proposedY - centerY;
     vec3 proposedRgb = centerRgb;
     if (centerY > 1.0e-5) {
         proposedRgb = centerRgb * clamp(proposedY / centerY, 0.30, 2.60);
@@ -1774,6 +1792,7 @@ void proposePerceptualDetail(uvec2 gid) {
     } else if (proposedY > centerY) {
         proposedRgb = vec3(proposedY);
     }
+    float delta=lumaOf(proposedRgb)-centerY;
     writeLinearDetailScratch(gid, proposedRgb);
 
     float absCorrection = abs(delta);
@@ -1809,6 +1828,8 @@ uvec2 bgrOutputToSource(uint x, uint y) {
 void packBgr8Publication(uvec2 gid) {
     if (gid.x >= pc.ultraHdrPackedWordsPerRow || gid.y >= pc.ultraHdrOutputMapHeight) return;
     uint rowByteCount = pc.ultraHdrOutputMapWidth * 3u;
+    uint previousX=0xffffffffu;
+    vec3 rgb=vec3(0);
     uint packed = 0u;
     for (uint lane = 0u; lane < 4u; ++lane) {
         uint byteOffset = gid.x * 4u + lane;
@@ -1818,7 +1839,10 @@ void packBgr8Publication(uvec2 gid) {
             uint channel = byteOffset - outX * 3u;
             uvec2 src = bgrOutputToSource(outX, gid.y);
             if (src.x < pc.frameWidth && src.y < pc.frameHeight) {
-                vec3 rgb = workingAt(int(src.x), int(src.y));
+                if(outX!=previousX) {
+                    rgb=displayResidualAt(int(src.x),int(src.y));
+                    previousX=outX;
+                }
                 float value = channel == 0u ? rgb.b : (channel == 1u ? rgb.g : rgb.r);
                 byteValue = quantizeSrgbByteExact(value);
             }

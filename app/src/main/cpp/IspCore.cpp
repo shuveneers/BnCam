@@ -1,4 +1,5 @@
 #include "PhotoOutput.h"
+#include "ResidualTransfer.h"
 #include "PhysicalChromaDenoise.h"
 #include <functional>
 #include <opencv2/core.hpp>
@@ -6872,7 +6873,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 #endif
     }
     // The additional flat-region budget is for single-frame default RAW only.
-    baselinePhysicalLuma.adaptiveCoherentLuma = neutralDefaultRaw && baselinePhysicalChroma.protectCoherentDetail;
+    baselinePhysicalLuma.adaptiveCoherentLuma = neutralDefaultRaw && baselinePhysicalLuma.valid();
     // Downstream covariance stays a conservative pre-filter prediction: adaptive support is
     // data-dependent. Do not claim a measured posterior from a global colour-field variance.
     bncam::spectra2::NoiseState preWbNoiseState = residualNoiseState.postDemosaic;
@@ -7201,9 +7202,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         residualNoiseState.measuredPostColourTransform = vulkanColorTransform.success
                 ? measureLinearResidualGpuCandidates(
                         vulkanColorTransform.residualCandidates,
-                        "POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP")
+                        "POST_COLOUR_MATRIX_SIGNED_RGB")
                 : measureLinearResidualFlatRegions(
-                        linearRgb, "POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP");
+                        linearRgb, "POST_COLOUR_MATRIX_SIGNED_RGB");
         residualNoiseState.measuredPostColourTransformResidualMs =
                 elapsedMs(measuredPostColourTransformStart);
         residualNoiseState.postColourTransformCalibration =
@@ -8024,6 +8025,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             ? std::exp2(std::max(0.0f, fllfPlan.maxLiftEv))
             : 1.0f;
 
+    bncam::display::Transfer displayTransfer{};
     if (toneNoisePropagationRequired) {
         const auto tonePropagationStart = IspClock::now();
         std::vector<double> actualTotalToneDerivatives;
@@ -8041,12 +8043,14 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         for (const cv::Vec3f& sampledRgb : sceneRgbSamples) {
             const auto scene=sampledRgb*exposure;
             const float eps=0.002f*std::max(0.02f,phase5LumaCpu(scene));
-            const auto numericAxisDerivative = [&](const cv::Vec3f& axis) -> cv::Vec3f {
+            float displayY=0.f;
+            const auto numericAxisDerivative = [&](const cv::Vec3f& axis,float* midpoint=nullptr) -> cv::Vec3f {
                 auto low=renderDisplayCpu(scene-axis*eps,0.f,0.f);
                 auto high=renderDisplayCpu(scene+axis*eps,0.f,0.f);
+                if (midpoint) *midpoint=phase5LumaCpu((low+high)*.5f);
                 return (high-low)*(exposure/(2.f*eps));
             };
-            const auto dy=numericAxisDerivative(phase5YAxis);
+            const auto dy=numericAxisDerivative(phase5YAxis,&displayY);
             const auto dr=numericAxisDerivative(phase5RgAxis);
             const auto db=numericAxisDerivative(phase5BgAxis);
             // Compose the RGB-output derivatives with RGB -> (Y,R-G,B-G).
@@ -8059,6 +8063,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             }
             const auto predicted=bncam::spectra2::multiply(jacobian,residualNoiseState.postLinearDetail.covariance);
             for (int k=0;k<9;k++) totalCovariance.values[k]+=predicted.values[k];
+            constexpr double rec709[]={.2126,.7152,.0722};
+            double predictedY=0;
+            for(int i=0;i<9;i++)predictedY+=rec709[i/3]*rec709[i%3]*predicted.values[i];
+            displayTransfer.add(displayY,predictedY);
             ++covarianceSamples;
             const auto chroma=[](const cv::Vec3f& d){return std::hypot(d[0]-d[1],d[2]-d[1]);};
             actualTotalToneDerivatives.push_back(std::abs(phase5LumaCpu(dy)));
@@ -8143,7 +8151,17 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     // Phase 12 remains the explicit profile-owned perceptual/output detail stage. Automatic
     // Phase-11 capture detail is retired; with all profile detail controls at zero this policy is
     // exact identity by contract.
-    const float phase12DisplayLumaSigma = static_cast<float>(std::sqrt(postToneVarianceY));
+    // With only aggregate telemetry, bound the unresolved overlap by
+    // retaining a common mode. No measured correction means unity gain.
+    const double appliedY=vulkanColorTransform.success && baselinePhysicalLuma.valid()
+            ? vulkanColorTransform.lumaHfAuthority+vulkanColorTransform.lumaMidAuthority : 0.;
+    const float fineRatio=float(std::sqrt(bncam::residual::bandPowerRatio(0,0,appliedY,.5)));
+    const float mediumRatio=1.f/fineRatio;
+    const float phase12DisplayLumaSigma=float(std::sqrt(postToneVarianceY))*fineRatio;
+    const bool displayModel=physicalNoiseStatisticsActive && postToneVarianceY>0 &&
+            std::isfinite(postToneVarianceY) && !sceneRgbSamples.empty();
+    const auto displayNoise=displayTransfer.finish(postLinearDetailVarianceY,fineRatio,mediumRatio,
+            float(residualNoiseState.postTone.confidence),displayModel && baselinePhysicalLuma.valid());
     const bncam::perceptual_detail::Plan perceptualDetailPlan = bncam::perceptual_detail::resolve(
             {uiConfig.profileDetailAmount, uiConfig.profileDetailRadius,
              uiConfig.profileDetailDetail, uiConfig.profileDetailMasking},
@@ -8229,6 +8247,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.perceptualDetailModelConfidence = perceptualDetailPlan.modelConfidence;
         request.isRawBayer = true;
         request.photographic = uiConfig.photographic;
+        request.photographic[15]=displayModel?1.f:0.f;
+        request.displayNoise=displayNoise;
         request.profileColorSaturation = uiConfig.profileColorSaturation;
         request.profileColorContrast = uiConfig.profileColorContrast;
         request.toneLut = vulkanToneLut.data();
@@ -8474,9 +8494,25 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 const cv::Vec3f* inputRow = linearRgb.ptr<cv::Vec3f>(y);
                 uint8_t* outputPtr = bgr8.ptr<uint8_t>(y);
                 for (int x = 0; x < linearRgb.cols; ++x) {
-                    const float r = inputRow[x][0];
-                    const float g = inputRow[x][1];
-                    const float b = inputRow[x][2];
+                    const auto pixel=inputRow[x];
+                    float delta=0.f;
+                    if(displayModel && baselinePhysicalLuma.valid() && !residentOutputSrgbEncoded){
+                        const float l=phase5LumaCpu(pixel);
+                        float gain=bncam::display::displaySample(displayNoise,l,32);
+                        if(gain>0.f){
+                            delta=bncam::display::displayCorrection(l,
+                                phase5LumaCpu(inputRow[std::max(0,x-1)]),
+                                phase5LumaCpu(inputRow[std::min(linearRgb.cols-1,x+1)]),
+                                phase5LumaCpu(linearRgb.at<cv::Vec3f>(std::max(0,y-1),x)),
+                                phase5LumaCpu(linearRgb.at<cv::Vec3f>(std::min(linearRgb.rows-1,y+1),x)),
+                                bncam::display::displaySample(displayNoise,l,0),gain);
+                            const auto limits=std::minmax({pixel[0],pixel[1],pixel[2]});
+                            if(limits.first>=0.f && limits.second<=1.f)
+                                delta=std::clamp(delta,-limits.first,1.f-limits.second);
+                            else delta=0.f;
+                        }
+                    }
+                    const float r=pixel[0]+delta,g=pixel[1]+delta,b=pixel[2]+delta;
                     const uint8_t outB = residentOutputSrgbEncoded
                             ? cv::saturate_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f)
                             : quantizeSrgb8(b);
@@ -9370,8 +9406,12 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << ";fusionVarianceScale=" << meta.calibration.physicalFusionVarianceScale
             << ";posteriorAlreadyIncludesFusion=" << (neuralPosteriorSeedApplied?"true":"false")
             << ";adaptiveNoisePressureMean=" << vulkanColorTransform.lumaNoisePressureMean
-            << ";availableHfCapMean=" << (0.28+0.32*vulkanColorTransform.lumaNoisePressureMean)
-            << ";availableMidCapMean=" << (0.16+0.20*vulkanColorTransform.lumaNoisePressureMean)
+            << ";predictedFineRmsRelativeToTone=" << fineRatio
+            << ";predictedPreToneVarianceY=" << postLinearDetailVarianceY
+            << ";predictedPostToneVarianceY=" << postToneVarianceY
+            << ";predictedSrgbVarianceYProxy=" << displayTransfer.encodedPower/std::max<size_t>(1,sceneRgbSamples.size())
+            << ";displayLumaResidualMaxBudget=" << *std::max_element(displayNoise.begin()+32,displayNoise.begin()+64)
+            << ";predictedMediumFineSigmaRatio=" << mediumRatio
             << ";hfNoiseAuthority=" << vulkanColorTransform.lumaHfAuthority
             << ";midNoiseAuthority=" << vulkanColorTransform.lumaMidAuthority
             << ";meanStructureConfidence=" << vulkanColorTransform.lumaStructure

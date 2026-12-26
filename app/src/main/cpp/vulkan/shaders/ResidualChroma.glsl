@@ -112,10 +112,19 @@ void residualPass(int mode,int x,int y,int W,int H,int levels) {
         int stepSize=axis==0?1:w;
         vec4 a=cell(k-stepSize),b=cell(k+stepSize);
         vec4 diff=(a+b)*.5f-p;
-        band+=vec2(diff[1],diff[2])*min(bandGate(a,p),bandGate(b,p));
+        float v=p[3]+.25f*(a[3]+b[3]);
+        if(v>0.f){
+            float energy=.5f*(diff[1]*diff[1]+diff[2]*diff[2]);
+#ifdef __cplusplus
+            using bncam::residual::bandGain;
+#endif
+            float removal=bandGain(sqrt(energy),0.f,energy,v,v,1.f,1.f,
+                    0.f,0.f,0.f,1.f,coarse?1:0);
+            band+=vec2(diff[1],diff[2])*(removal*min(bandGate(a,p),bandGate(b,p)));
+        }
     }
     float pressure=p[3]/(p[3]+.000004f+.0002f*p[0]*p[0]);
-    saveShift(k,d+band*(pressure*(coarse?.14f:.11f)));
+    saveShift(k,d+band*(pressure*(coarse?.20f:.26f)));
 }
 #ifdef __cplusplus
     void run(int levels) {

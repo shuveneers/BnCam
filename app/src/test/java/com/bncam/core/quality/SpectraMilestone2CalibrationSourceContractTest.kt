@@ -18,7 +18,7 @@ class SpectraMilestone2CalibrationSourceContractTest {
 
         assertTrue(cpp.contains("measureLinearResidualFlatRegions("))
         assertTrue(cpp.contains("\"POST_DEMOSAIC_RGB\""))
-        assertTrue(cpp.contains("\"POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP\""))
+        assertTrue(cpp.contains("\"POST_COLOUR_MATRIX_SIGNED_RGB\""))
         assertTrue(cpp.contains("spectraMeasuredPostDemosaic"))
         assertTrue(cpp.contains("spectraMeasuredPostColourTransform"))
         assertTrue(cpp.contains("spectraPostDemosaicCalibration"))
@@ -26,7 +26,7 @@ class SpectraMilestone2CalibrationSourceContractTest {
         assertTrue(cpp.contains("FLAT_REGION_CROSS_5_LINEAR_RGB_TILE_MEDIAN"))
         assertTrue(header.contains("comparePredictionToObservation"))
         assertTrue(header.contains("READY_OBSERVATION_ONLY_NO_COEFFICIENT_UPDATE"))
-        assertTrue(header.contains("POST_COLOUR_MATRIX_RGB_AFTER_NONNEGATIVE_CLAMP"))
+        assertTrue(header.contains("POST_COLOUR_MATRIX_SIGNED_RGB"))
         assertTrue(header.contains("STAGE_MISMATCH"))
     }
 
