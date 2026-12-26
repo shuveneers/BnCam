@@ -16,7 +16,7 @@ class NeutralRawShadowSourceContractTest {
             .substringBefore("    } else {")
         val fllf = raw.indexOf("rgb = applyFllfLocalExposure(gid, rgb);")
         val profileExposure = raw.indexOf("rgb *= max(0.0, pc.exposureGain);")
-        val display = raw.indexOf("softHighlightTone(rgb) : pbrNeutralToneMapping(rgb)")
+        val display = raw.indexOf("rawDisplayTone(rgb,pc.highlightReserve)")
         val userTone = raw.indexOf("rgb = applyToneLookLut(rgb);")
         assertTrue(fllf >= 0)
         assertTrue(profileExposure > fllf)

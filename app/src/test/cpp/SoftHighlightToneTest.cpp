@@ -10,9 +10,9 @@ int main() {
         auto c=softHighlightTone({v,v,v});
         assert(std::abs(c.r-v)<1e-7f && c.r==c.g && c.g==c.b);
     }
-    // Frozen previous single-shot output below the new high-radiance transition.
+    // Analytic neutral shoulder without minimum-channel subtraction.
     const float normalInput[]={.5f,.7f,.9f,1.f};
-    const float normalOutput[]={.48734375f,.65217391f,.75757576f,.78947368f};
+    const float normalOutput[]={.5f,.68f,.77142857f,.8f};
     for(int i=0;i<4;++i)assert(std::abs(softHighlightTone({normalInput[i],normalInput[i],normalInput[i]}).r-normalOutput[i])<2e-7f);
     float last=-1.f;
     std::set<int> codes;
@@ -25,12 +25,12 @@ int main() {
     }
     assert(codes.size()>=25); // Actual display-code room, not only float monotonicity.
     assert(*codes.rbegin()<250);
-    for(float peak:{.44f,.60f,.64f,1.04f,1.14f,2.44f}) {
+    for(float peak:{.44f,.60f,.64f,1.f,1.1f,2.4f}) {
         auto a=softHighlightTone({peak-1e-5f,peak-1e-5f,peak-1e-5f});
         auto b=softHighlightTone({peak+1e-5f,peak+1e-5f,peak+1e-5f});
         assert(b.r>a.r && b.r-a.r<3e-5f);
     }
-    for(float peak:{1.04f,1.14f,2.44f}) {
+    for(float peak:{.60f,1.f,1.1f,2.4f}) {
         const float h=.0002f;
         float a=softHighlightTone({peak-h,peak-h,peak-h}).r;
         float b=softHighlightTone({peak,peak,peak}).r;

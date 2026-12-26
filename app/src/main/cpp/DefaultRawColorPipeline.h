@@ -1,5 +1,5 @@
 #pragma once
-#include "HighlightGamutProtectionV2.h"
+#include "SoftHighlightTone.h"
 #include "RawCameraAdaptiveColorAuthority.h"
 
 namespace bncam::color {
@@ -23,15 +23,15 @@ inline highlight::GamutProtectionResult preserveSignedSceneColor(const highlight
     return out;
 }
 
-// Same display-entrance operation as mapSceneToKhronosInput in the resident shader.
-inline highlight::Rgb mapSceneToKhronosInput(const highlight::Rgb& rgb) {
+// Standalone cone projection for diagnostics. softHighlightTone already
+// includes this operation, so production callers pass it signed scene RGB.
+inline highlight::Rgb mapSceneToKhronosInput(highlight::Rgb rgb) {
     if (!highlight::finiteRgb(rgb)) return {};
-    const float minimum = std::min({rgb.r,rgb.g,rgb.b});
-    if (minimum >= 0.0f) return rgb;
-    const float y = highlight::luma(rgb);
-    if (!(y > 1.e-7f)) return {};
-    const float scale = std::clamp(y / std::max(y-minimum,1.e-8f),0.f,1.f);
-    return {std::max(0.f,y+(rgb.r-y)*scale), std::max(0.f,y+(rgb.g-y)*scale),
-            std::max(0.f,y+(rgb.b-y)*scale)};
+    const float y=tone::rawY(rgb.r,rgb.g,rgb.b);
+    if (!(y>1.e-12f)) return {};
+    const float gain=tone::rawConeGain(rgb.r,rgb.g,rgb.b,y);
+    if (gain==1.f) return rgb;
+    for (int k=0;k<3;++k) rgb[k]=y+(rgb[k]-y)*gain;
+    return rgb;
 }
 } // namespace bncam::color

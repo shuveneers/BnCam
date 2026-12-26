@@ -13,7 +13,7 @@ class Phase5ToneArchitectureSourceContractTest {
     private fun source(relative: String): String = File(appDir, relative).readText()
 
     @Test
-    fun `raw production tone is log2 fllf strict ratio then pbr neutral`() {
+    fun `raw production tone is log2 fllf strict ratio then the continuous display mapper`() {
         val core = source("src/main/cpp/IspCore.cpp")
         val shader = source("src/main/cpp/vulkan/shaders/spectra_tone_resident.comp")
         val policy = source("src/main/cpp/FastLocalLaplacianPolicy.h")
@@ -25,15 +25,19 @@ class Phase5ToneArchitectureSourceContractTest {
                    shader.contains("physicalSigmaY / (max(localLuma, 1.0e-4) * 0.69314718056)"))
         assertTrue(shader.contains("float ratio = yNew / yOld;"))
         assertTrue(shader.contains("return sceneRgb * ratio;"))
-        assertTrue(shader.contains("vec3 pbrNeutralToneMapping(vec3 color)"))
+        val shoulder = source("src/main/cpp/vulkan/shaders/RawShoulder.glsl")
+        assertTrue(shoulder.contains("float rawOpponentGain("))
+        assertFalse(shoulder.contains("rgb -= offset"))
+        assertFalse(shader.contains("canonicalOffset"))
+        assertFalse(core.contains("canonicalOffset"))
 
         val rawBranch = shader.substringAfter("void runTone")
             .substringAfter("if (pc.isRawBayer != 0u) {")
             .substringBefore("} else {")
         val fllf = rawBranch.indexOf("applyFllfLocalExposure(gid, rgb)")
-        val pbr = rawBranch.indexOf("pbrNeutralToneMapping(rgb)")
+        val pbr = rawBranch.indexOf("rawDisplayTone(rgb,pc.highlightReserve)")
         val toneLut = rawBranch.indexOf("applyToneLookLut(rgb)")
-        val profile = rawBranch.indexOf("applyProfileColor(rgb)")
+        val profile = rawBranch.indexOf("applyProfileColor(rgb, ivec2(gid),")
         assertTrue(fllf >= 0 && pbr > fllf && toneLut > pbr && profile > toneLut)
         assertFalse(rawBranch.contains("rgb *= pc.exposureGain"))
     }
@@ -52,17 +56,17 @@ class Phase5ToneArchitectureSourceContractTest {
         assertFalse(production.contains("dynamicRangeTonePlan"))
         assertFalse(production.contains("rawGtmScenePlan"))
         assertTrue(core.contains("rawColorAutomaticPostCcmRenderOwner=NONE"))
-        assertTrue(core.contains("phase5DisplayMapper=KHRONOS_PBR_NEUTRAL"))
+        assertTrue(core.contains("phase5DisplayMapper=C1_LUMA_PEAK"))
     }
 
     @Test
-    fun `post tone covariance uses pbr neutral luma and opponent jacobians`() {
+    fun `post tone covariance uses the continuous display mapper luma and opponent jacobians`() {
         val core = source("src/main/cpp/IspCore.cpp")
         assertTrue(core.contains("numericAxisDerivative"))
         assertTrue(core.contains("phase5YAxis"))
         assertTrue(core.contains("phase5RgAxis"))
         assertTrue(core.contains("phase5BgAxis"))
-        assertTrue(core.contains("FLLF_CONSERVATIVE_STRICT_RATIO_PLUS_NUMERIC_PBR_NEUTRAL_Y_RG_BG_JACOBIANS"))
+        assertTrue(core.contains("FLLF_BOUND_NUMERIC_DISPLAY_RGB_JACOBIAN"))
         assertTrue(core.contains("CAMERA2_SENSOR_NOISE_PROFILE_PLUS_PER_CHANNEL_LENS_SHADING_GAIN_SQUARED"))
         assertTrue(core.contains("SPATIAL_EXPOSURE_RMS_GAIN_FROM_MEAN_GAIN_SQUARED"))
         assertTrue(core.contains("sensorNoiseProfileIsoExposureRescaled=false"))

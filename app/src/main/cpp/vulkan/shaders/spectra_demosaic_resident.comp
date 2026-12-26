@@ -707,7 +707,7 @@ vec3 phase9ApplyClippingAwareHighlightColor(
     if (confidence >= 0.999999) return postCcmLinearRgb;
     float y = phase9Luma(postCcmLinearRgb);
     // Smooth S-curve transition so confidence rolloff is soft and natural,
-    // preventing posterized white patches and letting Khronos smoothly desaturate specular peaks.
+    // preventing posterized white patches and preserving headroom for the display shoulder.
     float t = pc.padding4 != 0u ? confidence : smoothstep(0.0, 1.0, confidence);
     vec3 safeRgb = mix(vec3(y), postCcmLinearRgb, t);
     applied = any(greaterThan(abs(safeRgb - postCcmLinearRgb), vec3(1.0e-7)));
@@ -717,30 +717,9 @@ vec3 phase9ApplyClippingAwareHighlightColor(
 
 vec3 phase9ProtectSignedCcmLowerGamut(vec3 signedRgb, out bool excursion, out bool applied) {
     excursion = min(signedRgb.r, min(signedRgb.g, signedRgb.b)) < -1.0e-6;
-    applied = false;
-    // Default RAW transports finite signed scene coordinates through LOG/FLLF.
-    // The display entrance owns lower-cone mapping, not camera characterization.
-    if (pc.padding4 != 0u && !any(isnan(signedRgb)) && !any(isinf(signedRgb))) return signedRgb;
-    if (!excursion || any(isnan(signedRgb)) || any(isinf(signedRgb))) {
-        if (any(isnan(signedRgb)) || any(isinf(signedRgb))) {
-            applied = true;
-            return vec3(0.0);
-        }
-        // Scene-linear headroom >1 is deliberately preserved for the later tone owner.
-        return signedRgb;
-    }
-    float y = phase9Luma(signedRgb);
-    if (!(y > 1.0e-7)) {
-        applied = true;
-        return vec3(0.0);
-    }
-    float minimum = min(signedRgb.r, min(signedRgb.g, signedRgb.b));
-    float chromaScale = clamp(y / max(y - minimum, 1.0e-8), 0.0, 1.0);
-    vec3 protectedRgb = vec3(y) + (signedRgb - vec3(y)) * chromaScale;
-    // Only numerical lower-bound cleanup; no upper/output clamp belongs to Phase 9.
-    protectedRgb = max(protectedRgb, vec3(0.0));
-    applied = true;
-    return protectedRgb;
+    // All RAW routes keep signed coordinates until the display entrance.
+    applied = any(isnan(signedRgb)) || any(isinf(signedRgb));
+    return applied ? vec3(0.0) : signedRgb;
 }
 
 vec3 opponentAtRgb(vec3 pixel) {
@@ -924,9 +903,9 @@ void main() {
                 atomicAdd(colorTelemetry[15], 1u);
             }
         }
-        float colorConfidence = sourceRawConfidence
-                ? sourceColorConfidence
-                : legacyDemosaicConfidence;
+        // The demosaiced ceiling is diagnostic only. An absent source map
+        // does not establish sensor loss, even with very large WB gains.
+        float colorConfidence = sourceRawConfidence ? sourceColorConfidence : 1.0;
         if(pc.padding4!=0u && pc.cfaEvidence1.x>1.5) {
             vec3 q=highlightChannelReliability(ivec2(gid));
             colorConfidence=max(min(q.r,q.g),max(min(q.r,q.b),min(q.g,q.b)));
@@ -1003,8 +982,7 @@ void main() {
 
         // Keep the paired DNG PCS transform signed until the optional HSM has crossed into
         // the wider RIMM domain. Clamping/compressing negative linear-sRGB components before
-        // the HSM would throw away valid profile gamut. The existing lower-gamut guard remains
-        // the sole output safety owner and runs once after camera characterization.
+        // the HSM would throw away valid profile gamut. Only reject non-finite results here.
         vec3 profileInputCcm = confidenceSafeCcm;
         bool calibratedHueSatApplied = false;
         vec3 profileCcm = applyCalibratedDngHueSatMap(profileInputCcm, calibratedHueSatApplied);

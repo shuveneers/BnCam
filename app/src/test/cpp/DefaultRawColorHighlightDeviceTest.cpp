@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 #include "HighlightGamutProtectionV2.h"
 #include "SoftHighlightTone.h"
+#include "vulkan/shaders/RawBaselineColor.glsl"
 #include "GradientHighlightRecovery.h"
 #include "DefaultRawColorPipeline.h"
 #include "ProfileColorManagement.h"
@@ -101,7 +102,15 @@ int main(int argc,char**argv){
   std::memcpy(tone.p,color.p,N*3*4);std::memset(telemetry.p,0,telemetry.bytes);for(int i=0;i<4096;++i){lut.p[2*i]=i/4095.f;lut.p[2*i+1]=1;}
   Push tp;tp.u[0]=W;tp.u[1]=H;tp.u[2]=3;tp.u[6]=1;tp.f(8,1);tp.f(9,-1);
   gpu.run(dir+"/spectra_tone_resident.comp.spv",{&color,&tone,&empty,&lut,&telemetry,&empty,&empty,&empty,&empty,&empty,&empty,&empty,&empty},tp.u.data(),120);
-  for(unsigned p=0;p<N*3;p+=3){Rgb c=bncam::tone::softHighlightGamut(pbr(bncam::color::mapSceneToKhronosInput({expected[p],expected[p+1],expected[p+2]})));for(int ch=0;ch<3;++ch)expected[p+ch]=c[ch];}
+  for(unsigned p=0;p<N*3;p+=3) {
+    Rgb scene{expected[p],expected[p+1],expected[p+2]}, base=pbr(scene), c=base;
+    float y=bncam::highlight::luma(c);
+    float gain=bncam::baseline::rawSceneColorGain(c.r,c.g,c.b,y,0,
+        bncam::baseline::rawSceneSaturation(scene.r,scene.g,scene.b));
+    for(int ch=0;ch<3;++ch)c[ch]=y+(c[ch]-y)*gain;
+    c=bncam::tone::softHighlightGamut(c,base);
+    for(int ch=0;ch<3;++ch)expected[p+ch]=c[ch];
+  }
   maxToneError=std::max(maxToneError,error(expected,tone.p));assert(maxToneError<1e-5f);
   std::cout<<"synthetic cfa="<<pattern<<" lens="<<lens<<" format="<<(format?"RAW_SENSOR":"RAW10")<<" pixels="<<N<<" passed\n";
  }

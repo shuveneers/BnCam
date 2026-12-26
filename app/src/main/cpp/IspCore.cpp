@@ -877,119 +877,9 @@ void rotateMatForOutput(cv::Mat& mat, int rotationDegrees) {
 
 
 
-inline float rawColorSmoothstepCpu(float edge0, float edge1, float value) noexcept {
-    if (!(edge1 > edge0) || !std::isfinite(value)) return value >= edge1 ? 1.0f : 0.0f;
-    const float t = std::clamp((value - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
-inline cv::Vec3f rawColorLinearSrgbToOklabCpu(const cv::Vec3f& rgb) noexcept {
-    const float l = 0.4122214708f * rgb[0] + 0.5363325363f * rgb[1] + 0.0514459929f * rgb[2];
-    const float m = 0.2119034982f * rgb[0] + 0.6806995451f * rgb[1] + 0.1073969566f * rgb[2];
-    const float ss = 0.0883024619f * rgb[0] + 0.2817188376f * rgb[1] + 0.6299787005f * rgb[2];
-    const float lp = std::cbrt(std::isfinite(l) ? l : 0.0f);
-    const float mp = std::cbrt(std::isfinite(m) ? m : 0.0f);
-    const float sp = std::cbrt(std::isfinite(ss) ? ss : 0.0f);
-    return cv::Vec3f(
-            0.2104542553f * lp + 0.7936177850f * mp - 0.0040720468f * sp,
-            1.9779984951f * lp - 2.4285922050f * mp + 0.4505937099f * sp,
-            0.0259040371f * lp + 0.7827717662f * mp - 0.8086757660f * sp);
-}
-
-inline cv::Vec3f rawColorOklabToLinearSrgbCpu(const cv::Vec3f& lab) noexcept {
-    const float lp = lab[0] + 0.3963377774f * lab[1] + 0.2158037573f * lab[2];
-    const float mp = lab[0] - 0.1055613458f * lab[1] - 0.0638541728f * lab[2];
-    const float sp = lab[0] - 0.0894841775f * lab[1] - 1.2914855480f * lab[2];
-    const float l = lp * lp * lp;
-    const float m = mp * mp * mp;
-    const float ss = sp * sp * sp;
-    return cv::Vec3f(
-            4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * ss,
-            -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * ss,
-            -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * ss);
-}
-
-inline bool rawColorInsideUnitGamutCpu(const cv::Vec3f& rgb) noexcept {
-    return std::isfinite(rgb[0]) && std::isfinite(rgb[1]) && std::isfinite(rgb[2]) &&
-            std::min({rgb[0], rgb[1], rgb[2]}) >= 0.0f &&
-            std::max({rgb[0], rgb[1], rgb[2]}) <= 1.0f;
-}
-
-inline cv::Vec3f rawColorCompressUnitGamutPerceptualCpu(const cv::Vec3f& input) noexcept {
-    if (!std::isfinite(input[0]) || !std::isfinite(input[1]) || !std::isfinite(input[2])) {
-        return cv::Vec3f(0.0f);
-    }
-    if (rawColorInsideUnitGamutCpu(input)) return input;
-    cv::Vec3f lab = rawColorLinearSrgbToOklabCpu(input);
-    if (!std::isfinite(lab[0]) || !std::isfinite(lab[1]) || !std::isfinite(lab[2])) {
-        return cv::Vec3f(0.0f);
-    }
-    lab[0] = std::clamp(lab[0], 0.0f, 1.0f);
-    const float chroma = std::sqrt(std::max(0.0f, lab[1] * lab[1] + lab[2] * lab[2]));
-    if (chroma <= 1.0e-7f) {
-        cv::Vec3f neutral = rawColorOklabToLinearSrgbCpu(cv::Vec3f(lab[0], 0.0f, 0.0f));
-        for (int c = 0; c < 3; ++c) neutral[c] = std::clamp(neutral[c], 0.0f, 1.0f);
-        return neutral;
-    }
-    const float hueA = lab[1] / chroma;
-    const float hueB = lab[2] / chroma;
-    float low = 0.0f;
-    float high = chroma;
-    for (int i = 0; i < 5; ++i) {
-        const float mid = 0.5f * (low + high);
-        const cv::Vec3f candidate = rawColorOklabToLinearSrgbCpu(
-                cv::Vec3f(lab[0], hueA * mid, hueB * mid));
-        if (rawColorInsideUnitGamutCpu(candidate)) low = mid;
-        else high = mid;
-    }
-    cv::Vec3f result = rawColorOklabToLinearSrgbCpu(cv::Vec3f(lab[0], hueA * low, hueB * low));
-    for (int c = 0; c < 3; ++c) result[c] = std::clamp(result[c], 0.0f, 1.0f);
-    return result;
-}
-
-inline cv::Vec3f phase5PbrNeutralCpu(const cv::Vec3f& input) noexcept {
-    cv::Vec3f color(
-            std::max(0.0f, input[0]),
-            std::max(0.0f, input[1]),
-            std::max(0.0f, input[2]));
-    constexpr float startCompression = 0.8f - 0.04f;
-    constexpr float desaturation = 0.15f;
-    constexpr float shoulderPrepStart = 0.60f;
-    const float inputPeak = std::max({color[0], color[1], color[2]});
-    const float x = std::min({color[0], color[1], color[2]});
-    const float canonicalOffset = x < 0.08f ? x - 6.25f * x * x : 0.04f;
-    const float t = std::clamp((inputPeak - shoulderPrepStart) / (startCompression - shoulderPrepStart), 0.0f, 1.0f);
-    const float shoulderPrepAuthority = t * t * (3.0f - 2.0f * t);
-    color -= cv::Vec3f(canonicalOffset * shoulderPrepAuthority,
-                       canonicalOffset * shoulderPrepAuthority,
-                       canonicalOffset * shoulderPrepAuthority);
-    const float peak = std::max({color[0], color[1], color[2]});
-    if (peak < startCompression) {
-        for (int c = 0; c < 3; ++c) color[c] = std::max(0.0f, color[c]);
-        return color;
-    }
-    constexpr float d = 1.0f - startCompression;
-    const float newPeak = 1.0f - d * d / (peak + d - startCompression);
-    color *= newPeak / std::max(peak, 1.0e-8f);
-    const float g = 1.0f - 1.0f / (desaturation * (peak - newPeak) + 1.0f);
-    return color * (1.0f - g) + cv::Vec3f(newPeak, newPeak, newPeak) * g;
-}
-
 inline float phase5LumaCpu(const cv::Vec3f& rgb) noexcept {
     return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
 }
-
-inline cv::Vec3f phase5StrictLumaRatioCpu(
-        const cv::Vec3f& rgb, float targetLuma) noexcept {
-    const float yOld = std::max(1.0e-7f, phase5LumaCpu(rgb));
-    const float yNew = std::max(0.0f, targetLuma);
-    return rgb * (yNew / yOld);
-}
-
-inline cv::Vec3f phase5CompressUnitGamutCpu(const cv::Vec3f& input) {
-    return rawColorCompressUnitGamutPerceptualCpu(input);
-}
-
 
 bncam::spectra2::DerivativeStats derivativeStatsFromSamples(std::vector<double> samples) {
     bncam::spectra2::DerivativeStats stats{};
@@ -7268,10 +7158,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                         if (safe.applied) defaultRawCpuNeutralizedPixels.fetch_add(1u, std::memory_order_relaxed);
                         if (evidence.reduced) defaultRawCpuConfidenceReducedPixels.fetch_add(1u, std::memory_order_relaxed);
                     }
-                    cv::Vec3f rendered(
-                            std::max(0.0f, signedR),
-                            std::max(0.0f, signedG),
-                            std::max(0.0f, signedB));
                     if (calibratedHueSatMapCpuReady) {
                         bool hsmApplied = false;
                         const auto corrected = bncam::color::rawCameraApplyCalibratedHueSatMapLinearSrgb(
@@ -7280,17 +7166,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                                 &hsmApplied);
                         if (hsmApplied) {
                             profileInput = {corrected[0], corrected[1], corrected[2]};
-                            rendered = cv::Vec3f(
-                                    std::max(0.0f, corrected[0]),
-                                    std::max(0.0f, corrected[1]),
-                                    std::max(0.0f, corrected[2]));
                             cpuFallbackHueSatAppliedPixels.fetch_add(1u, std::memory_order_relaxed);
                         }
                     }
-                    if (neutralDefaultRaw) {
-                        const auto safe = bncam::color::preserveSignedSceneColor(profileInput);
-                        rendered = cv::Vec3f(safe.rgb.r, safe.rgb.g, safe.rgb.b);
-                    }
+                    const auto safe = bncam::color::preserveSignedSceneColor(profileInput);
+                    const cv::Vec3f rendered(safe.rgb.r,safe.rgb.g,safe.rgb.b);
                     // Keep Phase-8 matrix statistics in the linear post-matrix/pre-HSM domain
                     // on both GPU and failure-only CPU routes. The scene observer later sees
                     // the actual calibrated profile output.
@@ -7495,7 +7375,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     const auto clip = bncam::highlight::classifySensorClip(raw);
                     const auto colorConfidence = neutralDefaultRaw
                             ? defaultRawConfidence(x, y)
-                            : bncam::highlight::resolveSensorColorConfidence(raw);
+                            : bncam::highlight::SensorColorConfidence{}; // No original clipping map on this fallback.
                     if (colorConfidence.reduced) {
                         sensorClipCandidates.fetch_add(1u, std::memory_order_relaxed);
                     }
@@ -7549,8 +7429,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                         }
                     }
                     const auto protectedCcm =
-                            neutralDefaultRaw ? bncam::color::preserveSignedSceneColor(profileInput) :
-                            bncam::highlight::protectSignedCcmLowerGamut(profileInput);
+                            bncam::color::preserveSignedSceneColor(profileInput);
                     if (protectedCcm.applied) gamutCompressed.fetch_add(1u, std::memory_order_relaxed);
                     if (bncam::highlight::heuristicMagentaHighlightRisk(protectedCcm.rgb)) {
                         protectedMagentaRisk.fetch_add(1u, std::memory_order_relaxed);
@@ -8090,41 +7969,54 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     struct ToneLutEntry {
         float curvedLuma;
         float safeMidtoneGate;
-        float toneCurveDerivative;
-        float sectionCurveDerivative;
-        float gammaCurveDerivative;
     };
     std::array<ToneLutEntry, 4096> toneLookLut{};
     for (int i = 0; i < 4096; ++i) {
         const float lookLuma = std::max(1.0e-6f, static_cast<float>(i) / 4095.0f);
         // Preserve the established LUT layout, black floor and physical noise propagation.
         const float curvedLuma = lookLuma;
-        constexpr float toneCurveDerivative = 1.0f;
-        constexpr float sectionCurveDerivative = 1.0f;
-        constexpr float gammaCurveDerivative = 1.0f;
-
-        const float deepShadowNoiseGate = baselineSmoothstep(0.018f, 0.065f, curvedLuma);
-        const float safeShadowGate = baselineSmoothstep(0.025f, 0.11f, curvedLuma) *
-                (1.0f - baselineSmoothstep(0.20f, 0.42f, curvedLuma));
         const float safeMidtoneGate = baselineSmoothstep(0.065f, 0.18f, curvedLuma) *
                 (1.0f - baselineSmoothstep(0.42f, 0.70f, curvedLuma));
-        const float localDisplayHighlightProtection =
-                1.0f - baselineSmoothstep(0.50f, 0.78f, curvedLuma);
-        toneLookLut[i] = {
-            curvedLuma,
-            safeMidtoneGate,
-            toneCurveDerivative,
-            sectionCurveDerivative,
-            gammaCurveDerivative
-        };
+        toneLookLut[i] = {curvedLuma, safeMidtoneGate};
     }
-    // Compact interleaved LUT consumed by the 8H-J pointwise Vulkan tone kernel. The
-    // derivative fields remain CPU-side because propagation works on ~50k compact samples.
+    // Preserve the interleaved layout consumed by the pointwise Vulkan kernel.
     std::array<float, 4096u * 2u> vulkanToneLut{};
     for (std::size_t i = 0u; i < toneLookLut.size(); ++i) {
         vulkanToneLut[i * 2u + 0u] = toneLookLut[i].curvedLuma;
         vulkanToneLut[i * 2u + 1u] = toneLookLut[i].safeMidtoneGate;
     }
+
+    // The fallback pixels and the compact noise samples use the same signed
+    // scene transform. The vignette is evaluated at its unattenuated centre for noise.
+    const auto renderDisplayCpu = [&](const cv::Vec3f& scene,float u,float v,
+                                      float* compression=nullptr) -> cv::Vec3f {
+        const auto rendered=bncam::tone::softHighlightTone({scene[0],scene[1],scene[2]},rawReserve);
+        const float y=bncam::highlight::luma(rendered);
+        if (compression) *compression=std::max(0.f,phase5LumaCpu(scene)-y);
+        const float lookLuma=std::max(1.e-6f,y);
+        const float pos=std::clamp(lookLuma*4095.f,0.f,4095.f);
+        const int index=int(pos);
+        const float a=toneLookLut[index].curvedLuma;
+        const float b=toneLookLut[std::min(index+1,4095)].curvedLuma;
+        const float scale=(a+(pos-index)*(b-a))/lookLuma;
+        float r=rendered.r*scale, g=rendered.g*scale, blue=rendered.b*scale;
+        if(std::abs(uiConfig.profileColorContrast)>=1.e-4f) {
+            const float l=std::max(0.f,phase5LumaCpu({r,g,blue}));
+            const float k=l>1.e-6f ? bncamProfileContrastCurve(l,uiConfig.profileColorContrast)/l : 1.f;
+            r*=k; g*=k; blue*=k;
+        }
+        const float displayY=std::max(0.f,phase5LumaCpu({r,g,blue}));
+        const float gain=bncam::baseline::rawSceneColorGain(r,g,blue,displayY,baselineSigma,
+                bncam::baseline::rawSceneSaturation(scene[0],scene[1],scene[2]));
+        r=displayY+(r-displayY)*gain;
+        g=displayY+(g-displayY)*gain;
+        blue=displayY+(blue-displayY)*gain;
+        applyBncamProfileColorManagement(r,g,blue,uiConfig,false,false);
+        auto mapped=bncam::tone::softHighlightGamut({r,g,blue},rendered);
+        bncam::photo::photoRawTone(uiConfig.photographic,mapped.r,mapped.g,mapped.b);
+        bncam::photo::linear(uiConfig.photographic,mapped.r,mapped.g,mapped.b,u,v,true);
+        return {mapped.r,mapped.g,mapped.b};
+    };
 
     // Cheap scalar needed by both the propagation path and unconditional debug output.
     // Keep this outside the optional propagation scope.
@@ -8134,127 +8026,63 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 
     if (toneNoisePropagationRequired) {
         const auto tonePropagationStart = IspClock::now();
-        std::vector<double> actualToneDerivatives;
-        std::vector<double> actualSectionDerivatives;
-        std::vector<double> actualGammaDerivatives;
         std::vector<double> actualTotalToneDerivatives;
         std::vector<double> actualToneChromaScales;
-        actualToneDerivatives.reserve(lumaSamples.size());
-        actualSectionDerivatives.reserve(lumaSamples.size());
-        actualGammaDerivatives.reserve(lumaSamples.size());
         actualTotalToneDerivatives.reserve(lumaSamples.size());
         actualToneChromaScales.reserve(lumaSamples.size());
 
-        const auto lutTotalDerivativeAt = [&](int index) -> double {
-            const int previous = std::max(0, index - 1);
-            const int next = std::min(4095, index + 1);
-            const double dx = static_cast<double>(next - previous) / 4095.0;
-            if (dx <= 0.0) return 1.0;
-            const double derivative = (
-                    static_cast<double>(toneLookLut[next].curvedLuma) -
-                    static_cast<double>(toneLookLut[previous].curvedLuma)
-            ) / dx;
-            return std::max(0.0, std::isfinite(derivative) ? derivative : 1.0);
-        };
-
-        std::vector<double> actualToneRgJacobians;
-        std::vector<double> actualToneBgJacobians;
-        actualToneRgJacobians.reserve(sceneRgbSamples.size());
-        actualToneBgJacobians.reserve(sceneRgbSamples.size());
-
+        bncam::spectra2::Covariance3 totalCovariance{};
+        size_t covarianceSamples=0;
         // Exact opponent inverse columns: a unit perturbation changes only Y, R-G, or B-G at input.
         const cv::Vec3f phase5YAxis(1.0f, 1.0f, 1.0f);
         const cv::Vec3f phase5RgAxis(0.7874f, -0.2126f, -0.2126f);
         const cv::Vec3f phase5BgAxis(-0.0722f, -0.0722f, 0.9278f);
-        const auto phase5Opponent = [](const cv::Vec3f& rgb) noexcept -> cv::Vec3f {
-            return cv::Vec3f(
-                    phase5LumaCpu(rgb),
-                    rgb[0] - rgb[1],
-                    rgb[2] - rgb[1]);
-        };
-
+        const float exposure=phase5FllfConservativePropagationGain*exposureGain;
         for (const cv::Vec3f& sampledRgb : sceneRgbSamples) {
-            cv::Vec3f scene(
-                    std::max(0.0f, sampledRgb[0]),
-                    std::max(0.0f, sampledRgb[1]),
-                    std::max(0.0f, sampledRgb[2]));
-            scene *= phase5FllfConservativePropagationGain;
-            scene *= exposureGain;
-            const cv::Vec3f pbrMid = phase5PbrNeutralCpu(scene);
-            const double pbrLuma = std::max(0.0, static_cast<double>(phase5LumaCpu(pbrMid)));
-            const float reference = std::max(0.02f, phase5LumaCpu(scene));
-            const float eps = std::max(1.0e-5f, 0.002f * reference);
-
-            const auto numericAxisDerivative = [&](const cv::Vec3f& axis) noexcept -> cv::Vec3f {
-                const cv::Vec3f low = phase5PbrNeutralCpu(scene - axis * eps);
-                const cv::Vec3f high = phase5PbrNeutralCpu(scene + axis * eps);
-                return (phase5Opponent(high) - phase5Opponent(low)) *
-                        (1.0f / std::max(2.0f * eps, 1.0e-8f));
+            const auto scene=sampledRgb*exposure;
+            const float eps=0.002f*std::max(0.02f,phase5LumaCpu(scene));
+            const auto numericAxisDerivative = [&](const cv::Vec3f& axis) -> cv::Vec3f {
+                auto low=renderDisplayCpu(scene-axis*eps,0.f,0.f);
+                auto high=renderDisplayCpu(scene+axis*eps,0.f,0.f);
+                return (high-low)*(exposure/(2.f*eps));
             };
-            const cv::Vec3f yJacobian = numericAxisDerivative(phase5YAxis);
-            const cv::Vec3f rgJacobian = numericAxisDerivative(phase5RgAxis);
-            const cv::Vec3f bgJacobian = numericAxisDerivative(phase5BgAxis);
-
-            // PBR Neutral can weakly couple the opponent axes during its highlight desaturation. Use
-            // the norm of each numerical opponent response as a conservative diagonal envelope for the
-            // existing propagated Y/(R-G)/(B-G) covariance contract.
-            const double pbrYGain = std::max(0.0, std::abs(static_cast<double>(yJacobian[0])));
-            const double pbrRgGain = std::hypot(
-                    static_cast<double>(rgJacobian[1]), static_cast<double>(rgJacobian[2]));
-            const double pbrBgGain = std::hypot(
-                    static_cast<double>(bgJacobian[1]), static_cast<double>(bgJacobian[2]));
-
-            const double clampedLook = std::clamp(pbrLuma, 0.0, 1.0);
-            const double lutPosition = clampedLook * 4095.0;
-            const int lutIndex = std::clamp(static_cast<int>(std::floor(lutPosition)), 0, 4095);
-            const int lutNext = std::min(4095, lutIndex + 1);
-            const double fraction = lutPosition - static_cast<double>(lutIndex);
-            const auto interpolate = [&](float ToneLutEntry::*member) -> double {
-                return static_cast<double>(toneLookLut[lutIndex].*member) * (1.0 - fraction) +
-                        static_cast<double>(toneLookLut[lutNext].*member) * fraction;
-            };
-            const double curvedLuma = interpolate(&ToneLutEntry::curvedLuma);
-            const double profileLumaDerivative = lutTotalDerivativeAt(lutIndex);
-            const double profileChromaScale = curvedLuma / std::max(pbrLuma, 1.0e-6);
-
-            const double sceneLinearUserExposureGain = static_cast<double>(exposureGain);
-            const double totalYGain = static_cast<double>(phase5FllfConservativePropagationGain) *
-                    sceneLinearUserExposureGain * pbrYGain * profileLumaDerivative;
-            const double totalRgGain = static_cast<double>(phase5FllfConservativePropagationGain) *
-                    sceneLinearUserExposureGain * pbrRgGain * profileChromaScale;
-            const double totalBgGain = static_cast<double>(phase5FllfConservativePropagationGain) *
-                    sceneLinearUserExposureGain * pbrBgGain * profileChromaScale;
-
-            actualToneDerivatives.push_back(interpolate(&ToneLutEntry::toneCurveDerivative));
-            actualSectionDerivatives.push_back(interpolate(&ToneLutEntry::sectionCurveDerivative));
-            actualGammaDerivatives.push_back(interpolate(&ToneLutEntry::gammaCurveDerivative));
-            actualTotalToneDerivatives.push_back(std::max(0.0, totalYGain));
-            actualToneRgJacobians.push_back(std::max(0.0, totalRgGain));
-            actualToneBgJacobians.push_back(std::max(0.0, totalBgGain));
-            actualToneChromaScales.push_back(std::max({0.0, totalRgGain, totalBgGain}));
+            const auto dy=numericAxisDerivative(phase5YAxis);
+            const auto dr=numericAxisDerivative(phase5RgAxis);
+            const auto db=numericAxisDerivative(phase5BgAxis);
+            // Compose the RGB-output derivatives with RGB -> (Y,R-G,B-G).
+            // Average J*C*J^T per sample, retaining cross-channel covariance.
+            std::array<double,9> jacobian{};
+            for (int c=0;c<3;c++) {
+                jacobian[3*c]=.2126*dy[c]+dr[c];
+                jacobian[3*c+1]=.7152*dy[c]-dr[c]-db[c];
+                jacobian[3*c+2]=.0722*dy[c]+db[c];
+            }
+            const auto predicted=bncam::spectra2::multiply(jacobian,residualNoiseState.postLinearDetail.covariance);
+            for (int k=0;k<9;k++) totalCovariance.values[k]+=predicted.values[k];
+            ++covarianceSamples;
+            const auto chroma=[](const cv::Vec3f& d){return std::hypot(d[0]-d[1],d[2]-d[1]);};
+            actualTotalToneDerivatives.push_back(std::abs(phase5LumaCpu(dy)));
+            actualToneChromaScales.push_back(std::max(chroma(dr),chroma(db)));
         }
 
-        residualNoiseState.toneCurveDerivative =
-                derivativeStatsFromSamples(std::move(actualToneDerivatives));
-        residualNoiseState.sectionCurveDerivative =
-                derivativeStatsFromSamples(std::move(actualSectionDerivatives));
-        residualNoiseState.gammaCurveDerivative =
-                derivativeStatsFromSamples(std::move(actualGammaDerivatives));
+        // All three look LUT stages are identity. Their derivative is one.
+        bncam::spectra2::DerivativeStats identity{};
+        identity.sampleCount=covarianceSamples;
+        residualNoiseState.toneCurveDerivative=identity;
+        residualNoiseState.sectionCurveDerivative=identity;
+        residualNoiseState.gammaCurveDerivative=identity;
         residualNoiseState.totalToneDerivative =
                 derivativeStatsFromSamples(std::move(actualTotalToneDerivatives));
         residualNoiseState.toneChromaScale =
                 derivativeStatsFromSamples(std::move(actualToneChromaScales));
-        const auto phase5ToneRgJacobian = derivativeStatsFromSamples(std::move(actualToneRgJacobians));
-        const auto phase5ToneBgJacobian = derivativeStatsFromSamples(std::move(actualToneBgJacobians));
-        residualNoiseState.postTone = bncam::spectra2::propagateOpponentGains(
-                residualNoiseState.postLinearDetail,
-                residualNoiseState.totalToneDerivative.rms,
-                phase5ToneRgJacobian.rms,
-                phase5ToneBgJacobian.rms,
-                "POST_PHASE5_FLLF_DISPLAY_MAPPER_PRE_PROFILE_COLOR",
-                "FLLF_CONSERVATIVE_STRICT_RATIO_PLUS_NUMERIC_PBR_NEUTRAL_Y_RG_BG_JACOBIANS",
-                0.86
-        );
+        if (covarianceSamples) {
+            for (double& value : totalCovariance.values) value/=double(covarianceSamples);
+            residualNoiseState.postTone=bncam::spectra2::makeState(
+                    "POST_RAW_DISPLAY_PROFILE","FLLF_BOUND_NUMERIC_DISPLAY_RGB_JACOBIAN",
+                    "APPROXIMATE",.86*residualNoiseState.postLinearDetail.confidence,totalCovariance);
+        } else {
+            residualNoiseState.postTone=residualNoiseState.postLinearDetail;
+        }
         residualNoiseState.tonePropagationMs = elapsedMs(tonePropagationStart);
     } else {
         // No active SPECTRA consumer and profile perceptual detail is exact identity.
@@ -8354,10 +8182,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.frameHeight = static_cast<std::uint32_t>(demosaicInputHeight);
         request.residentSceneGeneration = vulkanSceneObserver.residentSceneGeneration;
         // Explicit profile Exposure and HAL post-RAW sensitivity boost are transported as one
-        // scene-linear scalar. The shader applies it after FLLF and before PBR Neutral.
+        // scene-linear scalar. The shader applies it after FLLF and before the coordinated display shoulder.
         request.exposureGain = exposureGain;
         request.rawJpegBaseVibrance = neutralDefaultRaw ? -1.0f : 1.0f;
-        request.highlightReserve = neutralDefaultRaw ? rawReserve : 0.f;
+        request.highlightReserve = rawReserve;
         request.baselineSigma = baselineSigma;
         request.shoulderStart = 0.68f;
         request.shoulderStrength = 1.0f;
@@ -8473,58 +8301,15 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     // failed, do not invent a CPU local-tone implementation. Preserve the same final
                     // display mapper and explicit profile stage for a deterministic degraded reference.
                     const cv::Vec3f preKhronos = row[x] * exposureGain;
-                    const auto displayInput = neutralDefaultRaw
-                            ? bncam::color::mapSceneToKhronosInput({preKhronos[0],preKhronos[1],preKhronos[2]})
-                            : bncam::highlight::Rgb{preKhronos[0],preKhronos[1],preKhronos[2]};
-                    const auto softPbr = neutralDefaultRaw
-                            ? bncam::tone::softHighlightTone(displayInput,rawReserve) : displayInput;
-                    const cv::Vec3f pbr = neutralDefaultRaw
-                            ? cv::Vec3f(softPbr.r,softPbr.g,softPbr.b)
-                            : phase5PbrNeutralCpu({displayInput.r,displayInput.g,displayInput.b});
-                    if (neutralDefaultRaw && std::max({preKhronos[0],preKhronos[1],preKhronos[2]}) >= 0.8f) {
-                        defaultRawCpuKhronosPixels.fetch_add(1u, std::memory_order_relaxed);
-                        const float compression = std::max(0.0f, phase5LumaCpu(preKhronos)-phase5LumaCpu(pbr));
-                        float previous = defaultRawCpuKhronosMaxCompression.load(std::memory_order_relaxed);
-                        while (compression > previous && !defaultRawCpuKhronosMaxCompression.compare_exchange_weak(
-                                previous, compression, std::memory_order_relaxed)) {}
+                    float compression=0.f;
+                    row[x]=renderDisplayCpu(preKhronos,(2.f*x+1)/linearRgb.cols-1.f,
+                            (2.f*y+1)/linearRgb.rows-1.f,&compression);
+                    if (neutralDefaultRaw && std::max({preKhronos[0],preKhronos[1],preKhronos[2]})>=.8f) {
+                        defaultRawCpuKhronosPixels.fetch_add(1u,std::memory_order_relaxed);
+                        float previous=defaultRawCpuKhronosMaxCompression.load(std::memory_order_relaxed);
+                        while (compression>previous && !defaultRawCpuKhronosMaxCompression.compare_exchange_weak(
+                                previous,compression,std::memory_order_relaxed)) {}
                     }
-                    float r = pbr[0];
-                    float g = pbr[1];
-                    float b = pbr[2];
-                    const float lookLuma = std::max(1.0e-6f, phase5LumaCpu(pbr));
-
-                    // Explicit profile/user LUT only; automatic scene mapping is already complete.
-                    const float lutIdxF = std::clamp(lookLuma * 4095.0f, 0.0f, 4095.0f);
-                    const int lutIdx = static_cast<int>(lutIdxF);
-                    const float frac = lutIdxF - static_cast<float>(lutIdx);
-                    const int nextIdx = std::min(4095, lutIdx + 1);
-                    const float curvedLuma =
-                            toneLookLut[lutIdx].curvedLuma * (1.0f - frac) +
-                            toneLookLut[nextIdx].curvedLuma * frac;
-                    const float lookScale = curvedLuma / lookLuma;
-                    r *= lookScale;
-                    g *= lookScale;
-                    b *= lookScale;
-
-                    // Match Vulkan: contrast first, then baseline, then user saturation.
-                    if(std::abs(uiConfig.profileColorContrast)>=1.e-4f){
-                        float y=std::max(0.f,phase5LumaCpu({r,g,b}));
-                        float scale=y>1.e-6f?bncamProfileContrastCurve(y,uiConfig.profileColorContrast)/y:1.f;
-                        r*=scale; g*=scale; b*=scale;
-                    }
-                    const float displayY = std::max(0.f, phase5LumaCpu({r,g,b}));
-                    const float gain = bncam::baseline::rawColorGain(r,g,b,displayY,baselineSigma);
-                    r = displayY + (r-displayY)*gain;
-                    g = displayY + (g-displayY)*gain;
-                    b = displayY + (b-displayY)*gain;
-                    applyBncamProfileColorManagement(r, g, b, uiConfig, false, false);
-                    const auto softGamut=bncam::tone::softHighlightGamut({r,g,b});
-                    const cv::Vec3f mapped = neutralDefaultRaw
-                            ? cv::Vec3f(softGamut.r,softGamut.g,softGamut.b)
-                            : phase5CompressUnitGamutCpu(cv::Vec3f(r, g, b));
-                    row[x] = mapped;
-                    bncam::photo::linear(uiConfig.photographic,row[x][0],row[x][1],row[x][2],
-                            (2.f*x+1)/linearRgb.cols-1.f,(2.f*y+1)/linearRgb.rows-1.f);
                 }
             }
         });
@@ -9119,11 +8904,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; totalPostFllfExposureGain=" << exposureGain
             << "; automaticGlobalToneCurveActive=false"
             << "; automaticPostCcmCameraLookActive=false"
-            << "; phase5ToneArchitecture=LOG2_LUMA__PHYSICAL_NOISE_AWARE_FLLF__STRICT_YNEW_YOLD_ALPHA_1__KHRONOS_PBR_NEUTRAL"
+            << "; phase5ToneArchitecture=LOG2_LUMA__PHYSICAL_NOISE_AWARE_FLLF__STRICT_YNEW_YOLD_ALPHA_1__C1_LUMA_PEAK"
             << "; phase5FllfDomain=SCENE_LINEAR_RGB_TO_PURE_LOG2_REC709_LUMA"
             << "; phase5FllfRgbReconstruction=STRICT_LUMINANCE_RATIO_ALPHA_1"
             << "; phase5FllfStrictRatioAlpha=" << 1.0f
-            << "; phase5DisplayMapper=KHRONOS_PBR_NEUTRAL"
+            << "; phase5DisplayMapper=C1_LUMA_PEAK"
             << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB"
             << "; phase5DisplayMapperOutput=DISPLAY_LINEAR"
             << "; phase5ProfileControlsStage=SATURATION_BEFORE_FINAL_GAMUT__DETAIL_ON_RENDERED_RGB"
@@ -9143,7 +8928,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fllfPhysicalNoiseSigmaY=" << phase5FllfPhysicalNoiseSigmaY
             << "; fllfNoiseModelConfidence=" << phase5FllfNoiseModelConfidence
             << "; fllfNoisePressure=" << fllfPlan.noisePressure
-            << "; postToneNoiseJacobianOwner=NUMERIC_KHRONOS_PBR_NEUTRAL_Y_RG_BG_OPPONENT"
+            << "; postToneNoiseJacobianOwner=FLLF_BOUND_NUMERIC_DISPLAY_RGB_JACOBIAN"
             << "; localToneEnabled=" << "false"
             << "; localToneBackend=" << "RETIRED_PHASE5_FLLF_SINGLE_TONE_OWNER"
             << "; localToneAdjustedPixels=" << vulkanTone.localToneAdjustedPixels
@@ -9175,7 +8960,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase11LinearDetailScratchBytes=0"
             << "; phase12PerceptualDetailEnabled=" << (perceptualDetailPlan.enabled ? "true" : "false")
             << "; phase12PerceptualDetailAuthoritySource=" << perceptualDetailPlan.authoritySource
-            << "; phase12PerceptualDetailRuntimeOrder=POST_LOG2_FLLF_PBR_NEUTRAL_PROFILE_COLOR_BEFORE_OUTPUT_ARTIFACTS"
+            << "; phase12PerceptualDetailRuntimeOrder=POST_LOG2_FLLF_C1_LUMA_PEAK_PROFILE_COLOR_BEFORE_OUTPUT_ARTIFACTS"
             << "; phase12PerceptualDetailAuthority=" << perceptualDetailPlan.authority
             << "; phase12PerceptualDetailRadius=" << perceptualDetailPlan.radius
             << "; phase12PerceptualDetailEmphasis=" << perceptualDetailPlan.detail
@@ -9238,8 +9023,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; gpuToneChroma=" << vulkanTone.toneChroma
             << "; gpuGamutChroma=" << vulkanTone.gamutChroma
             << "; gpuRenderedChroma=" << vulkanTone.renderedChroma
-            << "; defaultRawSceneColorDomain=" << (neutralDefaultRaw ? "SIGNED_LINEAR_SRGB_D65" : "LEGACY")
-            << "; defaultRawLowerGamutOwner=" << (neutralDefaultRaw ? "POST_FLLF_KHRONOS_DISPLAY_ENTRANCE" : "POST_CCM")
+            << "; defaultRawSceneColorDomain=" << "SIGNED_LINEAR_SRGB_D65"
+            << "; defaultRawLowerGamutOwner=" << "POST_FLLF_DISPLAY_ENTRANCE"
             << "; defaultRawExactCamera2PairPreserved=" << (preserveExactCamera2Pair ? "true" : "false")
             << "; defaultRawHighlightPolicy=" << (neutralDefaultRaw ? "ALL_CFA_CHANNEL_LOSS" : "LEGACY")
             << "; defaultRawClipEvidenceDomain=PRE_FINALIZE_CFA_2X2_PIXEL_COVERAGE"
@@ -9900,11 +9685,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; rawAutomaticBlackAnchorApplied=false"
             << "; automaticGlobalToneCurveActive=false"
             << "; automaticPostCcmCameraLookActive=false"
-            << "; phase5ToneArchitecture=LOG2_LUMA__PHYSICAL_NOISE_AWARE_FLLF__STRICT_YNEW_YOLD_ALPHA_1__KHRONOS_PBR_NEUTRAL"
+            << "; phase5ToneArchitecture=LOG2_LUMA__PHYSICAL_NOISE_AWARE_FLLF__STRICT_YNEW_YOLD_ALPHA_1__C1_LUMA_PEAK"
             << "; phase5FllfDomain=SCENE_LINEAR_RGB_TO_PURE_LOG2_REC709_LUMA"
             << "; phase5FllfRgbReconstruction=STRICT_LUMINANCE_RATIO_ALPHA_1"
             << "; phase5FllfStrictRatioAlpha=" << 1.0f
-            << "; phase5DisplayMapper=KHRONOS_PBR_NEUTRAL"
+            << "; phase5DisplayMapper=C1_LUMA_PEAK"
             << "; phase5DisplayMapperInput=FLLF_SCENE_LINEAR_RGB"
             << "; phase5DisplayMapperOutput=DISPLAY_LINEAR"
             << "; phase5ProfileControlsStage=SATURATION_BEFORE_FINAL_GAMUT__DETAIL_ON_RENDERED_RGB"
@@ -9931,7 +9716,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fllfPhysicalNoiseSigmaY=" << phase5FllfPhysicalNoiseSigmaY
             << "; fllfNoiseModelConfidence=" << phase5FllfNoiseModelConfidence
             << "; fllfNoiseAwareCoring=LOG2_SIGMA_FROM_PROPAGATED_SCENE_LINEAR_COVARIANCE"
-            << "; postToneNoiseJacobianOwner=NUMERIC_KHRONOS_PBR_NEUTRAL_Y_RG_BG_OPPONENT"
+            << "; postToneNoiseJacobianOwner=FLLF_BOUND_NUMERIC_DISPLAY_RGB_JACOBIAN"
             << "; localToneEnabled=" << "false"
             << "; localToneBackend=" << "RETIRED_PHASE5_FLLF_SINGLE_TONE_OWNER"
             << "; localToneAdjustedPixels=" << vulkanTone.localToneAdjustedPixels
@@ -10164,9 +9949,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; vulkanToneAttempted=" << (vulkanTone.attempted ? "true" : "false")
             << "; vulkanToneExecutionSucceeded=" << (vulkanTone.success ? "true" : "false")
             << "; vulkanToneUsedForOutput=" << (vulkanToneApplied ? "true" : "false")
-            << "; toneMapperRequested=" << "KHRONOS_PBR_NEUTRAL"
+            << "; toneMapperRequested=" << "C1_LUMA_PEAK"
             << "; toneMapperResolved="
-            << (vulkanToneApplied ? "KHRONOS_PBR_NEUTRAL_VULKAN_RESIDENT" : "KHRONOS_PBR_NEUTRAL_CPU_FAILURE_REFERENCE")
+            << (vulkanToneApplied ? "C1_LUMA_PEAK_VULKAN_RESIDENT" : "C1_LUMA_PEAK_CPU_FAILURE_REFERENCE")
             << "; profileToneAuthority=none"
             << "; profileSaturation=" << uiConfig.profileColorSaturation
             << "; vulkanToneStatus=" << vulkanTone.status
@@ -10560,8 +10345,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; partialHighlightRadiancePolicy=" << (neutralDefaultRaw
                     ? "PRE_WB_MULTISCALE_EDGE_AWARE_CHANNEL_GRADIENT_RECONSTRUCTION" : "DISABLED")
             << "; rawReserve=" << rawReserve << "; rampSupport=" << rampSupport
-            << "; rawHighlightShoulderStart=" << (neutralDefaultRaw ? 0.60f : 0.76f)
-            << "; rawHighlightDetailShoulder=" << (neutralDefaultRaw ? "C1_LUMA_PEAK_SECANT" : "LEGACY")
+            << "; rawHighlightShoulderStart=" << 0.60f
+            << "; rawHighlightDetailShoulder=" << "C1_LUMA_PEAK_SECANT"
             << "; phase9WbAboveUnityWithoutSensorClipPixels="
             << phase9ColorDebug.wbAboveUnityWithoutSensorClipPixels
             << "; phase9WbOverUnityPreserved=true"
@@ -10571,7 +10356,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase9ProtectedMagentaRiskPixels=" << phase9ColorDebug.protectedMagentaRiskPixels
             << "; phase9SceneLinearOverUnityPixels=" << phase9ColorDebug.sceneLinearOverUnityPixels
             << "; phase9SceneLinearOverUnityPreserved=true"
-            << "; phase9ToneOutputClippingOwner=PHASE5_PBR_NEUTRAL_FINAL_DISPLAY_MAPPER"
+            << "; phase9ToneOutputClippingOwner=PHASE5_C1_LUMA_PEAK_FINAL_DISPLAY_MAPPER"
             << "; phase9LegacyPostCcmRecoveryOwner=false"
             << "; phase9LegacyRawPostToneNeutralizerOwner=false"
             << "; phase9NoGlobalDesaturation=true"

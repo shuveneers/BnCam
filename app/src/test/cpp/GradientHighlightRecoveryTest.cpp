@@ -58,6 +58,16 @@ int main(){
         [](int,int){return Rgb{.68f,.36f,.9f};},[](int,int){return Rgb{1,1,1};});
     assert(recoveredLamp.r==lamp.r && recoveredLamp.g==lamp.g && recoveredLamp.b>=1);
     assert(recoveredLamp.b<1.5f); // No unbounded coloured streak from the neighbourhood.
+    // Guide confidence crossing on a coloured highlight must not change
+    // the recovered radiance discontinuously when the strongest plane flips.
+    Rgb lastGuide{};
+    for(int i=-100;i<=100;i++) {
+        float t=.0001f*i;
+        Rgb result=reconstructHighlight(0,0,{.85f,.45f,1},{.8f+t,.8f-t,0},{2,1,1.5f},
+            [](int,int){return Rgb{.7f,.36f,.91f};},[](int,int){return Rgb{1,1,1};});
+        if(i>-100) assert(distance(lastGuide,result)<.001f);
+        lastGuide=result;
+    }
     // Continuous gamut shoulder preserves both luma and opponent hue direction.
     float last=-1;
     for(int i=0;i<10000;++i){

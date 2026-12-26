@@ -20,8 +20,8 @@ class NeutralRawColorSourceContractTest {
         assertTrue(policy.contains("in.pairedForwardTransformReady"))
         assertTrue(policy.contains("in.genuineHueSatMapAvailable"))
         assertFalse(tone.contains("pc.rawJpegBaseVibrance >= 0.0"))
-        assertTrue(tone.split("rawColorGain(").size == 2)
-        assertTrue(isp.split("bncam::baseline::rawColorGain(").size == 2)
+        assertTrue(tone.split("rawSceneColorGain(").size == 2)
+        assertTrue(isp.split("bncam::baseline::rawSceneColorGain(").size == 2)
         for (stored in listOf(-1f, 0f, .8f, 1f)) {
             val tuning = ProfileColorTuning(saturation = stored)
             assertTrue(tuning.sanitized().saturation == stored)
