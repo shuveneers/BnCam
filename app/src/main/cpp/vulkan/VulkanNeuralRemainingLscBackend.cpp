@@ -1,3 +1,4 @@
+#include "VulkanPipelineCacheRegistry.h"
 #include "VulkanNeuralRemainingLscBackend.h"
 
 #ifndef BNCAM_VMA_HEADER_AVAILABLE
@@ -278,7 +279,7 @@ bool VulkanNeuralRemainingLscBackend::initializeLocked(
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipelineInfo.stage = stage;
     pipelineInfo.layout = pipelineLayout_;
-    if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1u, &pipelineInfo, nullptr, &pipeline_) != VK_SUCCESS) {
+    if (bncam::vulkan::VulkanPipelineCacheRegistry::createComputePipelines(device, 1u, &pipelineInfo, nullptr, &pipeline_) != VK_SUCCESS) {
         failureReason = "vkCreateComputePipelines_remaining_lsc_failed";
         destroyLocked(device);
         return false;
@@ -381,6 +382,8 @@ NeuralRemainingLscResult VulkanNeuralRemainingLscBackend::execute(
     return result;
 #else
     std::lock_guard<std::mutex> lock(mutex_);
+    residentOutputGeneration_=0;
+    residentOutputBytes_=0;
     std::string failure;
     if (!initializeLocked(device, commandPool, failure)) {
         result.status = "REMAINING_LSC_INITIALIZATION_FAILED";
@@ -398,9 +401,9 @@ NeuralRemainingLscResult VulkanNeuralRemainingLscBackend::execute(
 
     const std::uint32_t autoStride = autoStrideFor(request.frameWidth, request.frameHeight);
     const std::uint32_t autoColumns = request.frameWidth >= 9u
-            ? ((request.frameWidth - 9u) / autoStride) + 1u : 0u;
+            ? (((request.frameWidth - 9u) / autoStride) + 1u) & ~1u : 0u;
     const std::uint32_t autoRows = request.frameHeight >= 9u
-            ? ((request.frameHeight - 9u) / autoStride) + 1u : 0u;
+            ? (((request.frameHeight - 9u) / autoStride) + 1u) & ~1u : 0u;
     const std::uint64_t autoCount = request.collectAutoSceneMetrics
             ? static_cast<std::uint64_t>(autoColumns) * autoRows : 0u;
     const std::uint64_t autoBytes = std::max<std::uint64_t>(

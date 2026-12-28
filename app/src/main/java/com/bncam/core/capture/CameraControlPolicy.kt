@@ -1,6 +1,7 @@
 package com.bncam.core.capture
 
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 enum class MeteringMode(val settingValue: String) {
     AUTO_DEFAULT_AE("Auto"),
@@ -192,6 +193,15 @@ data class ExposurePlan(
 }
 
 object CameraExposurePolicy {
+    /** One Camera2 index for both explicit EV settings. A zero-only range is unsupported. */
+    fun compensationIndex(ev: Float, stepEv: Float, lower: Int, upper: Int): Int? {
+        if (!ev.isFinite() || !stepEv.isFinite() || stepEv <= 0f ||
+            lower > 0 || upper < 0 || lower == upper) return null
+        val steps = (kotlin.math.abs(ev)/stepEv).roundToInt()
+        return (if (ev < 0) -steps else steps).coerceIn(lower,upper)
+    }
+
+
     fun priority(plan: ExposurePlan, fixedIso: Boolean, product: Double, bounds: ExposureBounds): ExposurePlan {
         val iso = plan.sensitivityIso ?: return plan
         val time = plan.exposureTimeNs ?: return plan

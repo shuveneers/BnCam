@@ -37,7 +37,7 @@ class RawMultiFrameGpuResidencySourceContractTest {
         assertTrue(runtime.contains("rawMultiFrameBackend_.execute("))
         assertTrue(runtime.contains("markGpuStalled(\"RAW_MULTIFRAME_RESIDENT\")"))
         assertTrue(backend.contains("submissionMayRemainInFlight=true"))
-        assertTrue(backend.contains("vkFreeCommandBuffers(device,commandPool,1,&cmd)"))
+        assertTrue(backend.contains("vkFreeCommandBuffers(device, submissionCommandPool_, 1u, &reusableCommandBuffer_)"))
     }
 
     @Test
@@ -50,14 +50,14 @@ class RawMultiFrameGpuResidencySourceContractTest {
         assertTrue(backend.contains("fineRadius=(std::min(4u,maxShift)/2u)*2u"))
         assertTrue(backend.contains("rev.accepted?spectra_temporal::forwardBackwardConsistency"))
         assertTrue(backend.contains(":0.0f"))
-        assertTrue(backend.contains("request.spectra.enabled && fb < 0.08f"))
+        assertTrue(backend.contains("minimumForwardBackward = request.computationalHdr ? 0.12f : 0.08f"))
         assertTrue(backend.contains("forward_backward_inconsistent"))
         assertTrue(backend.contains("obs.supportWeight=obs.supportWeight*(0.65f+0.35f*sr.repeatedSupportConfidence)"))
         assertFalse(backend.contains("std::clamp(obs.supportWeight"))
         assertTrue(shader.contains("((dx & 1) == 0) && ((dy & 1) == 0)"))
-        assertTrue(shader.contains("scoreBuf.scores[candidate]"))
+        assertTrue(shader.contains("scoreBuf.scores[3u*candidate]"))
         assertTrue(shader.contains("void reduceBestCandidate()"))
-        assertTrue(shader.contains("resultBuf.bestResult[0]"))
+        assertTrue(shader.contains("resultBuf.bestResult[t]"))
         assertFalse(shader.contains("imageStore"))
     }
 
@@ -67,9 +67,9 @@ class RawMultiFrameGpuResidencySourceContractTest {
         val backend = source("src/main/cpp/vulkan/VulkanRawMultiFrameBackend.cpp")
         assertTrue(shader.contains("uint pixel0 = wordIndex * 2u"))
         assertTrue(shader.contains("finalBuf.words[wordIndex] ="))
-        assertTrue(shader.contains("atomicMin(finalStatsBuf.values[0], v0)"))
-        assertTrue(shader.contains("atomicMax(finalStatsBuf.values[1], v0)"))
-        assertTrue(shader.contains("atomicAdd(finalStatsBuf.values[2], 1u)"))
+        assertTrue(shader.contains("atomicMin(finalStatsBuf.values[0],bins[0])"))
+        assertTrue(shader.contains("atomicMax(finalStatsBuf.values[1],bins[1])"))
+        assertTrue(shader.contains("atomicAdd(finalStatsBuf.values[2],bins[2])"))
         assertTrue(backend.contains("finalRawSaturatedCount"))
         assertTrue(backend.contains("finalRawSaturatedPct"))
         assertTrue(backend.contains("cpuAlignment=false"))

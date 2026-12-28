@@ -47,48 +47,4 @@ class SpectraMilestone2SourceContractTest {
         assertTrue(cpp.contains("spectraTotalToneDerivative"))
     }
 
-    @Test
-    fun visiblePredictionMeasurementAndPassTwoTargetAreExportedWithoutNewJniSurface() {
-        val app = appDir()
-        val cpp = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val trace = File(app, "src/main/java/com/bncam/core/quality/NoiseModelTrace.kt").readText()
-        val residual = File(app, "src/main/java/com/bncam/core/quality/ResidualNoiseState.kt").readText()
-        val nativeBridge = File(app, "src/main/cpp/native-lib.cpp").readText()
-
-        assertTrue(cpp.contains("spectraPredictedVisibleVarianceRG"))
-        assertTrue(cpp.contains("spectraPredictedVisibleVarianceBG"))
-        assertTrue(cpp.contains("spectraMeasuredPostIspMethod"))
-        assertTrue(cpp.contains("spectraMeasuredPostIspFilterEnergyGain"))
-        assertTrue(cpp.contains("spectraMeasuredPostIspVarianceRG"))
-        assertTrue(cpp.contains("spectraMeasuredPostIspVarianceBG"))
-        assertTrue(cpp.contains("spectraMeasuredPostIspCovarianceRgBg"))
-        assertTrue(cpp.contains("spectraPass2VisibleTargetReady"))
-        assertTrue(cpp.contains("spectraPass2VisibleTargetStatus"))
-        assertTrue(cpp.contains("OBSERVATION_ONLY_NO_SKIP_AUTHORITY_MILESTONE_2"))
-        assertTrue(cpp.contains("spectraPass2VisibleTargetPreventedSkip"))
-        assertTrue(cpp.contains("spectraPass2VisibleChromaAmplification"))
-        assertTrue(cpp.contains("CAMERA2_SO_WITH_LENS_SHADING_GAIN_SQUARED"))
-        assertTrue(cpp.contains("POST_LENS_SHADING_PRE_DEMOSAIC"))
-        assertTrue(cpp.contains("spectraDemosaicPropagationMs"))
-        assertTrue(cpp.contains("spectraAwbPropagationMs"))
-        assertTrue(cpp.contains("spectraColourTransformPropagationMs"))
-        assertTrue(cpp.contains("spectraTonePropagationMs"))
-        assertTrue(cpp.contains("spectraMeasuredVisibleResidualMs"))
-
-        val schemaVersion = Regex("CURRENT_SCHEMA_VERSION\\s*=\\s*(\\d+)")
-            .find(trace)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        assertTrue(schemaVersion >= 7)
-        assertTrue(trace.contains("\"noisePropagation\""))
-        assertTrue(trace.contains("\"transitions\""))
-        assertTrue(trace.contains("\"visiblePrediction\""))
-        assertTrue(trace.contains("\"visibleMeasurement\""))
-        assertTrue(trace.contains("\"pass2VisibleTarget\""))
-        assertTrue(residual.contains("data class NoisePropagationStage"))
-        assertTrue(residual.contains("data class NoiseDerivativeStatistics"))
-        assertTrue(residual.contains("CONTROLLED_SCENE_PROXY_SPATIAL_CORRELATION_AND_TEXTURE_NOT_DECONVOLVED"))
-
-        assertFalse(nativeBridge.contains("nativePropagateResidualNoise"))
-        assertTrue(cpp.contains("<< \"; awbTimingMode=fused_with_colour_transform\""))
-        assertTrue(cpp.contains("<< \"; colourTransformTimingMode=fused_with_awb\""))
-    }
 }

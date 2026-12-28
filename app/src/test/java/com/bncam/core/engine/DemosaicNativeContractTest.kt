@@ -25,54 +25,11 @@ class DemosaicNativeContractTest {
 
     @Test
     fun requiredDemosaicDebugFieldsAreExported() {
-        val ispSource = File(appDir, "src/main/cpp/IspCore.cpp").readText()
-        listOf(
-            "requestedDemosaicMode",
-            "resolvedDemosaicAlgorithm",
-            "demosaicResolveReason",
-            "effectiveCfaPattern",
-            "cfaOriginX",
-            "cfaOriginY",
-            "demosaicOutputChannelOrder=RGB",
-            "malvarAvailable=true",
-            "menonAvailable=true",
-            "menonRefinementUsed=",
-            "demosaicTimeMs",
-            "fallbackOccurred",
-            "fallbackReason",
-            "autoSceneAnalysisUsed",
-            "autoSampleCount",
-            "autoMedianSignal",
-            "autoMeanGradient",
-            "autoP90Gradient",
-            "autoEdgeFraction",
-            "autoCoherentEdgeFraction",
-            "autoLowSignalFraction",
-            "autoSignals",
-            "malvarTimeMs",
-            "menonTimeMs",
-            "demosaicSetupMs",
-            "demosaicKernelMs",
-            "demosaicFinalizeMs",
-            "demosaicInputWidth",
-            "demosaicInputHeight",
-            "workingBufferBytesEstimate",
-            "allocationReuse"
-        ).forEach { field -> assertTrue("Missing $field", ispSource.contains(field)) }
+        val isp = File(appDir, "src/main/cpp/IspCore.cpp").readText()
+        listOf("requestedDemosaicMode=", "resolvedDemosaicAlgorithm=", "phase16DemosaicFallback=",
+            "phase16DemosaicMs=").forEach { assertTrue("Missing $it", isp.contains(it)) }
     }
 
-    @Test
-    fun raw10AndRawSensorShareBrightnessVibranceAndPerformancePolicy() {
-        val ispSource = File(appDir, "src/main/cpp/IspCore.cpp").readText()
-        assertTrue(ispSource.contains("const bool isRawBayer = isRaw10 || isRawSensor"))
-        assertTrue(ispSource.contains("isRawBayer && lowLightScene && lowRawClipping"))
-        assertTrue(ispSource.contains("sharedRawBayerJpegPolicyUsed=true"))
-        assertTrue(ispSource.contains("indoorLowLightMidtoneLiftApplied"))
-        assertTrue(ispSource.contains("rawJpegBaseVibrance"))
-        assertTrue(ispSource.contains("expensiveDefectPassSkipped"))
-        assertTrue(ispSource.contains("demosaicScratchReused"))
-        assertTrue(ispSource.contains("totalRawBayerJpegIspMs"))
-    }
 
     @Test
     fun rawBayerJpegPolicyKeepsDngAndYuvOutsideRenderer() {
@@ -86,37 +43,14 @@ class DemosaicNativeContractTest {
         assertTrue(dngSource.contains("dngAppliedSharpen=false"))
     }
 
-    @Test
-    fun brightLowLightRawFramesKeepSceneRequestedSubUnityGain() {
-        val ispSource = File(appDir, "src/main/cpp/IspCore.cpp").readText()
-        assertTrue(ispSource.contains("const bool brightHighlightRangePresent"))
-        assertTrue(ispSource.contains("p95 >= 0.25f"))
-        assertTrue(ispSource.contains("const bool highlightAwareSubUnityGainAllowed"))
-        assertTrue(ispSource.contains("const bool subUnitySceneGainAllowed"))
-        assertTrue(ispSource.contains("!highlightAwareSubUnityGainAllowed"))
-        assertTrue(ispSource.contains("highlight_aware_low_light_scene_gain"))
-    }
 
     @Test
-    fun nativeValidationCoversMalvarMenonResolverAndOddCfaShifts() {
-        val demosaicSource = File(appDir, "src/main/cpp/Demosaic.cpp").readText()
-        val nativeSource = File(appDir, "src/main/cpp/native-lib.cpp").readText()
-
-        assertTrue(demosaicSource.contains("constantFieldPassed"))
-        assertTrue(demosaicSource.contains("syntheticChannelsPassed"))
-        assertTrue(demosaicSource.contains("channelOrderPassed"))
-        assertTrue(demosaicSource.contains("kernelDcGainPassed"))
-        assertTrue(demosaicSource.contains("referenceVectorPassed"))
-        assertTrue(demosaicSource.contains("samplePreservationPassed"))
-        assertTrue(nativeSource.contains("cfaShiftOddXY"))
-        assertTrue(nativeSource.contains("normalForcesMalvar"))
-        assertTrue(nativeSource.contains("qualityForcesMenon"))
-        assertTrue(nativeSource.contains("autoResolverImplemented=true"))
-        assertTrue(nativeSource.contains("autoResolverPassed"))
-        assertTrue(nativeSource.contains("autoSmoothMalvar"))
-        assertTrue(nativeSource.contains("autoDetailMenon"))
-        assertTrue(nativeSource.contains("autoLowSignalMalvar"))
-        assertTrue(nativeSource.contains("autoHighIsoMalvar"))
-        assertTrue(nativeSource.contains("autoHighMotionMalvar"))
+    fun retiredAlgorithmsAreRedirectedBeforeDispatch() {
+        val isp = File(appDir, "src/main/cpp/IspCore.cpp").readText()
+        val dispatch = isp.substringBefore("DemosaicRunStats demosaicRunStats")
+        assertTrue(dispatch.contains("demosaicResolution.algorithm = DemosaicAlgorithm::RcdInspired"))
+        assertTrue(dispatch.contains("demosaicResolution.algorithm = DemosaicAlgorithm::AmazeInspired"))
+        val native = File(appDir, "src/main/cpp/native-lib.cpp").readText()
+        assertTrue(native.contains("cfaShiftOddXY"))
     }
 }

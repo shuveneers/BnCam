@@ -42,6 +42,7 @@ if(BNCAM_GLSLC)
                     -DSYMBOL=${_SYMBOL}
                     -P "${CMAKE_CURRENT_LIST_DIR}/EmbedSpirv.cmake"
             DEPENDS
+                    "${_BNCAM_NEURAL_VULKAN_DIR}/shaders/RawStatistics.h"
                     "${_BNCAM_NEURAL_VULKAN_DIR}/shaders/${_NAME}.comp"
                     "${CMAKE_CURRENT_LIST_DIR}/EmbedSpirv.cmake"
             VERBATIM

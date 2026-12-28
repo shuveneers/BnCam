@@ -41,7 +41,8 @@ data class CaptureSelectionSettings(
     val useAlignableOnly: Boolean,
     val discardFirst: Boolean,
     val preferRecent: Boolean,
-    val ignoreStale: Boolean
+    val ignoreStale: Boolean,
+    val focusSelection: Boolean = true
 )
 
 data class CaptureMergeSettings(
@@ -219,7 +220,8 @@ class CaptureRecipe private constructor(
                 "useAlignableOnly" to executionSettings.selection.useAlignableOnly,
                 "discardFirst" to executionSettings.selection.discardFirst,
                 "preferRecent" to executionSettings.selection.preferRecent,
-                "ignoreStale" to executionSettings.selection.ignoreStale
+                "ignoreStale" to executionSettings.selection.ignoreStale,
+                "focusSelection" to executionSettings.selection.focusSelection
             ),
             "mergeSettings" to linkedMapOf(
                 "subPixel" to executionSettings.merge.subPixel,

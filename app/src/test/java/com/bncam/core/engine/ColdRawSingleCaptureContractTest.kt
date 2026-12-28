@@ -20,13 +20,13 @@ class ColdRawSingleCaptureContractTest {
 
     @Test
     fun rawSingleBypassesWarmReadinessAndAcceptsEmptyRing() {
-        val gate = manager.substringAfter("val pipelineReady = if (rawSingle)")
+        val gate = manager.substringAfter("val pipelineReady = if (rawSingle || normalRawMulti)")
             .substringBefore("else if (pinnedAnchorCanOwnAdmission)")
         assertTrue(gate.contains("requireWarmBuffer = false"))
         assertFalse(gate.contains("waitForPipelineReadyForCapture"))
 
         val rawRoute = manager.substringAfter(
-            "check(pipelineGeneration == singleProducerGeneration) { \"RAW single producer changed\" }"
+            "check(pipelineGeneration == singleProducerGeneration) { \"RAW producer changed\" }"
         ).substringBefore(
             "if (!rawSingle && effectiveCaptureStrategy == CaptureStrategy.SINGLE_FRAME_ZSL"
         )
@@ -71,7 +71,7 @@ class ColdRawSingleCaptureContractTest {
 
     @Test
     fun selectedRawAnchorIsReservedThroughRunnerDispatch() {
-        assertTrue(manager.contains("reservedAnchor = preleasedSingleAnchor?.lease?.takeIf { rawSingle }"))
+        assertTrue(manager.contains("reservedAnchor = preleasedSingleAnchor?.lease?.takeIf { rawSingle || dedicatedFlashStill }"))
         assertTrue(manager.contains("preleasedSingleAnchor!!.frame.controlRequestEpoch"))
         assertFalse(manager.contains("reservedAnchor = coldSingleAnchor"))
         assertFalse(manager.contains("coldSingleAnchor?.release()"))

@@ -36,7 +36,7 @@ void main() {
     // One invocation owns one complete 32-bit output word (two RAW16 samples). The previous
     // pixel-per-invocation read/modify/write scheme allowed adjacent invocations to race on the
     // same storage-buffer word.
-    uint outWordIdx = gl_GlobalInvocationID.x;
+    uint outWordIdx = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x);
     uint totalPixels = pc.width * pc.height;
     uint totalWords = (totalPixels + 1u) / 2u;
     if (outWordIdx >= totalWords) return;

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "RawStatistics.h"
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer AnchorRawBuffer { uint anchorWords[]; } anchorBuf;
@@ -23,8 +25,11 @@ layout(push_constant) uniform PushConstants {
     float black2;
     float black3;
     uint mode;
+    vec4 shot; // in local site order
+    vec4 readNoise;
 } pc;
 
+shared vec2 rejected[64];
 shared float sumA[64];
 shared float sumB[64];
 shared float sumAA[64];
@@ -72,7 +77,7 @@ void reduceBestCandidate() {
     float best = -1.0;
     uint bestIndex = 0u;
     for (uint i = lane; i < candidateCount; i += 64u) {
-        vec4 score = scoreBuf.scores[i];
+        vec4 score = scoreBuf.scores[3u*i];
         if (isnan(score.z) || isinf(score.z) || score.w < 64.0) continue;
         if (score.z > best) {
             best = score.z;
@@ -90,8 +95,8 @@ void reduceBestCandidate() {
         barrier();
     }
     if (lane == 0u) {
-        resultBuf.bestResult[0] = reduceResponse[0] >= 0.0
-                ? scoreBuf.scores[reduceIndex[0]]
+        for(uint t=0u;t<3u;t++) resultBuf.bestResult[t] = reduceResponse[0] >= 0.0
+                ? scoreBuf.scores[3u*reduceIndex[0]+t]
                 : vec4(0.0, 0.0, 0.0, 0.0);
     }
 }
@@ -118,20 +123,25 @@ void scoreCandidate() {
 
     bool shiftValid = abs(dx) <= int(pc.maxShift) && abs(dy) <= int(pc.maxShift) &&
             ((dx & 1) == 0) && ((dy & 1) == 0);
+    vec2 bad=vec2(0);
     if (shiftValid) {
         uint step = max(4u, pc.sampleStep);
-        uint xCount = max(1u, (pc.width + step - 1u) / step);
-        uint yCount = max(1u, (pc.height + step - 1u) / step);
-        uint totalSamples = xCount * yCount;
-        for (uint sampleIndex = lane; sampleIndex < totalSamples; sampleIndex += 64u) {
-            int x = int((sampleIndex % xCount) * step + step / 2u);
-            int y = int((sampleIndex / xCount) * step + step / 2u);
-            if (x < 4 || y < 4 || x >= int(pc.width) - 4 || y >= int(pc.height) - 4) continue;
-            int sx = x - dx;
-            int sy = y - dy;
-            if (sx < 4 || sy < 4 || sx >= int(pc.width) - 4 || sy >= int(pc.height) - 4) continue;
-            float av = normalizedAnchor(x, y);
-            float bv = normalizedSupport(sx, sy);
+        // Interleave four independent NCC reductions. Same number of reads
+        // as the old one-site lattice, with adaptive density for small crops.
+        uint cols=min((pc.width-8u)/2u,max(12u,(pc.width+step)/(2u*step)));
+        uint rows=min((pc.height-8u)/2u,max(12u,(pc.height+step)/(2u*step)));
+        for(uint k=lane;k<4u*cols*rows;k+=64u){
+            uint site=k&3u, i=(k/4u)%cols, j=k/(4u*cols);
+            uint seed=spatialHash(i,j);
+            int x=int(4u+cellAxis(i,cols,pc.width-8u,seed)+site%2u);
+            int y=int(4u+cellAxis(j,rows,pc.height-8u,seed>>16u)+site/2u);
+            int sx=x-dx, sy=y-dy;
+            if(sx<4 || sy<4 || sx>=int(pc.width)-4 || sy>=int(pc.height)-4) continue;
+            float av=normalizedAnchor(x,y), bv=normalizedSupport(sx,sy);
+            if(av>=1.0 || bv>=1.0){ bad.x++;continue; }
+            float z=min(av,bv);
+            float quant=1.0/max(1.0,pc.whiteLevel-phaseBlack(x,y));
+            if(z*z<=4.0*max(quant*quant/12.0,pc.shot[site]*z+pc.readNoise[site])){bad.y++;continue;}
             a += av;
             b += bv;
             aa += av * av;
@@ -141,6 +151,7 @@ void scoreCandidate() {
         }
     }
 
+    rejected[lane]=bad;
     sumA[lane] = a;
     sumB[lane] = b;
     sumAA[lane] = aa;
@@ -149,8 +160,9 @@ void scoreCandidate() {
     sampleCount[lane] = n;
     barrier();
 
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 32u; stride >= 4u; stride >>= 1u) {
         if (lane < stride) {
+            rejected[lane]+=rejected[lane+stride];
             sumA[lane] += sumA[lane + stride];
             sumB[lane] += sumB[lane + stride];
             sumAA[lane] += sumAA[lane + stride];
@@ -162,18 +174,26 @@ void scoreCandidate() {
     }
 
     if (lane == 0u) {
-        float response = 0.0;
-        float count = sampleCount[0];
-        if (shiftValid && count >= 64.0) {
-            float meanA = sumA[0] / count;
-            float meanB = sumB[0] / count;
-            float varA = max(0.0, sumAA[0] - count * meanA * meanA);
-            float varB = max(0.0, sumBB[0] - count * meanB * meanB);
-            float cov = sumAB[0] - count * meanA * meanB;
-            float denom = sqrt(max(1.0e-12, varA * varB));
-            response = clamp(cov / denom, 0.0, 1.0);
+        float response=0.0,count=0.0,channels=0.0;
+        vec4 coverage=vec4(0);
+        vec2 dropped=vec2(0);
+        for(int ch=0;ch<4;ch++){
+            dropped+=rejected[ch];
+            float samples=sampleCount[ch];
+            if(samples<8.0) continue;
+            float va=sumAA[ch]-sumA[ch]*sumA[ch]/samples;
+            float vb=sumBB[ch]-sumB[ch]*sumB[ch]/samples;
+            float cov=sumAB[ch]-sumA[ch]*sumB[ch]/samples;
+            // Flat colour offsets carry no geometric information.
+            if(min(va,vb)<=samples*1e-6)continue;
+            response+=clamp(cov/sqrt(va*vb),-1.0,1.0);
+            coverage[ch]=samples;
+            channels++;
+            count+=samples;
         }
-        scoreBuf.scores[candidate] = vec4(float(dx), float(dy), response, count);
+        scoreBuf.scores[3u*candidate]=vec4(dx,dy,max(0.0,response/max(1.0,channels)),count);
+        scoreBuf.scores[3u*candidate+1u]=coverage;
+        scoreBuf.scores[3u*candidate+2u]=vec4(dropped,channels,0);
     }
 }
 

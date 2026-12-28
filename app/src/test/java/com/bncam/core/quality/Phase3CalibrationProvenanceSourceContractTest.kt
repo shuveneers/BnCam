@@ -6,7 +6,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Phase3CalibrationProvenanceSourceContractTest {
-    private fun source(path: String): String = File(path).readText()
+    private val project = sequenceOf(File("."), File("..")).first { File(it, "app/src/main").isDirectory }
+    private fun source(path: String) = File(project, path).readText()
 
     @Test
     fun persistedProfilesAreNotInstalledBeforeExactBinding() {
@@ -48,7 +49,7 @@ class Phase3CalibrationProvenanceSourceContractTest {
 
     @Test
     fun genericLegacyResolverIsNotUsedByProductionSources() {
-        val mainRoot = File("app/src/main/java")
+        val mainRoot = File(project, "app/src/main/java")
         val offenders = mainRoot.walkTopDown()
             .filter { it.isFile && it.extension == "kt" && it.name != "UniversalCalibrationResolver.kt" }
             .filter { "UniversalCalibrationResolver" in it.readText() }

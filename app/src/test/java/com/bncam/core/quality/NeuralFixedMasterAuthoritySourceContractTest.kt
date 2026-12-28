@@ -24,10 +24,10 @@ class NeuralFixedMasterAuthoritySourceContractTest {
         assertFalse(block.contains("title = \"Strength\""))
         assertFalse(block.contains("key = ProfileIspKeys.NEURAL_DENOISE_STRENGTH"))
         assertTrue(render.contains("get() = if (spectraEnabled) SpectraProfileDefaults.MASTER_AUTHORITY else 0f"))
-        assertTrue(image.contains("SpectraProfileDefaults.MASTER_AUTHORITY else 0.0f"))
-        assertTrue(native.contains("(void) profileSpectraStrength;"))
+        assertTrue(image.contains("spectraProcessingEnabled = spectraRequestedByProfile"))
+        assertFalse(native.contains("jfloat profileSpectraStrength"))
         assertTrue(native.contains("cfg.profileSpectraStrength = 1.0f;"))
-        assertTrue(policy.contains("out.noiseReduction = out.enabled ? 1.0f : 0.0f;"))
+        assertTrue(policy.contains("out.noiseReduction = 1.0f;"))
         assertFalse(isp.contains("uiConfig.profileSpectraStrength,"))
     }
 }

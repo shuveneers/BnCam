@@ -19,7 +19,7 @@ class Phase1NativeOwnershipContractTest {
             "// Single YUV previously rendered synchronously"
         )
 
-        assertTrue(source.contains("anchorLease = ringBuffer.leaseFrame(anchorFrame)"))
+        assertTrue(source.contains("collectedLeases.firstOrNull { it.pair === anchorFrame }?.transfer()"))
         assertTrue(yuvSection.contains("val yuvAnchorLease = requireNotNull(anchorLease)"))
         assertTrue(yuvSection.contains("CaptureProcessingQueue.tryReserve"))
         assertTrue(yuvSection.contains("CaptureProcessingQueue.submit"))

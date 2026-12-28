@@ -88,7 +88,9 @@ fun FinalSensorCalibration.withPhysicalNoiseAuthority(): FinalSensorCalibration 
  * native merge telemetry is renamed. No SPECTRA fit/observer coefficient is consumed here.
  */
 fun FinalSensorCalibration.withPhysicalMergeStats(stats: String): FinalSensorCalibration {
-    if (stats.isBlank()) return this
+    if (stats.isBlank()) return copy(
+        fusionGrid16x12 = "", physicalFusionVarianceScale = 1.0, physicalEffectiveFrameCount = 1.0
+    )
     // Fusion weights describe this RAW product even when its shutter S/O snapshot
     // is resolved later at render time. Recording the scale grants no denoise
     // authority: native still requires a separately validated physical model.
@@ -98,11 +100,14 @@ fun FinalSensorCalibration.withPhysicalMergeStats(stats: String): FinalSensorCal
             if (split <= 0) null else entry.substring(0, split).trim() to entry.substring(split + 1).trim()
         }
         .toMap()
+    if (values["spectraObserverOnly"] == "true" || values["singleFrameAnchorPayloadPreserved"] == "true") {
+        return copy(fusionGrid16x12 = "", physicalFusionVarianceScale = 1.0, physicalEffectiveFrameCount = 1.0)
+    }
     val fusionVarianceScale = (values["physicalFusionVarianceScale"]
         ?: values["spectraFusionVarianceScale"])
         ?.toDoubleOrNull()
         ?.takeIf { it.isFinite() }
-        ?.coerceIn(0.04, 1.0)
+        ?.takeIf { it >= 0.0 && it <= Float.MAX_VALUE }
         ?: 1.0
     val effectiveFrames = (values["physicalEffectiveFrameCount"]
         ?: values["spectraEffectiveFrameCount"])
@@ -115,7 +120,7 @@ fun FinalSensorCalibration.withPhysicalMergeStats(stats: String): FinalSensorCal
 
     return copy(
         fusionGrid16x12 = values["fusionGrid16x12"]?.takeIf { grid ->
-            grid.length == 384 && grid.all { it.digitToIntOrNull(16) != null }
+            (grid.length == 384 || grid.length == 6144) && grid.all { it.digitToIntOrNull(16) != null }
         }.orEmpty(),
         physicalFusionVarianceScale = fusionVarianceScale,
         physicalEffectiveFrameCount = effectiveFrames,
@@ -151,5 +156,8 @@ fun FinalSensorCalibration.withPhysicalCaptureIdentity(
         postRawSensitivityBoost = resolvedBoost,
         cfaPattern = resolvedCfa
     )
-    return if (shutterSnapshot == snapshot) this else copy(noiseSnapshot = shutterSnapshot)
+    return if (shutterSnapshot == snapshot) this else copy(
+        noiseSnapshot = shutterSnapshot, fusionGrid16x12 = "",
+        physicalFusionVarianceScale = 1.0, physicalEffectiveFrameCount = 1.0
+    )
 }

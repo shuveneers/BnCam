@@ -77,6 +77,15 @@ object PhysicalNoiseModelRuntimeRegistry {
         }
     }
 
+    // Shutter comparisons may use an already loaded per-lens policy. Never perform
+    // synchronous I/O for optional quality evidence. OEM remains exact per exposure.
+    internal fun forSelection(lensId: String, iso: Int, pattern: NoiseModelCfaPattern,
+                              cameraS: DoubleArray, cameraO: DoubleArray) =
+        cache[SettingsRepository.safeLensKeyPart(lensId)]?.let {
+            PhysicalNoiseModelCaptureResolver.resolve(lensId, iso, pattern, cameraS, cameraO,
+                it.settings, it.userPresets).resolved
+        }
+
     fun resolve(
         lensId: String,
         captureIso: Int,

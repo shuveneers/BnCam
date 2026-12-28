@@ -55,7 +55,7 @@ class ProfileCaptureModeHdrAuthoritySourceContractTest {
     @Test
     fun `manager does not infer hdr from profile capture strategy`() {
         val manager = File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
-        assertTrue(manager.contains("val computationalHdrUserRequested = flowValue"))
+        assertTrue(manager.contains("settingsRepo.computationalHdrEnabledFlow.first()"))
         assertFalse(manager.contains("flowValue || liveCaptureStrategy == CaptureStrategy.HDR_ENHANCED"))
     }
 }

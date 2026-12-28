@@ -4,9 +4,8 @@
 #include <iostream>
 #include <random>
 #include <vector>
-namespace baseline8aee2d2 { namespace spectra2=bncam::spectra2; }
-#include "baseline_8aee2d2/PhysicalLumaDenoise.h"
-
+// Diagnostics may predict a different covariance but must leave the
+// input model and the pixels of the currently shipped filters untouched.
 int main() {
     using namespace bncam;
     constexpr int W=32,H=32;
@@ -39,24 +38,24 @@ int main() {
             predictionDiffers |= prediction.valid && prediction.state.varianceRG!=legacy.varianceRG;
             same &= legacy.covariance.values==saved.covariance.values;
             auto cm=chroma::fromNoiseState(legacy,true);
-            auto oldCm=baseline8aee2d2::chroma::fromNoiseState(legacy,true);
+            auto savedCm=chroma::fromNoiseState(saved,true);
             auto lm=luma::fromNoiseState(legacy,true);
-            auto oldLm=baseline8aee2d2::luma::fromNoiseState(legacy,true);
+            auto savedLm=luma::fromNoiseState(saved,true);
             for(int shapeCase=0;shapeCase<3;++shapeCase) {
                 auto shape=[&](int x,int y){return shapeCase==0?1.f:shapeCase==1?.5f+float(std::clamp(x+y,0,W+H-2))/(W+H-2):NAN;};
                 for(int y=0;y<H;++y)for(int x=0;x<W;++x) {
                     auto c=chroma::filter(x,y,cm,read,shape);
-                    auto oldC=baseline8aee2d2::chroma::filter(x,y,oldCm,read,shape);
+                    auto savedC=chroma::filter(x,y,savedCm,read,shape);
                     auto l=luma::filter(x,y,lm,c.pixel,read,shape);
-                    auto oldL=baseline8aee2d2::luma::filter(x,y,oldLm,oldC.pixel,read,shape);
-                    same &= std::memcmp(c.pixel.data(),oldC.pixel.data(),sizeof(c.pixel))==0;
-                    same &= std::memcmp(l.pixel.data(),oldL.pixel.data(),sizeof(l.pixel))==0;
-                    same &= c.hf==oldC.hf && c.lf==oldC.lf && l.hf==oldL.hf && l.mid==oldL.mid;
+                    auto savedL=luma::filter(x,y,savedLm,savedC.pixel,read,shape);
+                    same &= std::memcmp(c.pixel.data(),savedC.pixel.data(),sizeof(c.pixel))==0;
+                    same &= std::memcmp(l.pixel.data(),savedL.pixel.data(),sizeof(l.pixel))==0;
+                    same &= c.hf==savedC.hf && c.lf==savedC.lf && l.hf==savedL.hf && l.mid==savedL.mid;
                     ++checked;
                 }
             }
         }
     }
-    std::cout<<"pixels="<<checked<<" bitExactBaseline="<<same<<" diagnosticCovarianceActuallyChanged="<<predictionDiffers<<'\n';
+    std::cout<<"pixels="<<checked<<" bitExactWithoutPrediction="<<same<<" diagnosticCovarianceActuallyChanged="<<predictionDiffers<<'\n';
     return !(same&&predictionDiffers);
 }

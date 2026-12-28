@@ -3,6 +3,7 @@ package com.bncam.core.capture
 import com.bncam.core.engine.CaptureStrategy
 import com.bncam.core.quality.RenderQualityConfig
 import com.bncam.core.tracing.StableJson
+import com.bncam.core.runners.resolveBias
 import com.bncam.data.settings.CaptureSettingKeys
 import com.bncam.data.settings.SettingsRepository
 import java.security.MessageDigest
@@ -165,6 +166,8 @@ object CaptureRecipeFactory {
             ).first()
         )
 
+        val rawPreferences = if (request.frameOrigin != FrameOrigin.YUV)
+            repository.rawSelectionSnapshot(request.profileId) else null
         val executionSettings = CaptureExecutionSettings(
             profileName = profileName,
             cameraSoundEnabled = repository.cameraSoundsFlow.first(),
@@ -201,16 +204,17 @@ object CaptureRecipeFactory {
                 basePosition = "Auto",
                 baseCandidateCount = requestedFrameCount,
                 baseIncludeInMerge = true,
-                baseBias = if (captureMode == CaptureMode.SINGLE) "Overall Best Score" else "Auto",
+                baseBias = rawPreferences?.baseBias ?: if (captureMode == CaptureMode.SINGLE) "Overall Best Score" else "Auto",
                 baseTemporalBias = 0f,
                 selectionRequestedFrames = 5,
-                frameBias = "Auto",
+                frameBias = rawPreferences?.frameBias ?: "Auto",
                 acceptAll = false,
                 rejectDuplicates = true,
                 useAlignableOnly = true,
                 discardFirst = true,
-                preferRecent = false,
-                ignoreStale = true
+                preferRecent = rawPreferences?.preferRecent ?: false,
+                ignoreStale = rawPreferences?.ignoreStale ?: true,
+                focusSelection = rawPreferences?.focusSelection ?: true
             ),
             merge = CaptureMergeSettings(
                 subPixel = true,
@@ -223,13 +227,18 @@ object CaptureRecipeFactory {
             captureExposurePreferences = captureExposurePreferences
         )
 
-        val frameSelection = FrameSelectionRegistry.resolvedFor(captureMode)
-        val anchorSelection = AnchorSelectionRegistry.resolvedFor(captureMode)
+        val warmRaw = rawPreferences != null && !request.computationalHdrRouteEnabled &&
+            request.captureStrategy != CaptureStrategy.HDR_ENHANCED
+        val frameSelection = if (warmRaw) FrameSelectionRegistry.raw(executionSettings.selection.resolveBias().effectiveBiasLabel)
+            else FrameSelectionRegistry.resolvedFor(captureMode)
+        val anchorSelection = if (warmRaw) AnchorSelectionRegistry.WEIGHTED_QUALITY
+            else AnchorSelectionRegistry.resolvedFor(captureMode)
         val profileHash = sha256(
             StableJson.encode(
                 linkedMapOf(
                     "profileId" to request.profileId,
                     "profileName" to profileName,
+                    "rawSelection" to rawPreferences?.toString(),
                     "frameOrigin" to request.frameOrigin.name,
                     "captureMode" to captureMode.name,
                     "outputPolicy" to request.outputPolicy.name,
@@ -338,3 +347,8 @@ object CaptureRecipeFactory {
             .digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 }
+
+data class RawSelectionPreferences(
+    val baseBias: String, val frameBias: String, val preferRecent: Boolean,
+    val ignoreStale: Boolean, val focusSelection: Boolean
+)

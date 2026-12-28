@@ -59,6 +59,13 @@ class DebugTestReceiver : BroadcastReceiver() {
             return
         }
         if (action == "com.bncam.SET_TEST_CONFIG") {
+            if (com.bncam.BuildConfig.DEBUG && intent.hasExtra("exact_raw_masters")) {
+                com.bncam.core.engine.ImageUtils.configureRawJpegDebugDumps(
+                    intent.getBooleanExtra("exact_raw_masters", false),
+                    java.io.File(context.filesDir, "raw-masters").path
+                )
+                return
+            }
             if (com.bncam.BuildConfig.DEBUG && intent.hasExtra("qualification_scene")) {
                 QualificationEvidence.scene = intent.getStringExtra("qualification_scene")?.takeIf { it.isNotBlank() }
             }

@@ -23,8 +23,19 @@ class NativeRaw16Buffer internal constructor(
     val width: Int,
     val height: Int,
     val sourceCropLeft: Int = 0,
-    val sourceCropTop: Int = 0
+    val sourceCropTop: Int = 0,
+    val mergeSnapshot: String = "",
+    val spatialMap: String? = null,
+    val selectedInputs: Int = 1
 ) : AutoCloseable {
+    val masterId = java.util.UUID.randomUUID().toString()
+    private val integrity = AtomicBoolean(false)
+    val integrityVerified get() = integrity.get()
+    private val invalid = AtomicBoolean(false)
+    val integrityFailed get() = invalid.get()
+    internal fun rejectMutation() { invalid.set(true) }
+    internal fun recordIntegrityPass() { integrity.set(true) }
+
     private val ownershipMonitor = Any()
     private val closed = AtomicBoolean(false)
     private val managedMaterializations = AtomicInteger(0)
@@ -58,12 +69,13 @@ class NativeRaw16Buffer internal constructor(
      */
     internal fun <T> withDirectBuffer(block: (ByteBuffer) -> T): T = synchronized(ownershipMonitor) {
         check(!closed.get()) { "NativeRaw16Buffer has already been released." }
-        block(directBuffer)
+        block(directBuffer.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN))
     }
 
     /** The only supported managed-heap materialization boundary, reserved for DNG export/debug. */
     fun materializeForDng(): ByteArray = synchronized(ownershipMonitor) {
         check(!closed.get()) { "NativeRaw16Buffer has already been released." }
+        check(!integrityFailed) { "RAW16 integrity check failed" }
         check(managedMaterializations.compareAndSet(0, 1)) {
             "Native RAW16 may be materialized into managed memory at most once."
         }

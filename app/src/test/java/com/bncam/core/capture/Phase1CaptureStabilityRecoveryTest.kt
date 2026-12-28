@@ -23,11 +23,11 @@ class Phase1CaptureStabilityRecoveryTest {
         )
         assertTrue(plan.ready)
         assertEquals(10_000_000L, plan.targetExposureNs)
-        assertEquals("strict_flicker_safe_shutter_iso_preserves_exposure_product", plan.reason)
+        assertEquals(6400, plan.expectedIso)
     }
 
     @Test
-    fun `longer shutter recovers by at most quarter ev per realization`() {
+    fun `longer safe shutter lowers gain while preserving exposure product`() {
         val plan = DefaultRawShutterPriorityPolicy.resolve(
             measuredIso = 3200,
             measuredExposureNs = 10_000_000L,
@@ -39,8 +39,8 @@ class Phase1CaptureStabilityRecoveryTest {
             )
         )
         assertTrue(plan.ready)
-        assertTrue(plan.targetExposureNs!! in 11_880_000L..11_900_000L)
-        assertEquals("AE_TRANSITION_RELEASE_RATE", plan.limitingConstraint)
+        assertEquals(40_000_000L, plan.targetExposureNs)
+        assertEquals(800, plan.expectedIso)
     }
 
     @Test

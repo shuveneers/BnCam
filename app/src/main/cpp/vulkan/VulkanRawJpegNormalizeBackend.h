@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <vector>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -27,6 +28,7 @@ struct RawJpegNormalizeRequest {
     std::uint32_t cfaOffsetY = 0u;
     std::uint32_t sensorCfaPattern = 0u;
     float whiteLevel = 1.0f;
+    std::uint32_t payloadWhite = 0u;
     // Mosaic-site order [00,10,01,11] in master RAW16 units.
     std::array<float, 4> blackLevels{0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -44,6 +46,7 @@ struct RawJpegNormalizeRequest {
 };
 
 struct RawJpegNormalizeResult {
+    std::vector<float> jpegFusionGrid;
     bool attempted = false;
     bool success = false;
     bool submissionMayRemainInFlight = false;
@@ -53,6 +56,7 @@ struct RawJpegNormalizeResult {
     std::uint64_t fullFrameGpuReadbackBytes = 0u;
 
     bool noiseAdaptiveDefectDetectionEnabled = false;
+    std::uint64_t protectedSites=0, mappedSaturated=0, originalAtWhite=0;
     bool knownDefectMapApplied = false;
     std::uint64_t knownDefectMapPointCount = 0u;
     std::uint64_t knownDefectCorrectedPixelCount = 0u;

@@ -344,6 +344,9 @@ private:
     // Kept independent from submissionMutex_: this guards multi-stage resource-generation ownership,
     // while submissionMutex_ provides Vulkan queue external synchronization.
     std::mutex neuralOrchestrationMutex_;
+    // Take before submissionMutex_. Pins a producer through resolve + consumption,
+    // while still allowing preview submissions between burst stages.
+    std::mutex rawProducerMutex_;
     std::mutex submissionMutex_;
     // RAW preview uses this independent external-synchronization domain only when bootstrap
     // provides a dedicated second queue and command pool. Single-queue devices keep using

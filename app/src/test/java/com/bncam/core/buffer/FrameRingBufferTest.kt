@@ -46,6 +46,9 @@ class FrameRingBufferTest {
     ): ZslFramePair {
         val pair = ZslFramePair()
         pair.timestamp = timestampNs
+        // Model the non-zero slot version and clock source of these physical-time fixtures.
+        pair.frameVersion = timestampNs
+        pair.sensorTimestampComparableToElapsedRealtime = true
         pair.generationId = generationId
         pair.exposureTimeNs = exposureTimeNs
         pair.rollingShutterSkewNs = rollingShutterSkewNs

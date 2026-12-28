@@ -6,7 +6,7 @@ import org.junit.Test
 
 class LensHardwareSettingsResolverTest {
     @Test
-    fun dynamicBlackLevelScalesMetadataBaseline() {
+    fun retiredDynamicPercentCannotRescaleMetadata() {
         val settings = LensHardwareSettingsResolver.resolve(
             lensId = "0",
             noiseModelType = "Default",
@@ -29,8 +29,8 @@ class LensHardwareSettingsResolverTest {
             awbIntensity = 0f
         )
 
-        assertEquals(1, settings.blackLevelNativeMode)
-        assertEquals(listOf(32, 64, 96, 128), settings.effectiveBlackLevels(listOf(64, 128, 192, 256), 1023))
-        assertTrue(settings.blackLevelSource("metadata", listOf(64, 128, 192, 256), 1023).contains("Dynamic"))
+        assertEquals(0, settings.blackLevelNativeMode)
+        assertEquals(listOf(64, 128, 192, 256), settings.effectiveBlackLevels(listOf(64, 128, 192, 256), 1023))
+        assertEquals("metadata", settings.blackLevelSource("metadata", listOf(64, 128, 192, 256), 1023))
     }
 }

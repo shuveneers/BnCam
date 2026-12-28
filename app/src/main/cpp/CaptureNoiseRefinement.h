@@ -94,9 +94,11 @@ Refinement refine(int width,int height,int px,int py,double shot,double read,
             quad[2*(y/6)+x/6]+=z; phase[2*(y%2)+x%2]+=z;
         }
         mean/=144;
-        result.body[(j/4)*4+i/4]+=mean/16;
-        result.share+=shot*mean/(shot*mean+offset)/192;
-        double var=shot*mean+offset,sd=std::sqrt(var);
+        if(!std::isfinite(mean))continue;
+        const double light=std::clamp(mean,0.,1.);
+        result.body[(j/4)*4+i/4]+=light/16;
+        result.share+=shot*light/(shot*light+offset)/192;
+        double var=shot*light+offset,sd=std::sqrt(var);
         if(!valid || mean<4*sd || mean+4*sd>.985 || var<2*adcFloor)continue;
         for(int k=0;k<4;k++)
             valid &= std::max(std::abs(quad[k]-36*mean),std::abs(phase[k]-36*mean))<27*sd;

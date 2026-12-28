@@ -200,7 +200,7 @@ public:
             VkDevice device,
             VkQueue computeQueue,
             std::uint64_t generation,
-            std::vector<float>& output
+            std::vector<float>& output, VkBuffer remainingLsc = VK_NULL_HANDLE, std::uint64_t imageSize = 0
     ) noexcept;
 
     void destroy(VkDevice device) noexcept;

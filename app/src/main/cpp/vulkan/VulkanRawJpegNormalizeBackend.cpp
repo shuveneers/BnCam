@@ -1,3 +1,4 @@
+#include "RawDispatch.h"
 #include "VulkanRawJpegNormalizeBackend.h"
 #include "VulkanPipelineCacheRegistry.h"
 
@@ -51,7 +52,7 @@ struct NormalizePush {
     float noiseO[4]{0.0f, 0.0f, 0.0f, 0.0f};
 
     std::uint32_t mode = 0u;
-    std::uint32_t padding0 = 0u;
+    std::uint32_t payloadWhite = 0u;
     std::uint32_t padding1 = 0u;
     std::uint32_t padding2 = 0u;
 };
@@ -150,6 +151,8 @@ bool VulkanRawJpegNormalizeBackend::ensureMappedBufferLocked(
             &target.buffer, &target.allocation, &allocationResult);
     if (result != VK_SUCCESS || target.buffer == VK_NULL_HANDLE ||
         target.allocation == nullptr || allocationResult.pMappedData == nullptr) {
+        if(result==VK_SUCCESS && target.buffer && target.allocation)
+            vmaDestroyBuffer(allocator,target.buffer,target.allocation);
         target = {};
         failureReason = "RAW_JPEG_NORMALIZE_MAPPED_VMA_BUFFER_FAILED_" + std::to_string(result);
         return false;
@@ -161,6 +164,10 @@ bool VulkanRawJpegNormalizeBackend::ensureMappedBufferLocked(
 }
 
 void VulkanRawJpegNormalizeBackend::destroyBufferLocked(PersistentBuffer& buffer) noexcept {
+    // A replacement may get the same non-dispatchable VkBuffer handle.
+    if(&buffer==&output_)boundOutputBuffer_=VK_NULL_HANDLE;
+    if(&buffer==&coordinates_)boundCoordinatesBuffer_=VK_NULL_HANDLE;
+    if(&buffer==&telemetry_)boundTelemetryBuffer_=VK_NULL_HANDLE;
 #if BNCAM_VMA_HEADER_AVAILABLE
     if (allocator_ != nullptr && buffer.buffer != VK_NULL_HANDLE && buffer.allocation != nullptr) {
         vmaDestroyBuffer(allocator_, buffer.buffer, buffer.allocation);
@@ -411,24 +418,32 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
 #else
     if (device == VK_NULL_HANDLE || computeQueue == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE ||
         request.canonicalRawBuffer == VK_NULL_HANDLE || request.inputWidth == 0u || request.inputHeight == 0u ||
-        request.width == 0u || request.height == 0u ||
-        request.cropLeft + request.width > request.inputWidth ||
-        request.cropTop + request.height > request.inputHeight ||
+        request.width == 0u || request.height == 0u || request.sensorCfaPattern>3u ||
+        std::uint64_t(request.cropLeft) + request.width > request.inputWidth ||
+        std::uint64_t(request.cropTop) + request.height > request.inputHeight ||
         request.generationId == 0u || !std::isfinite(request.whiteLevel) || request.whiteLevel <= 0.0f) {
         out.failureReason = "RAW_JPEG_NORMALIZE_REQUEST_INVALID";
         return out;
     }
 
     const std::uint64_t inputPixels = static_cast<std::uint64_t>(request.inputWidth) * request.inputHeight;
-    const std::uint64_t rawBytes = inputPixels * sizeof(std::uint16_t);
+    const auto limits=dispatch::limits();
+    auto image=limits.plane(request.width,request.height);
+    auto defects=limits.linear(request.knownDefectCount,16,16);
+    if(!image || !limits.image(request.inputWidth,request.inputHeight) ||
+       !limits.local(16,16,4,sizeof(NormalizePush),4) ||
+       (request.knownDefectCount && (!defects || !limits.fits(8ull*request.knownDefectCount)))) {
+        out.failureReason="RAW_NORMALIZE_DISPATCH_INVALID";return out;
+    }
+    const std::uint64_t rawBytes = dispatch::divUp(inputPixels,2)*4;
     const std::uint64_t pixels = static_cast<std::uint64_t>(request.width) * request.height;
     const std::uint64_t outputBytes = pixels * sizeof(float);
-    if (request.canonicalRawBytes < rawBytes) {
+    if (!limits.fits(rawBytes) || !limits.fits(outputBytes) || request.canonicalRawBytes < ((rawBytes+3u)&~std::uint64_t(3u))) {
         out.failureReason = "RAW_JPEG_NORMALIZE_INPUT_LENGTH_INVALID";
         return out;
     }
     for (float black : request.blackLevels) {
-        if (!std::isfinite(black) || black < 0.0f || black >= request.whiteLevel) {
+        if (!std::isfinite(black) || black < 0.0f || request.whiteLevel-black < 1.0f) {
             out.failureReason = "RAW_JPEG_NORMALIZE_LEVELS_INVALID";
             return out;
         }
@@ -441,6 +456,11 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     for (std::uint32_t i = 0u; i < request.knownDefectCount; ++i) {
         const std::int32_t x = request.knownDefectCoordinates[i * 2u];
         const std::int32_t y = request.knownDefectCoordinates[i * 2u + 1u];
+        if (i && (y < request.knownDefectCoordinates[2*i-1] ||
+                  (y == request.knownDefectCoordinates[2*i-1] && x <= request.knownDefectCoordinates[2*i-2]))) {
+            out.failureReason = "RAW_JPEG_NORMALIZE_UNSORTED_DEFECT_MAP";
+            return out;
+        }
         if (x < 0 || y < 0 || x >= static_cast<std::int32_t>(request.width) ||
             y >= static_cast<std::int32_t>(request.height)) {
             out.failureReason = "RAW_JPEG_NORMALIZE_DEFECT_COORDINATE_OUT_OF_RANGE";
@@ -487,10 +507,10 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
         out.sparseMetadataUploadBytes = usedCoordinateBytes;
     }
     std::memset(telemetry_.mapped, 0, static_cast<std::size_t>(kTelemetryBytes));
-    vmaFlushAllocation(
-        allocator_, coordinates_.allocation, 0u, static_cast<VkDeviceSize>(coordinateBytes));
-    vmaFlushAllocation(
-        allocator_, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(kTelemetryBytes));
+    if(vmaFlushAllocation(
+        allocator_, coordinates_.allocation, 0u, static_cast<VkDeviceSize>(coordinateBytes))!=VK_SUCCESS){out.failureReason="RAW_MAPPED_MEMORY_FAILED";return out;}
+    if(vmaFlushAllocation(
+        allocator_, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(kTelemetryBytes))!=VK_SUCCESS){out.failureReason="RAW_MAPPED_MEMORY_FAILED";return out;}
     out.sparseMetadataUploadMs = elapsedMs(uploadStart);
 
     VkDescriptorBufferInfo infos[4] = {
@@ -508,7 +528,8 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     VkWriteDescriptorSet writes[4]{};
     std::uint32_t writeCount = 0u;
     for (std::uint32_t binding = 0u; binding < 4u; ++binding) {
-        if (*boundBuffers[binding] == infos[binding].buffer &&
+        // External producer buffers may have been destroyed and recreated with the same handle.
+        if (binding != 0u && *boundBuffers[binding] == infos[binding].buffer &&
             *boundRanges[binding] == infos[binding].range) {
             ++out.descriptorBindingsReused;
             continue;
@@ -595,6 +616,7 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     push.phaseX = request.cfaOffsetX & 1u;
     push.phaseY = request.cfaOffsetY & 1u;
     push.whiteLevel = request.whiteLevel;
+    push.payloadWhite = request.payloadWhite;
     push.sensorCfaPattern = std::min(request.sensorCfaPattern, 3u);
     push.noiseModelEnabled = noiseModelEnabled ? 1u : 0u;
     push.knownDefectCount = request.knownDefectCount;
@@ -611,7 +633,7 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     vkCmdPushConstants(
         command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
     const auto kernelStart = Clock::now();
-    vkCmdDispatch(command, (request.width + 15u) / 16u, (request.height + 15u) / 16u, 1u);
+    vkCmdDispatch(command, image.x, image.y, 1u);
 
     if (request.knownDefectCount > 0u) {
         VkBufferMemoryBarrier betweenPasses{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -632,7 +654,7 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
         vkCmdPushConstants(
             command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
         // y-dispatch is one workgroup; mode 1 explicitly permits only global y==0.
-        vkCmdDispatch(command, (request.knownDefectCount + 15u) / 16u, 1u, 1u);
+        vkCmdDispatch(command, defects.x, defects.y, 1u);
     }
 
     VkBufferMemoryBarrier finalBarriers[2]{};
@@ -675,7 +697,8 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submitInfo.commandBufferCount = 1u;
     submitInfo.pCommandBuffers = &command;
-    if (vkQueueSubmit(computeQueue, 1u, &submitInfo, reusableFence_) != VK_SUCCESS) {
+    if(auto status=vkQueueSubmit(computeQueue,1u,&submitInfo,reusableFence_);status!=VK_SUCCESS){
+        if(status==VK_ERROR_DEVICE_LOST)submissionResourcesUnsafe_=out.submissionMayRemainInFlight=true;
         out.failureReason = "RAW_JPEG_NORMALIZE_QUEUE_SUBMIT_FAILED";
         return out;
     }
@@ -695,13 +718,16 @@ RawJpegNormalizeResult VulkanRawJpegNormalizeBackend::execute(
     }
     out.gpuKernelWallMs = elapsedMs(kernelStart);
 
-    vmaInvalidateAllocation(
-        allocator_, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(kTelemetryBytes));
+    if(vmaInvalidateAllocation(
+        allocator_, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(kTelemetryBytes))!=VK_SUCCESS){out.failureReason="RAW_MAPPED_MEMORY_FAILED";return out;}
     const auto* telemetry = static_cast<const std::uint32_t*>(telemetry_.mapped);
     out.knownDefectCorrectedPixelCount = telemetry[0];
     out.residualDefectCorrectedPixelCount = telemetry[1];
     out.knownDefectBorderSkipCount = telemetry[2];
     out.knownDefectInvalidCoordinateCount = telemetry[3];
+    out.protectedSites=telemetry[4];
+    out.mappedSaturated=telemetry[5];
+    out.originalAtWhite=telemetry[6];
     out.knownDefectMapApplied = out.knownDefectCorrectedPixelCount > 0u;
 
     residentOutputGeneration_ = request.generationId;

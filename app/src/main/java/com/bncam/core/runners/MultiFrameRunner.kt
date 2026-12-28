@@ -108,7 +108,10 @@ class MultiFrameRunner(
         stableAutoWhiteBalance: com.bncam.core.quality.StableWhiteBalanceSnapshot? = null,
         hdrBracket: HdrBracketCaptureContext? = null,
         hdrEnhancedCaptureContext: HdrEnhancedCaptureContext? = null,
+        rawDecision: RawShutterDecision? = null,
+        manualAuthority: Boolean = false,
         preleasedShutterAnchor: FrameRingBuffer.LeasedCandidate? = null,
+        firstValidRepeatingBoundaryNs: Long? = null,
         captureStageListener: CaptureStageListener = CaptureStageListener.NONE,
         onRawProcessingFeedback: (MultiRawProcessingFeedback) -> Unit = {},
         temporaryPreviewPath: String? = null,
@@ -138,14 +141,15 @@ class MultiFrameRunner(
         performanceTracker.setMetric("processingBackend", if (hdrEnhancedActiveAtDispatch) "MultiFrameRunner/VulkanRawMultiFrameBackend" else "MultiFrameRunner")
         performanceTracker.setMetric("deliberateBurst", hdrEnhancedActiveAtDispatch)
         performanceTracker.setMetric("computationalHdrResolutionReason", recipe.computationalHdrResolutionReason)
-        val captureDispatchLatencyMs =
-            ((android.os.SystemClock.elapsedRealtimeNanos() - shutterTimestampNs).coerceAtLeast(0L) / 1_000_000.0)
+        val captureDispatchLatencyMs = if (shutterTimestampDomain.startsWith("ELAPSED_REALTIME"))
+            (android.os.SystemClock.elapsedRealtimeNanos() - shutterTimestampNs).coerceAtLeast(0L) / 1_000_000.0
+        else null
         val totalStartTimeMs = System.currentTimeMillis()
         val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         val startedAtStr = isoFormat.format(Date(totalStartTimeMs))
 
         val settingsRepo = SettingsRepository(context)
-        val nearZslFocusSelectionEnabled = true
+        val nearZslFocusSelectionEnabled = recipe.executionSettings.selection.focusSelection
         val capturedSettings = recipe.executionSettings
         val multiFeatureName = when {
             hdrEnhancedActiveAtDispatch -> "HDREnhanced"
@@ -267,7 +271,7 @@ class MultiFrameRunner(
         if (enableShotLogger) {
             shotLogger.recordPipelineEvent(
                 "Frame Selection Settings",
-                "legacyUnappliedSettings",
+                "requestedSettings",
                 "base_bias=$baseBias;base_temporal_bias=$baseTempBias;" +
                         "selection_frame_bias=$frameBias;" +
                         "selection_accept_all=$acceptAll;" +
@@ -275,7 +279,7 @@ class MultiFrameRunner(
                         "selection_prefer_recent=$preferRecent;" +
                         "merge_subpixel=$useSubPixel;" +
                         "merge_linear_interp=$useLinearInterp;" +
-                        "status=UNAVAILABLE_PRESERVED_NOT_EXECUTED;" +
+                        "anchorBias=${rawDecision?.result?.effectiveSelectionBias ?: "capture_authority"};" +
                         "authoritativeFrameCount=profile_multiframe_fusion_frames"
             )
             shotLogger.recordPipelineEvent("Capture Request", "Profile ID", profileId)
@@ -382,24 +386,37 @@ class MultiFrameRunner(
         val legacyBracketActive = !hdrEnhancedActive && hdrRequestedForShot && hdrBracket != null
         val computationalHdrActive = hdrEnhancedActive || legacyBracketActive
         val hdrFallbackAnchorOnly = hdrRequestedForShot && !hdrEnhancedActive && hdrBracket == null
-        val normalSelectionCount = if (hdrFallbackAnchorOnly) 1 else requestFrames
+        // The first complete repeating pair after an empty shutter is one degraded photo.
+        // Never widen the support window or change the capture ID to that later boundary.
+        val firstValidFallback = firstValidRepeatingBoundaryNs != null
+        if (firstValidFallback) {
+            check(!hdrRequestedForShot && !postShutterStillCaptureUsed && !computationalHdrActive)
+            check(preleasedShutterAnchor != null && ringBuffer.stillCurrent(preleasedShutterAnchor))
+            check(preleasedShutterAnchor.frame.requestProvenance?.snapshot?.submissionType ==
+                com.bncam.core.capture.CameraRequestSubmissionType.REPEATING)
+        }
+        performanceTracker.setMetric("rawFirstValidRepeatingFallback", firstValidFallback)
+        val normalSelectionCount = if (hdrFallbackAnchorOnly || firstValidFallback) 1 else requestFrames
         // Pin the shutter-time anchor as early as BnCameraManager can resolve the effective route.
         // This lease survives recipe/readiness work, so a producer overwrite cannot evict the exact
         // frame that existed when the user pressed the shutter. If the pipeline generation/format
         // changed before the runner started, discard that lease and fall back to atomic selection.
         val validPreleasedAnchor = preleasedShutterAnchor?.takeIf { candidate ->
-            candidate.frame.generationId == ringBuffer.currentGeneration() &&
+            !candidate.frame.disposalRequested && candidate.frame.frameVersion == candidate.frameVersion &&
+                candidate.frame.timestamp == candidate.timestampNs &&
+                candidate.frame.generationId == ringBuffer.currentGeneration() &&
                 candidate.frame.format == activeZslFormat &&
                 candidate.frame.hardwareBuffer != null &&
                 candidate.frame.metadata != null &&
                 com.bncam.core.buffer.NearZslEligibilityPolicy.isFullyPreShutter(
                     candidate.frame,
-                    shutterTimestampNs,
+                    firstValidRepeatingBoundaryNs ?: shutterTimestampNs,
                     shutterTimestampDomain
                 )
         }
         if (preleasedShutterAnchor != null && validPreleasedAnchor == null) {
             preleasedShutterAnchor.lease.release()
+            check(rawDecision == null && !firstValidFallback) { "Selected RAW anchor invalidated before dispatch" }
         }
 
         // Normal Near-ZSL support selection and lease acquisition must be one ring-buffer
@@ -417,7 +434,10 @@ class MultiFrameRunner(
                         excludeFrameVersions = validPreleasedAnchor
                             ?.let { setOf(it.frameVersion) }
                             ?: emptySet(),
-                        expectedFormat = activeZslFormat
+                        expectedFormat = activeZslFormat,
+                        repeatingOnly = activeZslFormat != ImageFormat.YUV_420_888,
+                        ignoreStale = ignoreStale && activeZslFormat != ImageFormat.YUV_420_888 &&
+                            shutterTimestampDomain.startsWith("ELAPSED_REALTIME")
                     )
                 } else {
                     emptyList()
@@ -425,6 +445,9 @@ class MultiFrameRunner(
             } else {
                 emptyList()
             }
+        var handedOff = false
+        var owned: List<com.bncam.core.buffer.FrameLease> = normalLeasedCandidates.map { it.lease }
+        try {
         val normalOwnedCandidates = if (validPreleasedAnchor != null) {
             normalLeasedCandidates + validPreleasedAnchor
         } else {
@@ -436,6 +459,15 @@ class MultiFrameRunner(
         val burstLeases = hdrEnhancedOrderedFrames?.map { it.lease }
             ?: hdrBracket?.processingFrames?.map { it.lease }
             ?: normalOwnedCandidates.map { it.lease }
+        val workerLeases = ArrayList<com.bncam.core.buffer.FrameLease>(burstLeases.size)
+        owned = burstLeases
+        try {
+            burstLeases.forEach { workerLeases.add(it.transfer()) }
+        } catch (failure: Throwable) {
+            workerLeases.forEach { it.release() }
+            throw failure
+        }
+        owned = workerLeases
         val hdrExposureScales = when {
             hdrEnhancedActive -> FloatArray(burstFrames.size) { 1f }
             hdrBracket != null -> hdrBracket.exposureScalesToAnchor
@@ -478,14 +510,15 @@ class MultiFrameRunner(
         performanceTracker.setMetric("leasedFrameCount", burstLeases.size)
         val normalNearZslDegradedFrameCount =
             hdrEnhancedOrderedFrames == null && hdrBracket == null &&
-                burstFrames.isNotEmpty() && burstFrames.size < normalSelectionCount
+                burstFrames.isNotEmpty() && (firstValidFallback || burstFrames.size < normalSelectionCount)
         performanceTracker.setMetric("normalNearZslDegradedFrameCount", normalNearZslDegradedFrameCount)
-        performanceTracker.setMetric("normalNearZslRequestedFrames", normalSelectionCount)
-        performanceTracker.setMetric("normalNearZslEligiblePreShutterFrames", burstFrames.size)
+        performanceTracker.setMetric("normalNearZslRequestedFrames", if (firstValidFallback) requestFrames else normalSelectionCount)
+        performanceTracker.setMetric("normalNearZslEligiblePreShutterFrames", if (firstValidFallback) 0 else burstFrames.size)
         if (enableShotLogger && normalNearZslDegradedFrameCount) {
             shotLogger.recordWarning(
                 "Frame Acquisition",
-                "Near-ZSL had ${burstFrames.size} eligible pre-shutter frame(s) for a $normalSelectionCount-frame quality target; capture proceeds with the exact available set instead of dropping the shutter press.",
+                if (firstValidFallback) "No shutter pair available. Using the first valid repeating RAW frame alone."
+                else "Near-ZSL had ${burstFrames.size} eligible pre-shutter frame(s) for a $normalSelectionCount-frame quality target; capture proceeds with the exact available set instead of dropping the shutter press.",
                 "INFO"
             )
         }
@@ -548,7 +581,7 @@ class MultiFrameRunner(
         var burstHardwareReleased = false
 
         fun releaseBurstHardwareBuffers() {}
-        fun closeBurstFrames() { burstLeases.forEach { it.release() } }
+        fun closeBurstFrames() { workerLeases.forEach { it.release() } }
 
         if (burstFrames.isEmpty()) {
             Log.e(tag, "Buffer leeg, geen Multi-Frame mogelijk.")
@@ -562,7 +595,7 @@ class MultiFrameRunner(
         }
         val frameAcquireTimeMs = performanceTracker.mark("frame_acquire_time")
 
-        if (!computationalHdrActive && focusCaptureContext.reliableTrackedSubject && nearZslFocusSelectionEnabled) {
+        if (activeZslFormat == ImageFormat.YUV_420_888 && !computationalHdrActive && focusCaptureContext.reliableTrackedSubject && nearZslFocusSelectionEnabled) {
             val trackedAnchorIndex = TrackedSubjectAnchorPolicy.selectIndex(
                 candidates = burstFrames.mapIndexed { index, frame ->
                     TrackedSubjectAnchorEvidence(
@@ -592,6 +625,18 @@ class MultiFrameRunner(
         }
 
         val anchorPair = burstFrames.last()
+        if (activeZslFormat != ImageFormat.YUV_420_888) {
+            check(rawDecision == null || rawDecision.analysis.frame === anchorPair)
+            check(burstFrames.all { it.generationId == ringBuffer.currentGeneration() && !it.disposalRequested })
+            check(burstFrames.distinctBy { it.timestamp }.size == burstFrames.size)
+            recordRawSelection(rawDecision, anchorPair, shutterTimestampNs.takeIf { shutterTimestampDomain.startsWith("ELAPSED_REALTIME") },
+                computationalHdrActive || postShutterStillCaptureUsed || manualAuthority, selection, performanceTracker,
+                shotLogger.takeIf { enableShotLogger })
+        }
+        val anchorGeneration = anchorPair.generationId
+        val anchorEpoch = anchorPair.controlRequestEpoch
+        val anchorTimestamp = anchorPair.timestamp
+        val debugFrames = if (enableShotLogger) burstFrames.map { FrameLogSnapshot(it) } else emptyList()
         val anchorBuffer = anchorPair.hardwareBuffer
         val anchorMetadata = anchorPair.metadata
         val selectedDeltaMs = clockSafeFrameAgeMs(anchorPair)?.let { -it }
@@ -669,7 +714,12 @@ class MultiFrameRunner(
         // The full native multi-frame pipeline belongs to the bounded processing worker. Older
         // revisions only deferred MediaStore publication and executed alignment/fusion/ISP in the
         // shutter coroutine, which monopolized the capture GPU path and froze the live viewfinder.
+        val deferredLogger = if (enableShotLogger) shotLogger.forkForDeferredWork() else shotLogger
         val submitted = com.bncam.core.output.CaptureProcessingQueue.submit(context, reservation) { workReservation ->
+        val shotLogger = deferredLogger
+        var masterRawFrame: MasterRawFrame? = null
+        var jpegMasterFrameForCleanup: MasterRawFrame? = null
+        try {
         val width = anchorBuffer.width
         val height = anchorBuffer.height
         val rowStride = 0 // RowStride wordt nu onzichtbaar en efficiënt door C++ HardwareBuffer API afgehandeld
@@ -838,8 +888,6 @@ class MultiFrameRunner(
         // ==========================================
         var finalJpegBytes: ByteArray? = null
         var ultraHdrGainmapArtifact: ImageUtils.UltraHdrGainmapArtifact? = null
-        var masterRawFrame: MasterRawFrame? = null
-        var jpegMasterFrameForCleanup: MasterRawFrame? = null
         var raw16ByteCountSnapshot = 0
         var raw16ManagedMaterializationCountSnapshot = 0
         var raw16ManagedMaterializationBytesSnapshot = 0L
@@ -884,7 +932,27 @@ class MultiFrameRunner(
         var hdrEnhancedIspCpuFallbackUsed = false
 
         // Verzamelt alle HardwareBuffers uit de burst
-        val hwBuffers = burstFrames.mapNotNull { it.hardwareBuffer }.toTypedArray()
+        // Keep anchor last and apply the same index selection to exposures and evidence.
+        val rawRoute = activeZslFormat == ImageFormat.RAW10 || activeZslFormat == ImageFormat.RAW_SENSOR
+        val usable = burstFrames.indices.filter { index ->
+            val frame = burstFrames[index]
+            val handle = frame.hardwareBuffer
+            !rawRoute || (handle != null && !handle.isClosed && handle.width == width && handle.height == height &&
+                frame.generationId == anchorGeneration &&
+                frame.sensorMetadataSnapshot?.sensorIdentity?.sourceId == anchorPair.sensorMetadataSnapshot?.sensorIdentity?.sourceId)
+        }
+        check(usable.lastOrNull() == burstFrames.lastIndex) { "Selected anchor unavailable" }
+        val hwBuffers = usable.map { checkNotNull(burstFrames[it].hardwareBuffer) }.toTypedArray()
+        val diagnostics = com.bncam.core.isp.raw.RawShotDiagnostics(attemptId, anchorGeneration.toString(),
+            anchorPair.sensorMetadataSnapshot?.sensorIdentity?.cameraDeviceId ?: activeLens.id, anchorTimestamp,
+            shotLogger.takeIf { enableShotLogger })
+        var jpegLineage: com.bncam.core.isp.raw.RawMasterLineage? = null
+        var dngLineage: com.bncam.core.isp.raw.RawMasterLineage? = null
+        val inputEvidence = usable.map { index ->
+            val frame = burstFrames[index]
+            val result = selectedNoiseTraceFrames.firstOrNull { it.frameTimestampNs == frame.timestamp }?.captureResult ?: frame.metadata
+            "${frame.timestamp}/${result?.get(CaptureResult.SENSOR_EXPOSURE_TIME)}/${result?.get(CaptureResult.SENSOR_SENSITIVITY)}"
+        }
         val pixels = width.toLong() * height.toLong()
         val sourceFrameBytes = when (activeZslFormat) {
             ImageFormat.RAW10 -> (pixels * 5L + 3L) / 4L
@@ -909,7 +977,6 @@ class MultiFrameRunner(
                         // contracts. When the counts differ, render and release the JPEG master
                         // first, then build the DNG master from the still-owned source buffers.
                         // This keeps only one authoritative native RAW16 owner live at a time.
-                        val masterBuildStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
                         val canShareMaster =
                             plan.outputPolicy.producesJpeg &&
                                 dngExportRequested &&
@@ -946,6 +1013,7 @@ class MultiFrameRunner(
                                     "HDR_ENHANCED_ALIGNMENT_STARTED: processingBackend=VulkanRawMultiFrameBackend frames=${hwBuffers.size}"
                                 )
                             }
+                            val buildStart = System.nanoTime()
                             val built = RawMasterBuilder.build(
                                 lensId = activeLens.id,
                                 buffers = hwBuffers,
@@ -965,28 +1033,47 @@ class MultiFrameRunner(
                                 maxShiftPixels = maxShift,
                                 alignmentStrictness = strictness,
                                 exposureScaleToAnchor = if (enableComputationalHdr) {
-                                    hdrExposureScales
+                                    FloatArray(usable.size) { hdrExposureScales[usable[it]] }
                                 } else {
                                     FloatArray(hwBuffers.size) { 1f }
                                 },
                                 computationalHdr = enableComputationalHdr,
+                                captureSpatialMap = enableShotLogger && logPipelineDebug,
                                 demosaicAfHints = demosaicAfHints,
                                 phoneAssistanceSensorsEnabled = phoneAssistanceSensorsEnabled,
                                 colorSensorReading = colorSensorReading,
                                 colorSensorContributionWeight = colorSensorContributionWeight
                             )
-                            if (enableShotLogger && built != null) {
-                                built.debugPairs().forEach { (key, value) ->
-                                    shotLogger.recordPipelineEvent(debugGroup, key, value)
+                            masterBuildTimeMs += (System.nanoTime() - buildStart) / 1_000_000L
+                            try {
+                                if (built != null) {
+                                    val purpose = when {
+                                        debugGroup == "DEBUG_ANCHOR" -> debugGroup
+                                        forDng && canShareMaster && jpegLineage == null -> "JPEG_AND_DNG"
+                                        forDng -> "DNG"
+                                        else -> "JPEG"
+                                    }
+                                    val record = diagnostics.bind(built,purpose,frameCap,burstFrames.size,
+                                        usable.map { burstFrames[it].timestamp },width,height,enableComputationalHdr,inputEvidence)
+                                    if (purpose.startsWith("JPEG")) jpegLineage = record
+                                    if (forDng) dngLineage = record
                                 }
-                                built.rawFrameInfo.whiteAuthorityDebugPairs().forEach { (key, value) ->
-                                    shotLogger.recordPipelineEvent("White Level Authority", key, value)
+                                if (enableShotLogger && built != null) {
+                                    built.debugPairs().forEach { (key, value) ->
+                                        shotLogger.recordPipelineEvent(debugGroup, key, value)
+                                    }
+                                    built.rawFrameInfo.whiteAuthorityDebugPairs().forEach { (key, value) ->
+                                        shotLogger.recordPipelineEvent("White Level Authority", key, value)
+                                    }
+                                    built.warnings().forEach { warning ->
+                                        shotLogger.recordWarning(debugGroup, warning, "WARN")
+                                    }
                                 }
-                                built.warnings().forEach { warning ->
-                                    shotLogger.recordWarning(debugGroup, warning, "WARN")
-                                }
+                                return built
+                            } catch (failure: Throwable) {
+                                built?.close()
+                                throw failure
                             }
-                            return built
                         }
 
                         if (plan.outputPolicy.producesJpeg) {
@@ -996,18 +1083,18 @@ class MultiFrameRunner(
                                 debugGroup = "JPEG Processing Master RAW",
                                 enableComputationalHdr = computationalHdrActive
                             )
-                            if (computationalHdrActive && jpegMasterFrameForCleanup == null) {
+                            if (jpegMasterFrameForCleanup == null && (computationalHdrActive || jpegFusionFrameCount > 1)) {
                                 if (enableShotLogger) {
                                     shotLogger.recordWarning(
                                         "HDR",
-                                        "Vulkan HDR RAW fusion failed; rendering the exact anchor only. No CPU HDR fallback was used.",
+                                        "RAW fusion failed. Rendering the exact anchor only. No CPU HDR fallback was used.",
                                         "WARN"
                                     )
                                 }
                                 jpegMasterFrameForCleanup = buildRawMaster(
                                     frameCap = 1,
-                                    forDng = false,
-                                    debugGroup = "HDR Anchor Fallback RAW",
+                                    forDng = canShareMaster,
+                                    debugGroup = "Anchor Fallback RAW",
                                     enableComputationalHdr = false
                                 )
                             }
@@ -1045,7 +1132,8 @@ class MultiFrameRunner(
                                     null
                                 }
                             ultraHdrGainmapArtifact = jpegResult?.ultraHdrGainmap
-                            masterIspStats = ImageUtils.lastMasterIspStats()
+                            masterIspStats = if (jpegResult != null) ImageUtils.lastMasterIspStats() else "render_unavailable"
+                            renderMaster?.let { diagnostics.rendered(it,masterIspStats) }
                             val renderedJpegBytes = jpegResult?.jpegBytes
                             if (hdrEnhancedActive) {
                                 val hdrIspStats = parseNativeStats(masterIspStats)
@@ -1202,16 +1290,17 @@ class MultiFrameRunner(
                         }
 
                         if (dngExportRequested) {
-                            if (canShareMaster) {
+                            if (canShareMaster && jpegMasterFrameForCleanup?.nativeRaw16Buffer?.integrityFailed == false) {
                                 masterRawFrame = jpegMasterFrameForCleanup
                                 jpegMasterFrameForCleanup = null
                             } else {
                                 releaseJpegProcessingMaster()
+                                dngLineage = null
                                 masterRawFrame = buildRawMaster(
                                     frameCap = dngMasterFrameCount,
                                     forDng = true,
                                     debugGroup = "DNG Publication Master RAW"
-                                )
+                                ) ?: if (dngMasterFrameCount > 1) buildRawMaster(1,true,"DNG Anchor Fallback") else null
                             }
                             dngMergeStats =
                                 masterRawFrame?.dngMergeStats ?: "dng_master_build_failed"
@@ -1226,9 +1315,12 @@ class MultiFrameRunner(
                             releaseJpegProcessingMaster()
                         }
 
-                        masterBuildTimeMs =
-                            (android.os.SystemClock.elapsedRealtimeNanos() -
-                                masterBuildStartedNs) / 1_000_000L
+                        diagnostics.outputs(jpegLineage, dngLineage)
+                        if (ImageUtils.exactRawDirectory != null &&
+                            listOfNotNull(jpegLineage,dngLineage).all { (it.contributing ?: 0) > 1 }) {
+                            runCatching { buildRawMaster(1, false, "DEBUG_ANCHOR")?.close() }
+                                .onFailure { Log.w(tag,"RAW anchor diagnostic unavailable",it) }
+                        }
                         performanceTracker.recordDuration(
                             "master_build",
                             masterBuildTimeMs.toDouble()
@@ -1385,6 +1477,9 @@ class MultiFrameRunner(
                 Log.w(tag, failureReason)
             }
 
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            masterRawFrame?.close()
+            throw cancelled
         } catch (t: Throwable) {
             failureReason = "${t.javaClass.simpleName}: ${t.message}"
             Log.e(tag, "Fout in Native C++ Render", t)
@@ -1402,7 +1497,7 @@ class MultiFrameRunner(
             }
             jpegMasterFrameForCleanup = null
             releaseBurstHardwareBuffers()
-            burstLeases.forEach { it.release() }
+            closeBurstFrames()
             renderTimeMs = System.currentTimeMillis() - renderStartMs
             performanceTracker.mark("native_render")
             captureStageListener.nativeProcessingEnd(
@@ -1563,8 +1658,8 @@ class MultiFrameRunner(
                             Log.e(
                                 tag,
                                 "JPEG_SAVE_FAILED_CONTINUING_DNG profile=$profileId requested=$preferredFrameSetting " +
-                                        "actual=$activeBufferFormatLabel generation=${anchorPair.generationId} " +
-                                        "bufferSize=$framesInBuffer timestamp=${anchorPair.timestamp} " +
+                                        "actual=$activeBufferFormatLabel generation=${anchorGeneration} " +
+                                        "bufferSize=$framesInBuffer timestamp=${anchorTimestamp} " +
                                         "metadataPresent=true",
                                 t
                             )
@@ -1625,8 +1720,8 @@ class MultiFrameRunner(
                             Log.e(
                                 tag,
                                 "DNG_SAVE_FAILED_CONTINUING_JPEG profile=$profileId requested=$preferredFrameSetting " +
-                                        "actual=$activeBufferFormatLabel generation=${anchorPair.generationId} " +
-                                        "bufferSize=$framesInBuffer timestamp=${anchorPair.timestamp} " +
+                                        "actual=$activeBufferFormatLabel generation=${anchorGeneration} " +
+                                        "bufferSize=$framesInBuffer timestamp=${anchorTimestamp} " +
                                         "metadataPresent=true",
                                 t
                             )
@@ -1709,16 +1804,16 @@ class MultiFrameRunner(
             Log.i(
                 tag,
                 "JPEG_SAVE_SUCCEEDED profile=$profileId requested=$preferredFrameSetting actual=$activeBufferFormatLabel " +
-                        "generation=${anchorPair.generationId} bufferSize=$framesInBuffer " +
-                        "timestamp=${anchorPair.timestamp} metadataPresent=true output=$jpegUri"
+                        "generation=${anchorGeneration} bufferSize=$framesInBuffer " +
+                        "timestamp=${anchorTimestamp} metadataPresent=true output=$jpegUri"
             )
         }
         if (dngSaved) {
             Log.i(
                 tag,
                 "DNG_SAVE_SUCCEEDED profile=$profileId requested=$preferredFrameSetting actual=$activeBufferFormatLabel " +
-                        "generation=${anchorPair.generationId} bufferSize=$framesInBuffer " +
-                        "timestamp=${anchorPair.timestamp} metadataPresent=true output=$dngUri bytes=$dngBytesSize"
+                        "generation=${anchorGeneration} bufferSize=$framesInBuffer " +
+                        "timestamp=${anchorTimestamp} metadataPresent=true output=$dngUri bytes=$dngBytesSize"
             )
         }
         val saveTimeMs = 0L
@@ -1763,7 +1858,11 @@ class MultiFrameRunner(
             frameDebugEntries.clear()
             frameDebugEntries.addAll(
                 buildNativeFrameAnalysisEntries(
-                    burstFrames = burstFrames,
+                    burstFrames = debugFrames,
+                    actualContributors = if (isRawEnabled) {
+                        val map = if (activeZslFormat == ImageFormat.RAW10) raw10StatsMap else rawSensorStatsMap
+                        com.bncam.core.isp.raw.contributingIndices(map,usable.size).map(usable::get).toSet()
+                    } else null,
                     shutterTimestampNs = shutterTimestampNs,
                     shutterTimestampDomain = shutterTimestampDomain,
                     activeBufferFormatLabel = activeBufferFormatLabel,
@@ -2006,8 +2105,8 @@ class MultiFrameRunner(
             // Recording Metering Validation details
             shotLogger.recordPipelineEvent("Metering Validation", "currentPipelineGeneration", ringBuffer.currentGeneration().toString())
             shotLogger.recordPipelineEvent("Metering Validation", "currentSubmittedControlRequestEpochAtShutter", currentSubmittedControlRequestEpochAtShutter.toString())
-            shotLogger.recordPipelineEvent("Metering Validation", "selectedFramePipelineGeneration", anchorPair.generationId.toString())
-            shotLogger.recordPipelineEvent("Metering Validation", "selectedFrameControlRequestEpoch", anchorPair.controlRequestEpoch.toString())
+            shotLogger.recordPipelineEvent("Metering Validation", "selectedFramePipelineGeneration", anchorGeneration.toString())
+            shotLogger.recordPipelineEvent("Metering Validation", "selectedFrameControlRequestEpoch", anchorEpoch.toString())
             shotLogger.recordPipelineEvent("Metering Validation", "selectedFrameProvenanceExact", exactProvenance.toString())
             shotLogger.recordPipelineEvent("Metering Validation", "selectedFrameProvenanceStatus", selectedFrameProvenanceProof.status)
             shotLogger.recordPipelineEvent("Metering Validation", "selectedRequestSubmissionType", selectedRequestSnapshot?.submissionType?.name ?: "unknown")
@@ -2055,7 +2154,9 @@ class MultiFrameRunner(
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "ringBufferCapacity", ringBufferCapacityVal.toString())
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesReceived", framesReceivedVal.toString())
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesEligible", burstFrames.size.toString())
-            shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesScored", burstFrames.size.toString())
+            shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesScored",
+                if (activeZslFormat == ImageFormat.YUV_420_888) burstFrames.size.toString()
+                else (rawDecision?.metrics?.get("rawQualityEvaluatedCandidateCount") ?: 0).toString())
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesRejectedStale", framesRejectedStaleVal.toString())
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesDroppedByImageReaderMeasured", "false")
             shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesDroppedByImageReader", "unknown")
@@ -2135,6 +2236,14 @@ class MultiFrameRunner(
                 ImageFormat.RAW_SENSOR -> rawSensorStatsMap
                 else -> emptyMap()
             }
+            if (enableShotLogger && dngPerformanceStats.containsKey("rawStatisticsSampleBudget")) {
+                val keys = listOf("rawStatisticsSampleCount", "alignmentGuideSamples", "fusionEffectiveFrames",
+                    "fusionVarianceScale", "fusionAnchorOnlyFraction")
+                val rows = listOf("R","Gr","Gb","B").joinToString("\n") { channel ->
+                    channel + " | " + keys.joinToString(" | ") { dngPerformanceStats[it+channel] ?: "-" }
+                }
+                shotLogger.recordPipelineEvent("RAW statistics", "CFA", "\nChannel | samples | guide | Neff | variance scale | anchor only\n$rows")
+            }
             val rawIspPerformanceStats = parseNativeStats(masterIspStats)
             val jpegCompressionTimeMs = (
                     rawIspPerformanceStats["jpegEncodeMs"]
@@ -2193,7 +2302,7 @@ class MultiFrameRunner(
                 frameHeight = height,
                 bufferFormat = activeBufferFormatLabel,
                 totalShotTimeMs = totalProcessingTimeMs,
-                cameraCaptureTimeMs = captureDispatchLatencyMs.toLong(),
+                cameraCaptureTimeMs = captureDispatchLatencyMs?.toLong() ?: -1L,
                 mergeTimeMs = mergeTimeMs,
                 framesBuffered = framesInBuffer,
                 framesRequested = requestFrames,
@@ -2241,14 +2350,14 @@ class MultiFrameRunner(
                 basePosition = basePosition,
                 candidatesAnalyzed = baseCandidates,
                 includeInMerge = baseInclude,
-                primaryBias = "DEPRECATED_UNAPPLIED_MULTI_FRAME",
+                primaryBias = rawDecision?.result?.effectiveSelectionBias ?: "capture_authority",
                 temporalBias = 0f,
-                frameBias = "DEPRECATED_UNAPPLIED_MULTI_FRAME",
+                frameBias = rawDecision?.result?.effectiveSelectionBias ?: "capture_authority",
                 acceptAllFrames = false,
                 rejectDupes = rejectDupes,
                 alignableOnly = false,
                 discardFirstFrame = discardFirst,
-                preferRecent = false,
+                preferRecent = preferRecent,
                 ignoreStaleFrames = ignoreStale,
                 preMergeTriggered = true,
                 alignmentTriggered = true,
@@ -2491,10 +2600,10 @@ class MultiFrameRunner(
                 requested = recipe.frameSelectionMethod.requestedId,
                 supported = recipe.frameSelectionMethod.supported.toString(),
                 resolved = recipe.frameSelectionMethod.resolvedId,
-                executed = "latest_complete",
+                executed = rawDecision?.result?.effectiveSelectionBias ?: "capture_authority",
                 result = "anchor_index_${burstFrames.lastIndex}",
                 fallback = false,
-                reason = "multi_frame_runner_leases_latest_complete_frames"
+                reason = rawDecision?.result?.anchorSelectionReason ?: "capture_authority"
             )
             captureTrace.decision(
                 section = com.bncam.core.tracing.CaptureTraceSection.ALIGNMENT,
@@ -2670,8 +2779,16 @@ class MultiFrameRunner(
             } finally {
                 masterRawFrameForDng?.close()
             }
+        } finally {
+            // Covers cancellation and exceptions before publication takes ownership.
+            masterRawFrame?.close()
+            jpegMasterFrameForCleanup?.close()
+            closeBurstFrames()
+            if (enableShotLogger) shotLogger.fallbackFinalizeIfStarted(attemptId, "worker_terminated")
+        }
         }
 
+        handedOff = submitted
         if (!submitted) {
             // No worker accepted ownership, so the capture thread must release the leased source
             // frames immediately. No native master has been created yet because all heavy work now
@@ -2682,7 +2799,7 @@ class MultiFrameRunner(
                 status = "FAILED",
                 failureReason = "queue_submission_rejected"
             )
-            finalizeRejectedBeforeAsyncOwnership("queue_submission_rejected", "MULTI_FRAME_QUEUE_SUBMISSION_REJECTED")
+            if (enableShotLogger) deferredLogger.fallbackFinalizeIfStarted(attemptId, "MULTI_FRAME_QUEUE_SUBMISSION_REJECTED")
             return@withContext com.bncam.core.output.CaptureSubmissionResult.Rejected("queue_submission_rejected")
         }
 
@@ -2691,10 +2808,24 @@ class MultiFrameRunner(
             workId = reservation.workId,
             temporaryPreviewPath = temporaryPreviewPath
         )
+        } finally {
+            if (!handedOff) owned.forEach { it.release() }
+        }
+    }
+
+    private class FrameLogSnapshot(frame: ZslFramePair) {
+        val timestamp = frame.timestamp
+        val metadata = frame.metadata
+        val sensorMetadataSnapshot = frame.sensorMetadataSnapshot
+        val sensorTimestampComparableToElapsedRealtime = frame.sensorTimestampComparableToElapsedRealtime
+        val pairCompleteElapsedNs = frame.pairCompleteElapsedNs
+        val imageArrivalElapsedNs = frame.imageArrivalElapsedNs
+        val metadataArrivalElapsedNs = frame.metadataArrivalElapsedNs
     }
 
     private fun buildNativeFrameAnalysisEntries(
-        burstFrames: List<ZslFramePair>,
+        burstFrames: List<FrameLogSnapshot>,
+        actualContributors: Set<Int>?,
         shutterTimestampNs: Long,
         shutterTimestampDomain: String,
         activeBufferFormatLabel: String,
@@ -2763,6 +2894,7 @@ class MultiFrameRunner(
             val isAnchor = index == selectedAnchorIndex
             val accepted = when {
                 isAnchor && framesMerged > 0 -> true
+                actualContributors != null -> index in actualContributors
                 !isAnchor && acceptedSupportUsed < acceptedSupportBudget -> {
                     acceptedSupportUsed++
                     true
@@ -2790,8 +2922,8 @@ class MultiFrameRunner(
                 exposureTimeNs = exposureTimeNs,
                 iso = iso,
                 format = activeBufferFormatLabel,
-                width = frame.hardwareBuffer?.width ?: width,
-                height = frame.hardwareBuffer?.height ?: height,
+                width = width,
+                height = height,
                 metadataValid = metadata != null && metadataTimestampNs > 0L,
                 stale = false,
                 duplicate = false,

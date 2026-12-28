@@ -1,144 +1,233 @@
-// Shared post-CCM residual bands. Each level stores Y, R-G, B-G, variance.
-// Corrections are separate from immutable analysis samples.
+// Dyadic Laplacian reconstruction. The 1- and 2-pixel stencils live in the
+// fine filters. Nodes here are 4, 8, 16 and 32 pixel means. The last is DC.
+// All three decisions use the same immutable observations, never a filtered
+// neighbour. This file is also the standalone CPU numerical reference.
 #ifdef __cplusplus
-namespace bncam::chroma {
-using std::min;
-using std::max;
-using std::sqrt;
+#include <functional>
+namespace bncam::physical {
 using std::abs;
-using vec4=cv::Vec4f;
-using vec2=cv::Vec2f;
-struct ResidualBands {
-    cv::Mat& image;
+using std::max;
+using std::min;
+using std::sqrt;
+using std::clamp;
+struct Pyramid {
+    using vec3=std::array<float,3>;
+    using vec4=Record;
     int width,height;
-    float variance;
-    std::function<float(int,int)> shape;
-    std::vector<vec4> cells;
-    std::vector<vec2> shifts;
-    vec4 original(int x,int y) {
-        auto p=image.at<cv::Vec3f>(y,x);
-        float s=shape(x,y);
-        return vec4(.2126f*p[0]+.7152f*p[1]+.0722f*p[2],p[0]-p[1],p[2]-p[1],variance*s*s);
+    View view;
+    bool lumaOn,chromaOn;
+    std::function<vec3(int,int)> source;
+    struct Node { vec3 signal{},shift{},gain{}; float texture=0; };
+    std::vector<Node> nodes;
+    vec3 node(int k){return nodes[k].signal;}
+    vec3 shift(int k){return nodes[k].shift;}
+    void saveMean(int k,vec3 p){nodes[k].signal=p;}
+    void saveShift(int k,vec3 v,vec3 g,int,int,int,float protect){
+        nodes[k].shift=v;nodes[k].gain=g;nodes[k].texture=protect;
     }
-    vec4 cell(int k){return cells[k];}
-    vec2 shiftAt(int k){return shifts[k];}
-    void saveCell(int k,vec4 p){cells[k]=p;}
-    void saveShift(int k,vec2 p){shifts[k]=p;}
-    void applyShift(int x,int y,vec2 d){
-        float g=-.2126f*d[0]-.0722f*d[1];
-        image.at<cv::Vec3f>(y,x)+=cv::Vec3f(g+d[0],g,g+d[1]);
+    float guardAt(int k){return nodes[k].texture;}
+    vec4 field(int x,int y,int slot){
+        return view.at(x,y,[&](auto& t){
+            if(slot==1)return t.info;
+            if(slot==18)return t.spatial;
+            return slot<15?t.low[slot-12]:t.band[slot-15];
+        });
     }
+    vec3 zero3(){return {};}
 #else
-vec4 original(int x,int y) {
-    int k=3*(y*int(pc.frameWidth)+x);
-    float s=physicalChromaShape(ivec2(x,y));
-    return vec4(opponentAtRgb(vec3(colorRgb[k],colorRgb[k+1],colorRgb[k+2])),
-                .5*(pc.cfaEvidence0.y+pc.cfaEvidence0.z)*s*s);
+// Binding 4 is reused before the compact residual observer. Four words per
+// node, no full-resolution scratch. FP32 for reductions and covariance.
+#define width int(pc.frameWidth)
+#define height int(pc.frameHeight)
+#define lumaOn (pc.cfaEvidence1.y>0.0)
+#define chromaOn (pc.cfaEvidence1.w>0.0)
+vec3 zero3(){return vec3(0);}
+float packPair(vec2 p){return uintBitsToFloat(packHalf2x16(clamp(p,vec2(-65504),vec2(65504))));}
+vec2 unpackPair(int i){return unpackHalf2x16(floatBitsToUint(residualCandidates[i]));}
+vec3 node(int k){return vec3(residualCandidates[4*k],unpackPair(4*k+1));}
+vec3 shift(int k){return vec3(unpackPair(4*k+2).x,unpackPair(4*k+3));}
+float guardAt(int k){return unpackPair(4*k+2).y;}
+void saveMean(int k,vec3 p){
+    residualCandidates[4*k]=p.x;
+    residualCandidates[4*k+1]=packPair(p.yz);
 }
-// Binding 1 becomes scratch after mode 3 has consumed the immutable demosaic.
-vec4 cell(int k) {
-    return vec4(outputRgb[4*k],unpackHalf2x16(floatBitsToUint(outputRgb[4*k+1])),outputRgb[4*k+2]);
-}
-vec2 shiftAt(int k){return unpackHalf2x16(floatBitsToUint(outputRgb[4*k+3]));}
-void saveCell(int k,vec4 p) {
-    outputRgb[4*k]=p.x;
-    outputRgb[4*k+1]=uintBitsToFloat(packHalf2x16(clamp(p.yz,vec2(-65504),vec2(65504))));
-    outputRgb[4*k+2]=p.w;
-}
-void saveShift(int k,vec2 d){outputRgb[4*k+3]=uintBitsToFloat(packHalf2x16(d));}
-void applyShift(int x,int y,vec2 d){
-    int k=3*(y*int(pc.frameWidth)+x);
-    float g=-.2126*d.x-.0722*d.y;
-    if(detailSample()){
-        uint base=detailBase();
-        vec2 c=vec2(colorRgb[k]-colorRgb[k+1],colorRgb[k+2]-colorRgb[k+1]);
-        colorStats[base+40u]=abs(d.x);
-        colorStats[base+41u]=abs(d.y);
-        colorStats[base+42u]=length(d)>1e-7?1.0:0.0;
-        colorStats[base+43u]=(length(c+d)+1e-5)/(length(c)+1e-5);
+void saveShift(int k,vec3 v,vec3 g,int level,int x,int y,float protect){
+    residualCandidates[4*k+2]=packPair(vec2(v.x,protect));
+    residualCandidates[4*k+3]=packPair(v.yz);
+    // One retained-power sample per complete 16x16 group, per scale.
+    int n=4>>level;
+    if(x%n==n/2 && y%n==n/2){
+        int base=56*((y/n)*((width+15)/16)+x/n)+47+level*3;
+        for(int c=0;c<3;c++)colorStats[base+c]=g[c];
     }
-    colorRgb[k]+=g+d.x; colorRgb[k+1]+=g; colorRgb[k+2]+=g+d.y;
+}
+vec4 field(int x,int y,int slot){return noiseRecord(ivec2(x,y),uint(slot));}
+vec3 source(int x,int y){
+    vec3 rgb=physicalChromaRead(ivec2(x,y));
+    return vec3(opponentAtRgb(rgb).x,opponentAtRgb(physicalChromaTransform()*rgb).yz);
 }
 #endif
-float bandGate(vec4 a,vec4 b) {
-    float v=max(1e-12f,a[3]+b[3]);
-    float l=a[0]-b[0], r=a[1]-b[1], u=a[2]-b[2];
-    float q=l*l/(.000025f+.35f*v)+(r*r+u*u)/(8.0f*v);
-    return 1.0f/(1.0f+q*q);
+int offsetOf(int level){
+    int base=0;
+    for(int i=0;i<level;i++)base+=(width>>(2+i))*(height>>(2+i));
+    return base;
 }
-vec2 liftBand(int x,int y,vec4 p,int w,int h,int base) {
-    vec2 sum=vec2(0.0f,0.0f);
-    for(int j=0;j<2;j++) for(int i=0;i<2;i++) {
-        int xx=min(w-1,max(0,x/2+i*(2*(x%2)-1)));
-        int yy=min(h-1,max(0,y/2+j*(2*(y%2)-1)));
-        int k=base+yy*w+xx;
-        float weight=(i==0?.75f:.25f)*(j==0?.75f:.25f);
-        sum+=shiftAt(k)*(weight*bandGate(p,cell(k)));
+float sqBand(float v){return v*v;}
+float rampBand(float x){
+    x=clamp(x,0.f,1.f);
+    return x*x*(3.f-2.f*x);
+}
+// Robust range weights. No cross-edge renormalization: lost support means
+// lower authority. Opponent distance protects isoluminant boundaries.
+float transfer(vec3 a,vec3 b,vec4 noise,int c){
+    float y=sqBand(a[0]-b[0])/max(1e-12f,noise[0]);
+    if(c==0)return 1.f/(1.f+sqBand(y/16.f));
+    float dr=a[1]-b[1],db=a[2]-b[2];
+    float rr=max(1e-12f,noise[1]),bb=max(1e-12f,noise[2]);
+    float cross=clamp(noise[3],-.999f*sqrt(rr*bb),.999f*sqrt(rr*bb));
+    float mahal=dr*dr/rr+sqBand(db-dr*cross/rr)/max(1e-12f,bb-cross*cross/rr);
+    return 1.f/(1.f+sqBand(mahal/24.f)+sqBand(y/32.f));
+}
+void reduceBand(int level,int x,int y){
+    int w=width>>(2+level),h=height>>(2+level);
+    if(x>=w||y>=h)return;
+    vec3 sum=zero3();
+    int side=level==0?4:2;
+    int base=offsetOf(level-1),stride=width>>(1+level);
+    for(int j=0;j<side;j++)for(int i=0;i<side;i++){
+        vec3 p=level==0?source(4*x+i,4*y+j):node(base+(2*y+j)*stride+2*x+i);
+        for(int c=0;c<3;c++)sum[c]+=p[c]/float(side*side);
     }
+    saveMean(offsetOf(level)+y*w+x,sum);
+}
+// Three parallel directional curvature tests. Second differences vanish on
+// affine gradients. Coherent signs across parallel profiles protect weak lines.
+float lineEvidence(float a,float b,float c,float v){
+    float mean=(a+b+c)/3.f;
+    float scatter=(sqBand(a-mean)+sqBand(b-mean)+sqBand(c-mean))*.5f;
+    float coherentEnergy=max(0.f,mean*mean-scatter/3.f-.25f*v);
+    return coherentEnergy/(coherentEnergy+scatter+.25f*v);
+}
+void reconstructBand(int level,int x,int y){
+    int side=4<<level,w=width/side,h=height/side;
+    if(x>=w||y>=h)return;
+    int k=offsetOf(level)+y*w+x;
+    vec3 delta=zero3(),gains=zero3();
+    int tx=side*x+side/2,ty=side*y+side/2;
+    int pw=w/2,ph=h/2;
+    if(x==0||y==0||x+1>=2*pw||y+1>=2*ph){
+        saveShift(k,delta,gains,level,x,y,0.f);
+        return;
+    }
+    vec4 v=field(tx,ty,12+level),noise=field(tx,ty,15+level);
+    vec4 trust=field(tx,ty,1),evidence=field(tx,ty,18);
+    vec3 p=node(k),a=node(k-1),b=node(k+1),u=node(k-w),d=node(k+w);
+    vec3 ul=node(k-w-1),ur=node(k-w+1),dl=node(k+w-1),dr=node(k+w+1);
+    // Energy over nine neighbouring cells is more reliable than an
+    // individual ridge vote for low-contrast, repeating textures. Start
+    // protection above the expected scatter, allowing for shared taps.
+    float protection=0.f;
+    if(level==0&&lumaOn&&v[0]>1e-14f){
+        float avg=(p[0]+a[0]+b[0]+u[0]+d[0]+ul[0]+ur[0]+dl[0]+dr[0])/9.f;
+        float scatter=sqBand(p[0]-avg)+sqBand(a[0]-avg)+sqBand(b[0]-avg)
+            +sqBand(u[0]-avg)+sqBand(d[0]-avg)+sqBand(ul[0]-avg)
+            +sqBand(ur[0]-avg)+sqBand(dl[0]-avg)+sqBand(dr[0]-avg);
+        // A fitted plane spends three degrees of freedom. An affine
+        // lighting gradient is not evidence against fine noise removal.
+        float sx=ur[0]+b[0]+dr[0]-ul[0]-a[0]-dl[0];
+        float sy=dl[0]+d[0]+dr[0]-ul[0]-u[0]-ur[0];
+        float detrended=max(0.f,scatter-(sx*sx+sy*sy)/6.f);
+        protection=rampBand((detrended/(6.f*v[0])-1.5f)/2.f);
+    }
+    vec3 prediction=zero3(),parent=zero3(),support=zero3();
+    int pk=offsetOf(level+1)+(y/2)*pw+x/2;
+    vec3 coarse=node(pk);
+    for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+        int q=pk+i*(2*(x%2)-1)+j*pw*(2*(y%2)-1);
+        vec3 tapValue=node(q);
+        vec3 correction=zero3();
+        if(level<2)correction=shift(q);
+        float wgt=(i==0?.75f:.25f)*(j==0?.75f:.25f);
+        for(int c=0;c<3;c++){
+            float allowed=wgt*transfer(p,tapValue,v,c);
+            prediction[c]+=wgt*tapValue[c];
+            support[c]+=allowed;
+            parent[c]+=allowed*correction[c];
+        }
+    }
+    for(int c=0;c<3;c++){
+        if((c==0?!lumaOn:!chromaOn)||!(v[c]>1e-14f&&noise[c]>1e-14f))continue;
+        float z=p[c],n=v[c],bandNoise=noise[c],detail=z-prediction[c];
+        float hx=z-.5f*(a[c]+b[c]),hy=z-.5f*(u[c]+d[c]);
+        float ht=u[c]-.5f*(ul[c]+ur[c]),hb=d[c]-.5f*(dl[c]+dr[c]);
+        float vl=a[c]-.5f*(ul[c]+dl[c]),vr=b[c]-.5f*(ur[c]+dr[c]);
+        float signalX=max(0.f,(ht*ht+hx*hx+hb*hb)/3.f-1.5f*n);
+        float signalY=max(0.f,(vl*vl+hy*hy+vr*vr)/3.f-1.5f*n);
+        float cx=lineEvidence(ht,hx,hb,n),cy=lineEvidence(vl,hy,vr,n);
+        // Noise-subtracted diagonal of the local gradient tensor. The
+        // low-energy tangent can still contribute at an isolated edge.
+        float gx=max(0.f,.25f*sqBand(b[c]-a[c])-.5f*n)+signalX;
+        float gy=max(0.f,.25f*sqBand(d[c]-u[c])-.5f*n)+signalY;
+        float anisotropy=abs(gx-gy)/(gx+gy+n);
+        float alongX=n/(n+gx),alongY=n/(n+gy);
+        float tangent=((1.f-cx)*alongX*hx+(1.f-cy)*alongY*hy)/max(.001f,alongX+alongY);
+        float edge=anisotropy*rampBand((gx+gy)/(6.f*n));
+        float texture=max(max(cx,cy),min(signalX,signalY)/(n+min(signalX,signalY)));
+        float neighbour=(a[c]+b[c]+u[c]+d[c])*.25f;
+        float coarseResidual=coarse[c]-neighbour;
+        float curvature=(ht*ht+hx*hx+hb*hb+vl*vl+hy*hy+vr*vr)/9.f;
+#ifdef __cplusplus
+        using bncam::residual::bandGain;
+#endif
+        float gain=bandGain(detail,coarseResidual,curvature,n,bandNoise,
+                clamp(c==0?trust[2]:trust[3],0.f,1.f),clamp(evidence[c],0.f,1.f),
+                evidence[3],texture,c==0?protection:0.f,support[c],level);
+        float residual=(1.f-edge)*detail+edge*tangent;
+        // Bound noise removal at ambiguous structures and keep the sign.
+        float bound=2.f*sqrt(bandNoise);
+        float applied=gain*clamp(residual,-bound,bound);
+        delta[c]=parent[c]-applied;
+        gains[c]=clamp(applied*detail/(detail*detail+1e-15f),0.f,1.f);
+    }
+    saveShift(k,delta,gains,level,x,y,protection);
+}
+// Pixel-centred synthesis using the 4x4 band. The two fine stencils are
+// independent of this lift. No corrected pixel enters any range weight.
+#ifdef __cplusplus
+vec3 liftBand(int x,int y,vec3 p,vec4 noise,float& protect){
+#else
+vec3 liftBand(int x,int y,vec3 p,vec4 noise,out float protect){
+#endif
+    protect=0.f;
+    vec3 sum=zero3();
+    int w=width/4,h=height/4;
+    float fx=(float(x)+.5f)*.25f-.5f,fy=(float(y)+.5f)*.25f-.5f;
+    int ix=int(floor(fx)),iy=int(floor(fy));
+    fx-=float(ix);fy-=float(iy);
+    for(int j=0;j<2;j++)for(int i=0;i<2;i++){
+        int k=clamp(iy+j,0,h-1)*w+clamp(ix+i,0,w-1);
+        vec3 q=node(k),v=shift(k);
+        float weight=(i==0?1.f-fx:fx)*(j==0?1.f-fy:fy);
+        protect+=weight*guardAt(k);
+        float wy=weight*transfer(p,q,noise,0),wc=weight*transfer(p,q,noise,1);
+        sum[0]+=wy*v[0];sum[1]+=wc*v[1];sum[2]+=wc*v[2];
+    }
+    protect=clamp(protect,0.f,1.f);
     return sum;
 }
-void residualPass(int mode,int x,int y,int W,int H,int levels) {
-    int hw=(W+1)/2,hh=(H+1)/2;
-    bool coarse=mode==15||mode==16;
-    int w=coarse?(hw+1)/2:hw,h=coarse?(hh+1)/2:hh;
-    if(mode==18) {
-        if(x<W&&y<H)applyShift(x,y,liftBand(x,y,original(x,y),hw,hh,0));
-        return;
-    }
-    if(x>=w||y>=h)return;
-    int base=coarse?hw*hh:0,k=base+y*w+x;
-    if(mode<=15) {
-        vec4 sum=vec4(0.0f,0.0f,0.0f,0.0f);
-        float n=0.0f,sd=0.0f;
-        for(int j=0;j<2;j++)for(int i=0;i<2;i++){
-            int xx=2*x+i,yy=2*y+j;
-            if(xx>=(coarse?hw:W)||yy>=(coarse?hh:H))continue;
-            vec4 p=coarse?cell(yy*hw+xx):original(xx,yy);
-            sum+=p; sd+=sqrt(max(0.0f,p[3])); n+=1.0f;
-        }
-        // Blend independent box variance with the fully correlated upper bound.
-        // Overlap from demosaicing and the 5x5 filter is strongest on level one.
-        float rho=coarse?.20f:.45f;
-        sum[3]=((1.0f-rho)*sum[3]+rho*sd*sd)/n;
-        saveCell(k,sum/n);
-        return;
-    }
-    vec4 p=cell(k);
-    vec2 d=vec2(0.0f,0.0f);
-    if(!coarse&&levels==2)d=liftBand(x,y,p,(hw+1)/2,(hh+1)/2,hw*hh);
-    // Opposed support cancels linear gradients. Reject both sides at a colour edge.
-    vec2 band=vec2(0.0f,0.0f);
-    if(x>0&&x+1<w&&y>0&&y+1<h)for(int axis=0;axis<2;axis++){
-        int stepSize=axis==0?1:w;
-        vec4 a=cell(k-stepSize),b=cell(k+stepSize);
-        vec4 diff=(a+b)*.5f-p;
-        float v=p[3]+.25f*(a[3]+b[3]);
-        if(v>0.f){
-            float energy=.5f*(diff[1]*diff[1]+diff[2]*diff[2]);
 #ifdef __cplusplus
-            using bncam::residual::bandGain;
-#endif
-            float removal=bandGain(sqrt(energy),0.f,energy,v,v,1.f,1.f,
-                    0.f,0.f,0.f,1.f,coarse?1:0);
-            band+=vec2(diff[1],diff[2])*(removal*min(bandGate(a,p),bandGate(b,p)));
-        }
-    }
-    float pressure=p[3]/(p[3]+.000004f+.0002f*p[0]*p[0]);
-    saveShift(k,d+band*(pressure*(coarse?.20f:.26f)));
-}
-#ifdef __cplusplus
-    void run(int levels) {
-        int count=((width+1)/2)*((height+1)/2)+((width+3)/4)*((height+3)/4);
-        cells.resize(count); shifts.resize(count);
-        for(int mode=14;mode<=18;mode++){
-            int scale=mode==18?1:(mode==15||mode==16?4:2);
-            if(scale==4&&levels<2)continue;
-            cv::parallel_for_(cv::Range(0,(height+scale-1)/scale),[&](const cv::Range& rows){
-                for(int y=rows.start;y<rows.end;y++)for(int x=0;x<(width+scale-1)/scale;x++)
-                    residualPass(mode,x,y,width,height,levels);
-            });
-        }
+    void build(){
+        nodes.resize(offsetOf(4));
+        for(int l=0;l<4;l++)for(int y=0;y<(height>>(l+2));y++)
+            for(int x=0;x<(width>>(l+2));x++)reduceBand(l,x,y);
+        for(int l=2;l>=0;l--)for(int y=0;y<(height>>(l+2));y++)
+            for(int x=0;x<(width>>(l+2));x++)reconstructBand(l,x,y);
     }
 };
 }
+#else
+#undef width
+#undef height
+#undef lumaOn
+#undef chromaOn
 #endif

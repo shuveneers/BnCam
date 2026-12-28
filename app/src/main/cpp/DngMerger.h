@@ -11,6 +11,11 @@
 #include "NativeRenderQualityConfig.h" // NIEUW: Importeer de hardware overrides
 
 struct DngMergeStats {
+    int aligned=0,substantial=0,dispatchFailures=0,fullReadbacks=0;
+    std::uint64_t residentGeneration=0;
+    std::string execution;
+    std::string supportIndices;
+    bool observerExecuted=false;
     std::string route = "unknown";
     int framesReceived = 0;
     int framesUsedForDng = 0;
@@ -219,6 +224,8 @@ struct DngMergeStats {
     double spectraFitConsensusMs = 0.0;
     double spectraCorrelationAnalysisMs = 0.0;
     bool spectraObserverOnly = false;
+    std::string observerRejectReason = "none";
+    bool singleFrameAnchorPayloadPreserved = false;
 
     // NIEUW: Metadata payload voor Kotlin/DngWriter
     std::string hardwareConfigMetadata = "none";

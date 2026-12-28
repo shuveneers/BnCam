@@ -1,4 +1,6 @@
 #include "RawDomain.h"
+#include "vulkan/shaders/SignedRaw.h"
+#include <atomic>
 #include "RawCfaLevelMapping.h"
 
 #include <algorithm>
@@ -142,10 +144,9 @@ float RawNormalizedSampleView::sample(int x, int y) const noexcept {
     const int blackIndex = (((y + info.cfaOffsetY) & 1) << 1) |
             ((x + info.cfaOffsetX) & 1);
     const float black = sampleBlack[static_cast<size_t>(blackIndex)];
-    return std::clamp(
-            (static_cast<float>(sourceRow[x]) - black) *
-                    sampleInverseRange[static_cast<size_t>(blackIndex)],
-            0.0f, 1.0f);
+    if (float(sourceRow[x]) == info.effectiveWhiteLevelInMasterUnits) return 1.0f;
+    return bncam::signed_raw::signedMeasurement(float(sourceRow[x]),black,
+            sampleInverseRange[static_cast<size_t>(blackIndex)]);
 }
 
 RawNormalizedSampleView makeRawNormalizedSampleView(
@@ -181,7 +182,7 @@ RawNormalizedSampleView makeRawNormalizedSampleView(
     for (size_t channel = 0u;
          channel < view.info.effectiveBlackLevelPatternInMasterUnits.size(); ++channel) {
         const float black = view.info.effectiveBlackLevelPatternInMasterUnits[channel];
-        if (!std::isfinite(black) || black < 0.0f || black >= white) {
+        if (!std::isfinite(black) || black < 0.0f || white-black < 1.0f) {
             view.failureReason = "invalid_effective_black_level_pattern_in_master_units";
             return view;
         }
@@ -233,53 +234,63 @@ LinearFloatRaw normalizeRawForJpeg(const uint16_t* masterRaw16, const RawDomainI
         return out;
     }
     for (float black : out.info.effectiveBlackLevelPatternInMasterUnits) {
-        if (!std::isfinite(black) || black < 0.0f || black >= white) {
+        if (!std::isfinite(black) || black < 0.0f || white-black < 1.0f) {
             out.diagnostics.failureReason = "invalid_effective_black_level_pattern_in_master_units";
             RAW_DOMAIN_LOGE("RAW normalization rejected black=%f white=%f", black, white);
             return out;
         }
     }
 
-    out.mosaic = cv::Mat(out.info.height, out.info.width, CV_32FC1);
-    cv::parallel_for_(cv::Range(0, out.info.height), [&](const cv::Range& range) {
-        for (int y = range.start; y < range.end; ++y) {
-            const auto* sourceRow = reinterpret_cast<const uint16_t*>(
-                    reinterpret_cast<const uint8_t*>(masterRaw16) + static_cast<size_t>(y) * rowStride
-            );
-            float* destinationRow = out.mosaic.ptr<float>(y);
-            const int cfaY = (y + out.info.cfaOffsetY) & 1;
-            const int bIdx0 = cfaY * 2 + ((0 + out.info.cfaOffsetX) & 1);
-            const int bIdx1 = cfaY * 2 + ((1 + out.info.cfaOffsetX) & 1);
-            const float blk0 = out.info.effectiveBlackLevelPatternInMasterUnits[static_cast<size_t>(bIdx0)];
-            const float blk1 = out.info.effectiveBlackLevelPatternInMasterUnits[static_cast<size_t>(bIdx1)];
-            const float invRange0 = 1.0f / std::max(1.0f, white - blk0);
-            const float invRange1 = 1.0f / std::max(1.0f, white - blk1);
-
-            int x = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            for (; x + 3 < out.info.width; x += 4) {
-                const float v0 = (static_cast<float>(sourceRow[x + 0]) - blk0) * invRange0;
-                const float v1 = (static_cast<float>(sourceRow[x + 1]) - blk1) * invRange1;
-                const float v2 = (static_cast<float>(sourceRow[x + 2]) - blk0) * invRange0;
-                const float v3 = (static_cast<float>(sourceRow[x + 3]) - blk1) * invRange1;
-                destinationRow[x + 0] = std::clamp(v0, 0.0f, 1.0f);
-                destinationRow[x + 1] = std::clamp(v1, 0.0f, 1.0f);
-                destinationRow[x + 2] = std::clamp(v2, 0.0f, 1.0f);
-                destinationRow[x + 3] = std::clamp(v3, 0.0f, 1.0f);
-            }
-#endif
-            for (; x < out.info.width; ++x) {
-                const int cfaX = (x + out.info.cfaOffsetX) & 1;
-                const float blk = (cfaX == 0) ? blk0 : blk1;
-                const float invR = (cfaX == 0) ? invRange0 : invRange1;
-                destinationRow[x] = std::clamp((static_cast<float>(sourceRow[x]) - blk) * invR, 0.0f, 1.0f);
+    // Read immutable sites, including when a cluster of known defects is
+    // replaced. No scan-order dependency and no full-frame scratch copy.
+    const auto view=makeRawNormalizedSampleView(masterRaw16,out.info);
+    if(!view.valid){out.diagnostics.failureReason=view.failureReason;return out;}
+    const auto& ids=out.info.knownDefects;
+    auto mapped=[&](int x,int y){
+        return std::binary_search(ids.begin(),ids.end(),uint32_t(y*out.info.width+x));
+    };
+    auto read=[&](int x,int y){return view.sample(x,y);};
+    out.mosaic=cv::Mat(out.info.height,out.info.width,CV_32FC1);
+    const int payloadWhite=out.info.payloadWhiteLevel>0?out.info.payloadWhiteLevel:int(white);
+    auto clipped=[&](int x,int y){
+        const auto* row=reinterpret_cast<const uint16_t*>(
+            reinterpret_cast<const uint8_t*>(masterRaw16)+size_t(y)*view.rowStrideBytes);
+        return row[x]>=payloadWhite;
+    };
+    std::atomic<uint64_t> hot{0},kept{0},saturated{0};
+    cv::parallel_for_(cv::Range(0,out.info.height),[&](const cv::Range& range){
+        uint64_t inferred=0,protectedCount=0,original=0;
+        for(int y=range.start;y<range.end;y++){
+            auto* row=out.mosaic.ptr<float>(y);
+            for(int x=0;x<out.info.width;x++){
+                int site=(((y+out.info.cfaOffsetY)&1)<<1)|((x+out.info.cfaOffsetX)&1);
+                int ch=site^out.info.sensorCfaPattern,kind;
+                const bool atWhite=clipped(x,y);
+                original+=atWhite;
+                if(atWhite){row[x]=read(x,y);continue;}
+                row[x]=bncam::signed_raw::correctSite(read,mapped,x,y,out.info.width,out.info.height,
+                    read(x,y),view.sampleInverseRange[site],out.info.defectShot[ch],
+                    out.info.defectRead[ch],false,kind);
+                inferred+=kind==1;
+                protectedCount+=kind==2||kind==4;
             }
         }
+        saturated.fetch_add(original,std::memory_order_relaxed);
+        hot.fetch_add(inferred,std::memory_order_relaxed);
+        kept.fetch_add(protectedCount,std::memory_order_relaxed);
     });
-
-    // The baseline needs only the validity contract; detailed diagnostic distributions were a
-    // costly legacy experiment and are deliberately no longer collected on every capture.
-    out.diagnostics.clampAppliedAfterStats = true;
+    for(uint32_t id:ids){
+        int x=id%out.info.width,y=id/out.info.width,kind;
+        if(y>=out.info.height)continue;
+        float value=bncam::signed_raw::correctSite(read,mapped,x,y,out.info.width,out.info.height,
+            read(x,y),0,0,0,true,kind);
+        if(kind==3){out.mosaic.ptr<float>(y)[x]=value;++out.diagnostics.knownCorrected;out.diagnostics.mappedAtWhite+=clipped(x,y);}
+        else ++out.diagnostics.skippedKnown;
+    }
+    out.diagnostics.originalAtWhite=saturated.load();
+    out.diagnostics.inferredHot=hot.load();
+    out.diagnostics.protectedSites=kept.load();
+    out.diagnostics.clampAppliedAfterStats=false;
     out.diagnostics.valid = true;
     out.diagnostics.failureReason = "none";
 
@@ -362,6 +373,7 @@ std::string formatRawNormalizationDebug(
 
     for (size_t channel = 0; channel < 4; ++channel) {
         const auto& stats = diagnostics.channels[channel];
+        if (!stats.pixelCount) continue;
         out << ";rawBeforeBlack_" << channelNames[channel] << "={" << distributionText(stats.beforeBlack) << "}"
             << ";rawAfterBlack_" << channelNames[channel] << "={" << distributionText(stats.afterBlack) << "}"
             << ";belowZeroPct_" << channelNames[channel] << "=" << stats.belowZeroPct

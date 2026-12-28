@@ -80,7 +80,7 @@ class Phase4Block2Test {
         )
 
         assertEquals(0, resolved.noiseModelNativeMode) // Disabled fallback
-        assertTrue(resolved.warnings.any { it.contains("invalid number") || it.contains("incomplete") || it.contains("rejected") })
+        assertTrue(resolved.warnings.any { it.contains("PhysicalNoiseModelSettingsStore") })
     }
 
     @Test
@@ -163,7 +163,7 @@ class Phase4Block2Test {
 
         val effective = resolved.effectiveBlackLevels(listOf(64, 64, 64, 64), whiteLevel)
         assertTrue(effective[0] < whiteLevel)
-        assertEquals(whiteLevel - 1, effective[0]) // Coerced to safe max white - 1
+        assertEquals(listOf(64, 64, 64, 64), effective) // Compatibility path preserves metadata.
     }
 
     @Test

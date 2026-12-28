@@ -50,13 +50,24 @@ object FrameSelectionRegistry {
     val BALANCED = MultiFrameAlgorithmDescriptor(
         id = "balanced",
         displayName = "Balanced",
-        description = "Current Single Frame weighted AE/AWB/focus/freshness selection.",
+        description = "Shutter-relative weighted AE/AWB/focus/freshness selection.",
         availability = MethodAvailability.IMPLEMENTED,
         exposed = false
     )
-    val SHARPEST = planned("sharpest", "Sharpest")
-    val LOWEST_MOTION = planned("lowest_motion", "Lowest Motion")
-    val BEST_EXPOSURE = planned("best_exposure", "Best Exposure")
+    private fun preference(id: String, name: String) = MultiFrameAlgorithmDescriptor(
+        id, name, "Weighted preference inside the verified RAW shutter window.",
+        MethodAvailability.IMPLEMENTED, false, setOf(FrameOrigin.RAW10, FrameOrigin.RAW_SENSOR)
+    )
+    val SHARPEST = preference("sharpest", "Sharpest")
+    val LOWEST_MOTION = preference("lowest_motion", "Lowest Motion")
+    val BEST_EXPOSURE = preference("best_exposure", "Best Exposure")
+    fun raw(bias: String) = when (bias) {
+        "RECENCY" -> SHUTTER_SYNCHRONIZED
+        "SHARPNESS" -> SHARPEST
+        "MOTION" -> LOWEST_MOTION
+        "EXPOSURE" -> BEST_EXPOSURE
+        else -> BALANCED
+    }
     val MANUAL_POST_CAPTURE = planned("manual_post_capture", "Manual Post-capture")
 
     val registeredMethods = listOf(
@@ -92,7 +103,7 @@ object AnchorSelectionRegistry {
     val WEIGHTED_QUALITY = MultiFrameAlgorithmDescriptor(
         id = "weighted_quality",
         displayName = "Weighted Quality",
-        description = "Single Frame anchor chosen by the current weighted candidate score.",
+        description = "RAW anchor chosen by the current weighted candidate score.",
         availability = MethodAvailability.IMPLEMENTED,
         exposed = false
     )

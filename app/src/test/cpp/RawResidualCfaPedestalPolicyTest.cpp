@@ -7,11 +7,13 @@
 int main() {
     using namespace bncam::raw_black;
 
-    // Camera2 metadata remains the baseline authority, but it must not prohibit a
-    // separately qualified residual correction after metadata subtraction.
+    // A lower-tail estimate alone cannot override physical or manual black.
+    // The policy below may report a proposal, never authorize pixel mutation.
     const auto metadataAuthority = resolveSceneBlackAuthority(true, false);
     assert(metadataAuthority.metadataAuthoritative);
-    assert(metadataAuthority.imageDerivedMutationAllowed);
+    assert(!metadataAuthority.imageDerivedMutationAllowed);
+    assert(!resolveSceneBlackAuthority(false,true).imageDerivedMutationAllowed);
+    assert(!resolveSceneBlackAuthority(false,false).imageDerivedMutationAllowed);
 
     // Reproduce the measured failure shape: both green sites share a large,
     // spatially coherent residual above a neutral R/B lower tail.

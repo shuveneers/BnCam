@@ -36,7 +36,7 @@ class Phase8HdrAcquisitionAndDngTruthTest {
 
     @Test fun `raw hdr failure is anchor only rather than cpu pseudo hdr`() {
         val runner = File(appDir, "src/main/java/com/bncam/core/runners/MultiFrameRunner.kt").readText()
-        assertTrue(runner.contains("Vulkan HDR RAW fusion failed; rendering the exact anchor only. No CPU HDR fallback was used."))
+        assertTrue(runner.contains("RAW fusion failed. Rendering the exact anchor only. No CPU HDR fallback was used."))
         assertTrue(runner.contains("frameCap = 1"))
         assertTrue(runner.contains("enableComputationalHdr = false"))
     }
@@ -45,7 +45,7 @@ class Phase8HdrAcquisitionAndDngTruthTest {
         val runner = File(appDir, "src/main/java/com/bncam/core/runners/MultiFrameRunner.kt").readText()
         val factory = File(appDir, "src/main/java/com/bncam/core/capture/CaptureRecipeFactory.kt").readText()
         assertTrue(runner.contains("jpegFusionFrameCount == dngMasterFrameCount &&\n                                !hdrRequestedForShot"))
-        assertTrue(factory.contains("if (computationalHdrRouteEnabled) return 1"))
+        assertTrue(factory.contains("computationalHdrRouteEnabled ||"))
         assertFalse(runner.contains("debugGroup = \"DNG Publication Master RAW\",\n                                    enableComputationalHdr = true"))
     }
 
@@ -55,7 +55,7 @@ class Phase8HdrAcquisitionAndDngTruthTest {
         assertTrue(authority.contains("computationalHdrRouteEnabled -> CaptureStrategy.HDR_ENHANCED"))
         assertTrue(authority.contains("CaptureStrategy.HDR_ENHANCED -> \"HdrEnhancedRunner\""))
         assertTrue(manager.contains("CaptureStrategy.HDR_ENHANCED ->"))
-        assertTrue(manager.contains("HdrEnhancedRunner(context, cameraManager)"))
+        assertTrue(manager.contains("HdrEnhancedRunner(context.applicationContext, cameraManager)"))
         assertTrue(manager.contains("acquireDeliberateBurst = {"))
         assertTrue(manager.contains("acquireHdrEnhancedBurst("))
     }

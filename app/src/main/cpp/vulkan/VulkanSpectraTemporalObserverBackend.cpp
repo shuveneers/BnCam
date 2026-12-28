@@ -1,3 +1,4 @@
+#include "RawDispatch.h"
 #include "VulkanSpectraTemporalObserverBackend.h"
 #include "VulkanPipelineCacheRegistry.h"
 #include "VulkanRuntime.h"
@@ -358,6 +359,8 @@ bool VulkanSpectraTemporalObserverBackend::ensureBufferLocked(
             allocator, &info, &allocationInfo, &buffer.buffer, &buffer.allocation, &allocationResult);
     if (create != VK_SUCCESS || buffer.buffer == VK_NULL_HANDLE || buffer.allocation == nullptr ||
         (mappedRequired && allocationResult.pMappedData == nullptr)) {
+        if(create==VK_SUCCESS && buffer.buffer && buffer.allocation)
+            vmaDestroyBuffer(allocator,buffer.buffer,buffer.allocation);
         buffer = {};
         failureReason = "vmaCreateBuffer_temporal_observer_failed_" + std::to_string(create);
         return false;
@@ -560,7 +563,7 @@ void VulkanSpectraTemporalObserverBackend::updateDescriptorSetLocked(
 SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
         VkPhysicalDevice physicalDevice, VkDevice device, VkQueue computeQueue,
         VkCommandPool commandPool, VulkanAllocatorOwner& allocatorOwner,
-        const SpectraTemporalObserverRequest& request) noexcept {
+        const SpectraTemporalObserverRequest& request, std::mutex* queueMutex) noexcept try {
     SpectraTemporalObserverResult result{};
     result.attempted = true;
     result.pipelineAvailable = productionKernelConnected();
@@ -586,7 +589,8 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
             request.anchorRowStrideFloats >= request.anchorWidth &&
             request.supportRowStrideU16 >= request.supportWidth;
     if (device == VK_NULL_HANDLE || computeQueue == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE ||
-        (!residentInputs && !hostInputs) ||
+        (!residentInputs && !hostInputs) || request.cfaPattern < 0 || request.cfaPattern > 3 ||
+        (request.applyDx & 1) || (request.applyDy & 1) ||
         request.anchorWidth < 16u || request.anchorHeight < 16u ||
         request.supportWidth < 16u || request.supportHeight < 16u || request.whiteLevel <= 1) {
         result.status = "TEMPORAL_OBSERVER_REQUEST_INVALID";
@@ -595,6 +599,11 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
         return result;
     }
 
+    const auto limits=dispatch::limits();
+    if(!limits.image(request.anchorWidth,request.anchorHeight) ||
+       !limits.image(request.supportWidth,request.supportHeight)) {
+        result.failureReason="RAW_OBSERVER_DISPATCH_DIMENSIONS";return result;
+    }
     const int yStart = std::max(4, request.applyDy + 4);
     const int yEnd = std::min(static_cast<int>(request.anchorHeight) - 4,
                               static_cast<int>(request.supportHeight) + request.applyDy - 4);
@@ -642,6 +651,19 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     const std::uint64_t observerBytes = static_cast<std::uint64_t>(workGroupCount) * kObserverStride * sizeof(float);
     const std::uint64_t staticBytes = static_cast<std::uint64_t>(staticCellCount) * 2u * sizeof(float);
     const std::uint64_t histogramBytes = kHistogramBins * sizeof(std::uint32_t);
+    auto blocks=limits.linear(blockCount,kLocalSize);
+    auto cellGrid=limits.linear(std::uint64_t(staticCellCount)*kLocalSize,kLocalSize);
+    if(!blocks || !cellGrid || !limits.local(64,1,12800,4,7) ||
+       !limits.fits(std::max({anchorPackedBytes,supportPackedBytes,coarseBytes,observerBytes,staticBytes}))) {
+        result.failureReason="RAW_OBSERVER_DISPATCH_LIMIT";return result;
+    }
+    auto submitLocked=[&](VkSubmitInfo* info) {
+        std::unique_lock<std::mutex> lock;
+        if(queueMutex)lock=std::unique_lock<std::mutex>(*queueMutex);
+        auto status=vkQueueSubmit(computeQueue,1u,info,fence_);
+        if(status==VK_ERROR_DEVICE_LOST)result.submissionMayRemainInFlight=true;
+        return status;
+    };
     result.inputBytes = anchorU16Bytes + supportU16Bytes;
     result.residentRawInputsUsed = residentInputs;
     result.compactReadbackBytes = coarseBytes + observerBytes + staticBytes + histogramBytes;
@@ -732,11 +754,11 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     words[35] = blockCount;
     std::memset(histogram_.mapped, 0, static_cast<std::size_t>(histogramBytes));
     if (!residentInputs) {
-        vmaFlushAllocation(allocator_, anchor_.allocation, 0u, anchorPackedBytes);
-        vmaFlushAllocation(allocator_, supportPacked_.allocation, 0u, supportPackedBytes);
+        if(vmaFlushAllocation(allocator_, anchor_.allocation, 0u, anchorPackedBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+        if(vmaFlushAllocation(allocator_, supportPacked_.allocation, 0u, supportPackedBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     }
-    vmaFlushAllocation(allocator_, params_.allocation, 0u, paramsBytes);
-    vmaFlushAllocation(allocator_, histogram_.allocation, 0u, histogramBytes);
+    if(vmaFlushAllocation(allocator_, params_.allocation, 0u, paramsBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+    if(vmaFlushAllocation(allocator_, histogram_.allocation, 0u, histogramBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     result.inputPackingMs = elapsedMs(packingStarted);
 
     const VkBuffer activeAnchorBuffer = residentInputs ? request.residentAnchorRaw16Buffer : anchor_.buffer;
@@ -806,8 +828,10 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     };
 
     // Pass A: coarse per-CFA frame delta.
-    vkResetFences(device, 1u, &fence_);
-    vkResetCommandBuffer(commandBuffer_, 0u);
+    if(vkResetFences(device,1u,&fence_)!=VK_SUCCESS ||
+       vkResetCommandBuffer(commandBuffer_,0u)!=VK_SUCCESS) {
+        result.failureReason="TEMPORAL_OBSERVER_RESET_FAILED";return result;
+    }
     if (vkBeginCommandBuffer(commandBuffer_, &begin) != VK_SUCCESS) {
         result.status = "TEMPORAL_OBSERVER_COMMAND_RECORDING_FAILED";
         result.failureReason = "vkBeginCommandBuffer_coarse";
@@ -822,7 +846,7 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0u, 1u, &descriptorSet_, 0u, nullptr);
     std::uint32_t mode = 0u;
     vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mode), &mode);
-    vkCmdDispatch(commandBuffer_, workGroupCount, 1u, 1u);
+    vkCmdDispatch(commandBuffer_, blocks.x, blocks.y, 1u);
     if (result.timestampQueryUsed) vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 1u);
     VkBufferMemoryBarrier coarseRead{};
     coarseRead.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -839,7 +863,7 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
         result.totalMs = elapsedMs(totalStarted); return result;
     }
     auto syncStart = Clock::now();
-    const VkResult coarseSubmit = vkQueueSubmit(computeQueue, 1u, &submit, fence_);
+    const VkResult coarseSubmit = submitLocked(&submit);
     if (coarseSubmit != VK_SUCCESS) {
         result.status = "GPU_SUBMIT_FAILED";
         result.failureReason = "coarse_submit_" + std::to_string(coarseSubmit);
@@ -854,7 +878,7 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
         result.totalMs = elapsedMs(totalStarted); return result;
     }
     result.synchronizationMs += elapsedMs(syncStart);
-    vmaInvalidateAllocation(allocator_, coarsePartials_.allocation, 0u, coarseBytes);
+    if(vmaInvalidateAllocation(allocator_, coarsePartials_.allocation, 0u, coarseBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
 
     const auto coarseReduceStart = Clock::now();
     std::array<double, 4> coarseDiffSum{};
@@ -874,12 +898,14 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
                 ? static_cast<float>(coarseDiffSum[ch] / coarseDiffWeight[ch]) : 0.0f;
         words[31u + ch] = floatBits(delta);
     }
-    vmaFlushAllocation(allocator_, params_.allocation, 0u, paramsBytes);
+    if(vmaFlushAllocation(allocator_, params_.allocation, 0u, paramsBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     result.coarseReductionMs = elapsedMs(coarseReduceStart);
 
     // Pass B+C: normalized-innovation aggregates + static-probability field.
-    vkResetFences(device, 1u, &fence_);
-    vkResetCommandBuffer(commandBuffer_, 0u);
+    if(vkResetFences(device,1u,&fence_)!=VK_SUCCESS ||
+       vkResetCommandBuffer(commandBuffer_,0u)!=VK_SUCCESS) {
+        result.failureReason="TEMPORAL_OBSERVER_RESET_FAILED";return result;
+    }
     if (vkBeginCommandBuffer(commandBuffer_, &begin) != VK_SUCCESS) {
         result.status = "TEMPORAL_OBSERVER_COMMAND_RECORDING_FAILED";
         result.failureReason = "vkBeginCommandBuffer_observer";
@@ -891,12 +917,12 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0u, 1u, &descriptorSet_, 0u, nullptr);
     mode = 1u;
     vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mode), &mode);
-    vkCmdDispatch(commandBuffer_, workGroupCount, 1u, 1u);
+    vkCmdDispatch(commandBuffer_, blocks.x, blocks.y, 1u);
     if (result.timestampQueryUsed) vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 3u);
     mode = 2u;
     if (result.timestampQueryUsed) vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 4u);
     vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(mode), &mode);
-    vkCmdDispatch(commandBuffer_, staticCellCount, 1u, 1u);
+    vkCmdDispatch(commandBuffer_, cellGrid.x, cellGrid.y, 1u);
     if (result.timestampQueryUsed) vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 5u);
 
     VkBufferMemoryBarrier readbacks[3]{};
@@ -918,7 +944,7 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
         result.totalMs = elapsedMs(totalStarted); return result;
     }
     syncStart = Clock::now();
-    const VkResult observerSubmit = vkQueueSubmit(computeQueue, 1u, &submit, fence_);
+    const VkResult observerSubmit = submitLocked(&submit);
     if (observerSubmit != VK_SUCCESS) {
         result.status = "GPU_SUBMIT_FAILED";
         result.failureReason = "observer_submit_" + std::to_string(observerSubmit);
@@ -950,9 +976,9 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     }
 
     const auto readbackStarted = Clock::now();
-    vmaInvalidateAllocation(allocator_, observerPartials_.allocation, 0u, observerBytes);
-    vmaInvalidateAllocation(allocator_, staticCells_.allocation, 0u, staticBytes);
-    vmaInvalidateAllocation(allocator_, histogram_.allocation, 0u, histogramBytes);
+    if(vmaInvalidateAllocation(allocator_, observerPartials_.allocation, 0u, observerBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+    if(vmaInvalidateAllocation(allocator_, staticCells_.allocation, 0u, staticBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+    if(vmaInvalidateAllocation(allocator_, histogram_.allocation, 0u, histogramBytes)!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     result.readbackMs = elapsedMs(readbackStarted);
 
     const auto reductionStarted = Clock::now();
@@ -990,6 +1016,13 @@ SpectraTemporalObserverResult VulkanSpectraTemporalObserverBackend::execute(
     result.totalMs = elapsedMs(totalStarted);
     return result;
 #endif
+} catch (const std::bad_alloc&) {
+    // Includes host publication and compact reductions. No generation is
+    // exposed to a caller that cannot take ownership of its payload.
+    SpectraTemporalObserverResult failed{};
+    failed.attempted=true;
+    failed.failureReason="RAW_HOST_OOM";
+    return failed;
 }
 
 } // namespace bncam::vulkan

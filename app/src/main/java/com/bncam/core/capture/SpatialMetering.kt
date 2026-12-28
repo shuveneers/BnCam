@@ -33,13 +33,13 @@ data class SpatialReading(
     val baselineEv: Double, val suggestionEv: Double, val confidence: Double,
     val highlightSafety: Double, val shadowSafety: Double, val additionalClip: Double,
     val correctionEv: Double, val subject: Double, val weightedHighlights: Double,
-    val centerMix: Double
+    val centerMix: Double, val peripheralHighlights: Double, val bodyConfidence: Double
 ) {
     val totalEv get() = baselineEv + correctionEv
     fun summary(contextEv: Double, actualEv: Double) = buildString {
         append("SPATIAL_METERING grid=64x48 samples=$samples generation=${intent.generation} mode=${intent.mode}")
         append(" subject=$subject weightedHighlights=$weightedHighlights zoom=${intent.zoom} tap=${intent.target}")
-        append(" global=$global center=$center spot=$spot localMeasuredLuma=$local contextualMeasuredLuma=$context")
+        append(" globalMean=$global environment=$context centerMix=$centerMix peripheralHighlights=$peripheralHighlights center=$center spot=$spot localMeasuredLuma=$local contextualMeasuredLuma=$context")
         append(" nearClip=$nearClip clipped=$clipped shadows=$shadows contextualSceneExposureEV=$contextEv")
         append(" baselineExposureEV=${contextEv+baselineEv} localExposureSuggestionEV=$suggestionEv")
         append(" localInfluence=${intent.touchSlope} measurementConfidence=$confidence")
@@ -82,8 +82,18 @@ object SpatialMetering {
         return evaluate(intent,samples)
     }
 
+    // Estimate the gap in the *unbiased projection*, never accumulate residuals
+    // from a previous request. Fade out below usable indoor light and as the
+    // natural curve already supplies sufficiently bright diffuse midtones.
+    internal fun adaptiveEv(radiance: Double, confidence: Double): Double {
+        val nominal = sqrt(radiance*1e9).coerceIn(.015,.65)
+        val visibility = ((nominal-.018)/.045).coerceIn(0.0,1.0)
+        val gap = log2(.16/nominal).coerceAtLeast(0.0)
+        return (.52*gap).coerceAtMost(1.5)*visibility*visibility*(3-2*visibility)*confidence
+    }
+
     private val middle = NormalizedPoint(.5f, .5f)
-    private fun smooth(x: Double): Double {
+    internal fun smooth(x: Double): Double {
         val t = x.coerceIn(0.0, 1.0)
         return t*t*(3-2*t)
     }
@@ -108,8 +118,8 @@ object SpatialMetering {
     private val spotWeights = kernel(middle,false)
     private const val UNIFORM = 1.0/(WIDTH*HEIGHT)
 
-    // Integrate Q(.06)..Q(.94) in log exposure space with fractional end bins.
-    // Keep an untrimmed contribution for gradual transitions and preserve exact uniform signals.
+    // Keep occupancy independent of signal quality. A clipped patch still counts for
+    // protection even when it carries almost no information about diffuse radiance.
     private class Distribution {
         private val weights = DoubleArray(256)
         private val moments = DoubleArray(256)
@@ -127,8 +137,9 @@ object SpatialMetering {
         }
         fun add(w: Double, y: Double, ev: Double, bin: Int, quality: Double, high: Double) {
             if (w == 0.0) return
-            weights[bin] += w
-            moments[bin] += w*ev
+            val reliable = w*(.04 + .96*quality)
+            weights[bin] += reliable
+            moments[bin] += reliable*ev
             sum += w*y
             mass += w
             trust += w*quality
@@ -136,19 +147,39 @@ object SpatialMetering {
         }
         val mean get() = sum/max(1e-9,mass)
         val confidence get() = trust/max(1e-9,mass)*smooth(mass/.75)
-        fun robust(): Double {
+        // Estimate confidence *within* usable midtones. Otherwise each clipped
+        // display pixel would suppress the indoor target before protection runs.
+        val bodyConfidence get() = trust/max(.60,mass-.95*highlights)
+        fun robust(reference: Double? = null): Double {
+            val total = .04*mass + .96*trust
+            if (total <= 0) return reference ?: 1.0/65536
+            // Use an integrated central interval as a pilot, then reweight ALL bins.
+            // A narrow bright tail loses influence with distance in stops. For Auto
+            // the room supplies the pilot for the bright side of the central kernel.
             var cdf = 0.0
-            var body = 0.0
-            var all = 0.0
+            var middle = 0.0
             for (i in weights.indices) {
                 val w = weights[i]
                 if (w <= 0) continue
-                val included = min(cdf+w,.94*mass)-max(cdf,.06*mass)
-                if (included>0) body += moments[i]*(included/w)
-                all += moments[i]
+                val included = min(cdf+w,.70*total)-max(cdf,.30*total)
+                if (included>0) middle += moments[i]*(included/w)
                 cdf += w
             }
-            return 2.0.pow((body+.12*all)/max(mass,1e-9))
+            val pilot = middle/(.40*total)
+            val upper = if (reference == null) pilot else min(pilot,log2(reference))
+            var sumEv = 0.0
+            var weight = 0.0
+            for (i in weights.indices) {
+                val w = weights[i]
+                if (w <= 0) continue
+                val ev = moments[i]/w
+                val distance = if (ev > upper) (ev-upper)/2.15 else (upper-ev)/3.0
+                val d2 = distance*distance
+                val influence = 1/(1+d2*d2)
+                weight += w*influence
+                sumEv += moments[i]*influence
+            }
+            return 2.0.pow(sumEv/weight)
         }
     }
 
@@ -170,26 +201,34 @@ object SpatialMetering {
         val channels = o.channelSamples ?: return 0.0
         if (channels.size != 4 || channels.any { it.size != WIDTH*HEIGHT }) return 0.0
         val weights = if (reading.intent.mode == MeteringMode.SPOT) spotWeights else centerWeights
+        val mask = o.pointSourceMask?.takeIf { it.size == weights.size }
         var area = 0.0
         var overlap = 0.0
         var overrun = 0.0
         for (i in weights.indices) {
             val peak = max(max(channels[0][i],channels[1][i]),max(channels[2][i],channels[3][i]))
             val projected = peak*ratio
-            if (projected <= .74) continue
+            if (!projected.isFinite() || projected <= .74) continue
             val risk = smooth((projected-.74)/.26)
             area += risk
-            overlap += risk*weights[i]
+            val isolated = mask?.get(i) == true && reading.intent.mode == MeteringMode.AUTO_DEFAULT_AE
+            overlap += risk*weights[i]*if (isolated) .15 else 1.0
             overrun += risk*max(0.0,log2(projected/.88))
         }
         if (area <= 0) return 0.0
         val excess = overrun/area
         area *= UNIFORM
+        // A single display at the edge should be allowed to clip. A compact
+        // connected light source contributes to area but has little subject authority.
         val subjectArea = area+(overlap-area)*reading.centerMix
-        // Smooth local shoulder. Widespread saturation can use the full measured overrun.
-        val extent = .65*area+.35*min(subjectArea,area*2)
-        val shoulder = .43*smooth((extent-.014)/.145)*tanh(excess/.55)
-        val broad = smooth((area-.22)/.17)
+        return protection(area,subjectArea,excess)
+    }
+
+    private fun protection(area: Double, overlap: Double, excess: Double): Double {
+        val peripheral = .14*smooth(area/.30)
+        val subject = .48*smooth(overlap/.49)
+        val shoulder = max(peripheral,subject)*tanh(excess/.42)
+        val broad = smooth((area-.30)/.115)
         return -(shoulder*(1-broad)+broad*excess)
     }
 
@@ -201,7 +240,7 @@ object SpatialMetering {
             work.luma[i] = linearLuma(channels,i,o.cfa)
             work.peaks[i] = max(max(channels[0][i],channels[1][i]),max(channels[2][i],channels[3][i]))
         }
-        val floor = sqrt(((o.noiseSlope ?: 0.0)*o.diffuseP50 + (o.noiseOffset ?: 0.0)).coerceAtLeast(0.0))
+        val floor = sqrt(((o.noiseSlope ?: 0.0)*o.p20 + (o.noiseOffset ?: 0.0)).coerceAtLeast(0.0))
         return evaluate(intent,work.luma,work.peaks,o.pointSourceMask,floor)
     }
 
@@ -227,6 +266,7 @@ object SpatialMetering {
         var n = 0
         var clip = 0.0
         var dark = 0.0
+        var peripheral = 0.0
         for (i in luma.indices) {
             val y = luma[i]
             val peak = peaks[i]
@@ -235,13 +275,15 @@ object SpatialMetering {
             val high = smooth((peak-.78)/.22)
             val black = smooth(y/max(.009, 4*noiseFloor))
             val quality = black*(1-.95*high)*if (isolated?.get(i)==true) .15 else 1.0
+            peripheral += high*max(0.0, UNIFORM-centerWeights[i])
             clip += smooth((peak-.965)/.035)
             dark += 1-smooth(y/.055)
             val ev = log2(max(1.0/65536,y))
             val bin = ((ev+16)*16).toInt().coerceIn(0,255)
             frame.add(UNIFORM,y,ev,bin,quality,high)
             center.add(centerWeights[i],y,ev,bin,quality,high)
-            baseSpot.add(spotWeights[i],y,ev,bin,quality,high)
+            // An explicitly selected spot may itself be the light source.
+            baseSpot.add(spotWeights[i],y,ev,bin,.75+.25*quality,high)
             local.add(work.localWeights[i],y,ev,bin,quality,high)
         }
         if (n < luma.size*3/4 || frame.sum <= 0 || clip >= n*.999) return null
@@ -251,10 +293,11 @@ object SpatialMetering {
         clip /= n
         dark /= n
         val region = if (intent.mode == MeteringMode.SPOT) baseSpot else center
-        val separation = log2(context/region.robust())
+        val localBody = region.robust(if (intent.mode == MeteringMode.AUTO_DEFAULT_AE) context else null)
+        val separation = log2(context/localBody)
         val mix = when (intent.mode) {
             MeteringMode.FRAME_AVERAGE -> 0.0
-            MeteringMode.AUTO_DEFAULT_AE -> .26+.28*smooth(abs(separation)/1.6)*center.confidence
+            MeteringMode.AUTO_DEFAULT_AE -> .32+(.34+.11*smooth(abs(separation)/1.6))*center.confidence
             MeteringMode.CENTER_WEIGHTED -> .88
             MeteringMode.SPOT -> .96
         }
@@ -283,6 +326,6 @@ object SpatialMetering {
         val correction = delta * if (delta > 0) highlight else shadow
         return SpatialReading(intent,n,global,context,center.mean,local.mean,local.mean,near,clip,dark,
             baseline,suggestion,confidence,if (delta>0) highlight else 1.0,
-            if (delta<0) shadow else 1.0,predicted,correction,subject,weighted,mix)
+            if (delta<0) shadow else 1.0,predicted,correction,subject,weighted,mix,peripheral,frame.bodyConfidence.coerceIn(0.0,1.0))
     }
 }

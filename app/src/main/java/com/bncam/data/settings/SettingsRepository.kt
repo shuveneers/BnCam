@@ -940,6 +940,24 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { preferences -> preferences.remove(key) }
     }
 
+    // Fetch the legacy profile scalars and the live focus switch in one DataStore read.
+    suspend fun rawSelectionSnapshot(profileId: String): com.bncam.core.capture.RawSelectionPreferences {
+        val prefs = context.dataStore.data.first()
+        fun value(key: String) = (prefs[stringPreferencesKey("${profileId}_$key")] as Any?)?.toString()
+        fun flag(key: String, default: Boolean) = when (value(key)?.lowercase()) {
+            "true", "1", "on" -> true
+            "false", "0", "off" -> false
+            else -> default
+        }
+        return com.bncam.core.capture.RawSelectionPreferences(
+            value(CaptureSettingKeys.BASE_BIAS) ?: "Overall Best Score",
+            value(CaptureSettingKeys.SELECTION_FRAME_BIAS) ?: "Auto",
+            flag(CaptureSettingKeys.SELECTION_PREFER_RECENT, false),
+            flag(CaptureSettingKeys.SELECTION_IGNORE_STALE, true),
+            prefs[nearZslFocusSelectionKey] ?: true
+        )
+    }
+
     fun getProfileString(profileId: String, settingKey: String, default: String): Flow<String> {
         return context.dataStore.data.map { preferences ->
             val key = stringPreferencesKey("${profileId}_${settingKey}")

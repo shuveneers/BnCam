@@ -95,6 +95,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
 
     testImplementation(libs.junit)
+    // JVM tests exercise ShotLogger recovery with a real parser instead of android.jar stubs.
+    testImplementation("org.json:json:20250517")
     testImplementation(libs.kotlin.test.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

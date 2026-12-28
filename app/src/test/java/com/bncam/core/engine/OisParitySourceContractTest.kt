@@ -6,7 +6,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OisParitySourceContractTest {
-    private fun source(path: String): String = File(path).readText()
+    private val project = sequenceOf(File("."), File("..")).first { File(it, "app/src/main").isDirectory }
+    private fun source(path: String) = File(project, path).readText()
 
     @Test
     fun hiddenPhysicalOisUsesSelectedLensCapabilityAndLogicalRequest() {

@@ -1,3 +1,4 @@
+#include "VulkanPipelineCacheRegistry.h"
 #include "VulkanNeuralRawProductionBridge.h"
 
 #ifndef BNCAM_VMA_HEADER_AVAILABLE
@@ -174,7 +175,7 @@ bool VulkanNeuralRawProductionBridge::initializeLocked(
     VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; stage.module=shaderModule_; stage.pName="main";
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; ci.stage=stage; ci.layout=pipelineLayout_;
-    if (vkCreateComputePipelines(device,VK_NULL_HANDLE,1u,&ci,nullptr,&pipeline_) != VK_SUCCESS) {
+    if (bncam::vulkan::VulkanPipelineCacheRegistry::createComputePipelines(device,1u,&ci,nullptr,&pipeline_) != VK_SUCCESS) {
         failure="NEURAL_PRODUCTION_PIPELINE_FAILED"; destroyLocked(device); return false;
     }
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4u};

@@ -6,7 +6,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class Phase6APhysicalNoiseSeparationSourceContractTest {
-    private fun source(path: String): String = File(path).readText()
+    private val project = sequenceOf(File("."), File("..")).first { File(it, "app/src/main").isDirectory }
+    private fun source(path: String) = File(project, path).readText()
 
     @Test
     fun rawRenderersMirrorPhysicalAuthorityBeforeNativeRender() {
@@ -24,7 +25,7 @@ class Phase6APhysicalNoiseSeparationSourceContractTest {
     @Test
     fun compatibilityBridgeDoesNotOwnSpectraEnablement() {
         val bridge = source("app/src/main/java/com/bncam/core/quality/PhysicalNoiseCalibrationBridge.kt")
-        assertTrue(bridge.contains("SPECTRA enablement is intentionally left untouched"))
+        assertTrue(bridge.contains("physical.toInterleavedProfileOrNull()"))
         assertFalse(bridge.contains("spectraProcessingEnabled ="))
         assertTrue(bridge.contains("manualNoiseSingleAnchorScaled = false"))
         assertTrue(bridge.contains("SPECTRA fit coefficients ignored"))

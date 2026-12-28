@@ -76,7 +76,7 @@ class CaptureLifecycleSourceContractTest {
             ).readText()
 
         val motionScorer = motionPolicy.substringAfter("object FrameMotionScorer")
-        assertFalse(motionScorer.contains("sharpness"))
+        assertFalse(motionScorer.substringBefore("\n}").contains("sharpness"))
         assertFalse(runner.contains("sharpnessBase * (1.0 - exposureRisk)"))
         assertTrue(runner.contains("FrameMotionScorer.score"))
         assertTrue(runner.contains("GENUINE_NEAR_ZSL_WINDOW_MS"))
@@ -115,7 +115,8 @@ class CaptureLifecycleSourceContractTest {
         assertTrue(scanQrCode.contains("ImageUtils.yuv420ToNv21(image)"))
         assertTrue(scanQrCode.contains("InputImage.fromByteArray"))
         assertFalse(scanQrCode.contains("InputImage.fromMediaImage"))
-        assertTrue(scanQrCode.contains("scanner.close()"))
+        assertTrue(scanQrCode.contains("barcodeScanner.process(inputImage)"))
+        assertTrue(manager.contains("barcodeScanner.close()"))
     }
 
     @Test
@@ -123,8 +124,8 @@ class CaptureLifecycleSourceContractTest {
         val manager = File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
         val screen = File(appDir, "src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").readText()
         assertTrue(screen.contains("collectAsState(initial = null)"))
-        assertTrue(screen.contains("val startupProfileId = persistedProfileId ?: latestActiveProfile.value.id"))
-        assertTrue(screen.contains("getProfileFrameSourceFlow(startupProfileId).first()"))
+        assertTrue(screen.contains("val startupProfileId = activeProfile.id"))
+        assertTrue(screen.contains("getProfileFrameSourceFlow(activeProfile.id).collectAsState(initial = null)"))
         assertFalse(screen.contains("getProfileFrameSourceFlow(activeProfile.id).collectAsState(initial = \"YUV\")"))
         assertFalse(manager.contains("ImageReader REUSE:"))
         assertTrue(manager.contains("imageReaderMaxImages(requestedIdentity.maxImages)"))

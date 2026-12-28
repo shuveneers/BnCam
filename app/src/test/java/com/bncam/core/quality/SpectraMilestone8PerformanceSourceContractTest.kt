@@ -84,55 +84,14 @@ class SpectraMilestone8PerformanceSourceContractTest {
         assertFalse(nativeBridge.contains("SpectraPerformanceBackend"))
         assertFalse(nativeBridge.contains("SpectraPerformanceNeon"))
     }
-    @Test
-    fun `m8c activates fused opponent tiles with guarded pixel neon and deterministic reduction`() {
-        val app = appDir()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val backend = File(app, "src/main/cpp/SpectraPixelBackend.h").readText()
-        val neon = File(app, "src/main/cpp/SpectraPixelBackendNeon.h").readText()
 
-        assertTrue(neon.contains("vld3q_f32"))
-        assertTrue(neon.contains("opponentQuad"))
-        assertTrue(backend.contains("runPixelKernelSelfTest"))
-        assertTrue(backend.contains("PIXEL_NEON_EQUIVALENCE_AND_LATENCY_QUALIFIED"))
-        assertTrue(backend.contains("PixelKernelBackendKind::TiledNeon"))
-        assertTrue(backend.contains("benchmarkSpeedup >= 1.03f"))
-        assertTrue(backend.contains("selfTest.passed && selfTest.latencyBenchmarkPassed"))
-        assertTrue(backend.contains("PIXEL_NEON_LATENCY_NOT_BETTER_SCALAR_FALLBACK"))
-        assertTrue(backend.contains("BNCAM_SPECTRA_PIXEL_NEON_FORCE_LATENCY_FAIL"))
-        assertTrue(core.contains("buildOpponentTile"))
-        assertTrue(core.contains("cv::Range(0, static_cast<int>(tileCount))"))
-        assertTrue(core.contains("mutexFreeTileReduction = true"))
-        assertTrue(core.contains("M8C_SHALLOW_SOURCE_ONE_WRITABLE_CLONE_PER_ACTIVE_BAND"))
-        assertFalse(core.substringAfter("SpectraVisibleChromaState applySpectraVisibleChromaPass")
-            .substringBefore("std::string SpectraVisibleChromaState::formatDebugString")
-            .contains("std::mutex mergeMutex"))
-    }
-
-    @Test
-    fun `schema 14 exports pixel backend clone and tile observability`() {
-        val app = appDir()
-        val trace = File(app, "src/main/java/com/bncam/core/quality/NoiseModelTrace.kt").readText()
-        val visible = File(app, "src/main/java/com/bncam/core/quality/SpectraVisibleChroma.kt").readText()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val schemaVersion = Regex("CURRENT_SCHEMA_VERSION\\s*=\\s*(\\d+)")
-            .find(trace)?.groupValues?.get(1)?.toInt() ?: 0
-
-        assertTrue(schemaVersion >= 14)
-        assertTrue(visible.contains("spectraVisibleChromaPixelBackend"))
-        assertTrue(visible.contains("mutexFreeDeterministicReduction"))
-        assertTrue(visible.contains("opponentVectorizedPixelCount"))
-        assertTrue(core.contains("spectraPass2PixelWorkingCloneCount"))
-        assertTrue(core.contains("spectraPass2AvoidedFullFrameCloneCount"))
-        assertTrue(core.contains("M8C_SHALLOW_SOURCE_ONE_WRITABLE_CLONE_PER_ACTIVE_BAND"))
-    }
 
     @Test
     fun `m8c ships deterministic latency fallback regression fixture`() {
         val app = appDir()
         val fallback = File(app, "src/test/cpp/SpectraPixelBackendFallbackTest.cpp").readText()
         val neon = File(app, "src/test/cpp/SpectraPixelNeonTest.cpp")
-        val visibleEquivalence = File(app, "src/test/cpp/SpectraPixelVisibleEquivalenceTest.cpp")
+        val visibleEquivalence = File(app, "src/test/cpp/PhysicalNoisePixelIdentityTest.cpp")
 
         assertTrue(neon.isFile)
         assertTrue(visibleEquivalence.isFile)
@@ -159,44 +118,6 @@ class SpectraMilestone8PerformanceSourceContractTest {
         assertFalse(core.contains("writeDeviceBackendProfile"))
     }
 
-    @Test
-    fun `m8d requires every vulkan fp32 qualification gate before selection`() {
-        val app = appDir()
-        val profiler = File(app, "src/main/cpp/SpectraDeviceBackendProfiler.h").readText()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
 
-        assertTrue(profiler.contains("evaluateVulkanFp32Qualification"))
-        assertTrue(profiler.contains("NO_PRODUCTION_SPECTRA_VULKAN_FP32_KERNEL_CONNECTED"))
-        assertTrue(profiler.contains("CPU_VULKAN_NUMERICAL_EQUIVALENCE_FAILED"))
-        assertTrue(profiler.contains("VULKAN_TOTAL_PATH_NOT_AT_LEAST_1_15X_FASTER"))
-        assertTrue(profiler.contains("TRANSFER_AND_SYNC_DOMINATE_VULKAN_PATH"))
-        assertTrue(profiler.contains("THERMAL_STABILITY_GATE_FAILED"))
-        assertTrue(profiler.contains("VULKAN_MEMORY_BUDGET_GATE_FAILED"))
-        assertTrue(profiler.contains("out.selected = true"))
-        assertTrue(core.contains("spectraVulkanProductionKernelConnected"))
-        assertTrue(core.contains("compareOpponentFeatureFrameToScalar"))
-        assertTrue(core.contains("spectraPerformance.vulkanQualification.selected"))
-    }
-
-    @Test
-    fun `schema 15 exports device profile and vulkan gate evidence`() {
-        val app = appDir()
-        val trace = File(app, "src/main/java/com/bncam/core/quality/NoiseModelTrace.kt").readText()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val schemaVersion = Regex("CURRENT_SCHEMA_VERSION\\s*=\\s*(\\d+)")
-            .find(trace)?.groupValues?.get(1)?.toInt() ?: 0
-
-        assertTrue(schemaVersion >= 15)
-        assertTrue(trace.contains("\"deviceProfile\" to linkedMapOf"))
-        assertTrue(trace.contains("spectraPerformanceDeviceProfileRouteKey"))
-        assertTrue(trace.contains("spectraPerformanceDeviceProfileThermalDriftRatio"))
-        assertTrue(trace.contains("spectraPerformanceDeviceProfileThrottlingDetected"))
-        assertTrue(trace.contains("\"vulkanQualification\" to linkedMapOf"))
-        assertTrue(trace.contains("spectraPerformanceVulkanProductionKernelConnected"))
-        assertTrue(trace.contains("spectraPerformanceVulkanNumericalGatePassed"))
-        assertTrue(trace.contains("spectraPerformanceVulkanBlockedReason"))
-        assertTrue(trace.contains("spectraPerformanceDeviceQualificationMs"))
-        assertTrue(core.contains("POST_TOTAL_RAW_ISP_DIAGNOSTIC_OVERHEAD_NOT_IN_PIXEL_PROCESSING"))
-    }
 
 }

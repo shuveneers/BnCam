@@ -9,16 +9,14 @@ import org.junit.Assert.*
 
 class ExampleUnitTest {
     @Test
-    fun addition_isCorrect() {
-        assertEquals(4, 2 + 2)
-    }
-
-    @Test
-    fun catalogSectionsExposeOnlyWiredRawDemosaicAndJpegOutput() {
+    fun catalogIncludesEachPhotoControlOnceAlongsideRenderSettings() {
         val refs = LibpatcherProfileResolver.renderSpecs
-        assertEquals(13, refs.size)
+        val photoKeys = com.bncam.core.quality.PhotoControl.nativeControls.map { it.key }.toSet()
+        assertEquals(13 + photoKeys.size, refs.size)
+        assertEquals(refs.size, refs.distinctBy { it.key }.size)
+        assertTrue(refs.map { it.key }.containsAll(photoKeys))
         assertEquals(setOf("demosaic_mode", "post_jpeg_quality"), refs.map { it.key }.filterNot {
-            it.startsWith("detail_") || it.startsWith("spectra_") || it == "presence_saturation"
+            it in photoKeys || it.startsWith("detail_") || it.startsWith("spectra_") || it == "presence_saturation"
         }.toSet())
     }
 
@@ -135,7 +133,7 @@ class ExampleUnitTest {
 
         // Case 2: Highlight scene (laptop screen). p50=0.05, p99.5=0.98
         // With extreme pressure (3.5x), dynamic weighting = 0.45/0.55
-        // blended = 3.6*0.45 + 0.969*0.55 ≈ 2.15, shadowFloor = 2.4
+        // blended = 3.6*0.45 + 0.969*0.55 â‰ˆ 2.15, shadowFloor = 2.4
         // Result = max(2.15, 2.4) = 2.4
         val highlight = solveDualConstrained(2.0f, 0.05f, 0.98f)
         val highlightLimit = 0.95f / 0.98f

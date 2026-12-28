@@ -72,11 +72,11 @@ class CaptureRecipeAndTraceTest {
     }
 
     @Test
-    fun lensFingerprintChangesForPreviouslyOmittedSpectraControls() {
+    fun fingerprintIncludesReportedAdjustmentsAndIgnoresRetiredNoiseTables() {
         val lens = recipeFixture().executionSettings.lensHardwareSettings
 
         assertNotEquals(lens.fingerprint(), lens.copy(dynamicIsoCoeff = 0.5f).fingerprint())
-        assertNotEquals(lens.fingerprint(), lens.copy(noiseB = listOf(0.1f, 0.2f, 0.3f, 0.4f)).fingerprint())
+        assertEquals(lens.fingerprint(), lens.copy(noiseB = listOf(0.1f, 0.2f, 0.3f, 0.4f)).fingerprint())
         assertNotEquals(
             lens.fingerprint(),
             lens.copy(dynamicChromaAuthorityAdjustment = 0.5f).fingerprint()

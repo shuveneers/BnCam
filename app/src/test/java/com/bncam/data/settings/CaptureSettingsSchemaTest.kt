@@ -32,12 +32,17 @@ class CaptureSettingsSchemaTest {
                 CaptureSettingKeys.BASE_TEMPORAL_BIAS,
                 CaptureSettingKeys.SELECTION_ACCEPT_ALL,
                 CaptureSettingKeys.SELECTION_ALIGNABLE_ONLY,
-                CaptureSettingKeys.SELECTION_PREFER_RECENT,
                 CaptureSettingKeys.MERGE_SUBPIXEL,
                 CaptureSettingKeys.MERGE_LINEAR_INTERPOLATION
             ),
             unavailableKeys
         )
+        for (key in listOf(CaptureSettingKeys.SELECTION_PREFER_RECENT, CaptureSettingKeys.SELECTION_IGNORE_STALE,
+            CaptureSettingKeys.BASE_BIAS, CaptureSettingKeys.SELECTION_FRAME_BIAS)) {
+            val setting = inventory.activeButHidden.single { it.stableKey == key }
+            assertEquals(setOf(FrameOrigin.RAW10, FrameOrigin.RAW_SENSOR), setting.applicableSources)
+            assertTrue(setting.capturedInRecipe && setting.appearsInTrace)
+        }
         assertTrue(inventory.unavailable.all { it.visibility == CaptureSettingVisibility.HIDDEN })
         assertTrue(inventory.exposedButIneffective.isEmpty())
         assertTrue(

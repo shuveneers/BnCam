@@ -14,21 +14,12 @@ class BehaviorRestorationSourceContractTest {
 
     @Test
     fun `viewfinder mode enters reset transaction without forcing producer recreation`() {
-        val camera = source("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
-
-        assertTrue(camera.contains("normalized.contains(\"RAW_SENSOR\") -> \"RAW_SENSOR\""))
-        assertTrue(camera.contains("normalized.contains(\"RAW10\") -> \"RAW10\""))
-        assertTrue(camera.contains("else -> \"YUV\""))
-        assertTrue(camera.contains("val initialFormat = preferredFormat ?: \"YUV\""))
-        assertFalse(camera.contains("preferredFormat ?: activeProfile.captureStrategy.name"))
-        assertTrue(camera.contains("val bufferChanged = requestedPipelineKey != activePipelineKey"))
-        assertTrue(camera.contains("if (!bufferChanged && !viewfinderStreamChanged)"))
-        assertTrue(camera.contains("forceSessionRebuild = false"))
-        assertFalse(camera.contains("forceSessionRebuild = viewfinderStreamChanged"))
-        assertTrue(camera.contains("VIEWFINDER_STREAM_MODE_CHANGED_"))
-        assertTrue(camera.contains("PROFILE_BUFFER_CHANGED_"))
-        assertFalse(camera.contains("activeVendorConfigRevision"))
-        assertFalse(camera.contains("startupVendorRevisionPending"))
+        val screen = source("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
+        val reset = screen.substringAfter("val bufferChanged = requestedPipelineKey != activePipelineKey")
+        assertTrue(reset.contains("if (!bufferChanged)"))
+        assertTrue(reset.substringBefore("PROFILE_BUFFER_CHANGED_").contains("return@LaunchedEffect"))
+        assertTrue(screen.contains("configureViewfinderStream("))
+        assertFalse(screen.contains("forceSessionRebuild = viewfinderStreamChanged"))
     }
 
     @Test

@@ -8,7 +8,7 @@ layout(std430, binding = 1) buffer DemosaicRgb { float outputRgb[]; };
 layout(std430, binding = 2) buffer ColorRgb { float colorRgb[]; };
 layout(std430, binding = 3) writeonly buffer ColorStats { float colorStats[]; };
 layout(std430, binding = 4) buffer ResidualCandidates { float residualCandidates[]; };
-// Reused compact storage: x = physical spatial sigma ratio; yzw reserved.
+// Reused compact storage: absolute component covariances, see PhysicalNoiseMaps.h.
 layout(std430, binding = 5) readonly buffer CloudCorrectionMap { vec4 cloudCorrectionMap[]; };
 // Phase 9 compact counters. Per-pixel clipping/gamut evidence stays resident on GPU.
 layout(std430, binding = 6) buffer ColorTelemetry { uint colorTelemetry[]; };
@@ -566,6 +566,15 @@ vec2 autoHybridWeights(int x, int y, vec3 malvarRgb, vec3 amazeRgb) {
     malvar /= weightSum;
     amaze /= weightSum;
 
+    // Retain actual blend weights only at existing observation sites.
+    if(pc.padding0<0.5 && pc.mode==8u && x>=2 && y>=2 && pc.residualStride>0u) {
+        uvec2 p=uvec2(x-2,y-2);
+        if(all(equal(p%pc.residualStride,uvec2(0)))) {
+            p/=pc.residualStride;
+            if(p.x<pc.residualColumns && p.y<pc.residualRows)
+                residualCandidates[8u*(p.y*pc.residualColumns+p.x)+4u]=0.25*malvar;
+        }
+    }
     // Explicit diagnostic pass after reconstruction. Ordinary mode 8 never writes this field.
     if (pc.mode == 12u) {
         uint pixel = uint(y) * pc.frameWidth + uint(x);
@@ -802,7 +811,7 @@ void writeResidualCandidate(uvec2 sampleGid, bool postColourDomain) {
 // One stratified observation per workgroup, varying Bayer phase.
 // Partial groups use their first lane. No extra shared memory or barriers.
 uint detailBase(){
-    return 44u*(gl_WorkGroupID.y*((pc.frameWidth+15u)/16u)+gl_WorkGroupID.x);
+    return 56u*(gl_WorkGroupID.y*((pc.frameWidth+15u)/16u)+gl_WorkGroupID.x);
 }
 bool detailSample(){
     bool partialGroup=any(greaterThan((gl_WorkGroupID.xy+1u)*16u,uvec2(pc.frameWidth,pc.frameHeight)));
@@ -814,7 +823,8 @@ bool detailSample(){
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if(pc.mode>=14u) {
-        residualPass(int(pc.mode),int(gid.x),int(gid.y),int(pc.frameWidth),int(pc.frameHeight),int(pc.residualColumns));
+        if(pc.mode<=17u)reduceBand(int(pc.mode)-14,int(gid.x),int(gid.y));
+        else reconstructBand(20-int(pc.mode),int(gid.x),int(gid.y));
         return;
     }
     if (pc.mode == 13u) {
@@ -917,7 +927,8 @@ void main() {
 
         // One baseline chroma pass after the final demosaic, fused with colour dispatch.
         vec2 chromaAuthority;
-        vec3 rawForWb = physicalChromaDenoise(ivec2(gid),rawInput,chromaAuthority);
+        vec2 retainedChroma;
+        vec3 rawForWb = physicalChromaDenoise(ivec2(gid),rawInput,chromaAuthority,retainedChroma);
         vec3 ci=opponentAtRgb(rawInput), co=opponentAtRgb(rawForWb);
         mat3 chromaAnalysisTransform=physicalChromaTransform();
         float ye=abs(opponentAtRgb(chromaAnalysisTransform*rawInput).x-
@@ -928,6 +939,21 @@ void main() {
         vec3 lumaTelemetry; vec4 detail;
         vec3 postChroma=rawForWb;
         rawForWb=physicalLumaDenoise(ivec2(gid),postChroma,lumaTelemetry,detail);
+        vec3 fineResult=rawForWb;
+        vec3 lift=vec3(0);
+        vec4 localModel=chromaNoise(ivec2(gid));
+        if((pc.residualStride&16u)!=0u){
+            vec3 evidence=vec3(ci.x,opponentAtRgb(chromaAnalysisTransform*rawInput).yz);
+            float protect;
+            lift=liftBand(int(gid.x),int(gid.y),evidence,vec4(cameraVariance(ivec2(gid)),localModel.yzw),protect);
+            rawForWb=mix(rawForWb,postChroma,protect);
+            fineResult=rawForWb;
+            lumaTelemetry.xy*=1.0-protect;
+            detail.zw*=1.0-protect;
+            if(!physicalChromaFinite(lift))lift=vec3(0);
+            float green=-.2126*lift.y-.0722*lift.z;
+            rawForWb+=vec3(lift.x)+inverse(chromaAnalysisTransform)*vec3(green+lift.y,green,green+lift.z);
+        }
         if(detailSample()){
             uint base=detailBase();
             for(uint k=0u;k<4u;k++)colorStats[base+32u+k]=detail[k];
@@ -936,16 +962,21 @@ void main() {
             vec2 change=abs(opponentAtRgb(chromaAnalysisTransform*(postChroma-rawInput)).yz);
             colorStats[base+38u]=change.x;
             colorStats[base+39u]=change.y;
-            for(uint k=40u;k<44u;k++)colorStats[base+k]=0.0;
+            colorStats[base+40u]=abs(lift.y);colorStats[base+41u]=abs(lift.z);
+            colorStats[base+42u]=length(lift.yz)>1e-7?1.0:0.0;
+            colorStats[base+43u]=(length(ci.yz+lift.yz)+1e-5)/(length(ci.yz)+1e-5);
+            colorStats[base+44u]=lumaTelemetry.x+lumaTelemetry.y;
+            colorStats[base+45u]=retainedChroma.x;
+            colorStats[base+46u]=retainedChroma.y;
+            if((pc.residualStride&16u)==0u || any(greaterThan((gl_WorkGroupID.xy+1u)*16u,uvec2(pc.frameWidth,pc.frameHeight))))
+                for(uint k=47u;k<56u;k++)colorStats[base+k]=0.0;
         }
-        lumaStats0[localIndex]=vec4(lumaTelemetry,any(notEqual(rawForWb,postChroma))?1.0:0.0);
-        lumaStats1[localIndex].xy=abs(opponentAtRgb(rawForWb).yz-co.yz);
-        float localSigma=physicalChromaShape(ivec2(gid));
-        float localShapeVariance=localSigma*localSigma;
+        lumaStats0[localIndex]=vec4(lumaTelemetry,any(notEqual(fineResult,postChroma))||abs(lift.x)>0.0?1.0:0.0);
+        lumaStats1[localIndex].xy=abs(opponentAtRgb(fineResult).yz-co.yz);
         lumaStats1[localIndex].z=pc.cfaEvidence1.y>0.0 ?
-            physicalNoisePressure(pc.padding0*localShapeVariance,ci.x) : 0.0;
+            physicalNoisePressure(cameraVariance(ivec2(gid)),ci.x) : 0.0;
         lumaStats1[localIndex].w=pc.cfaEvidence1.w>0.0 ?
-            physicalNoisePressure(0.5*(pc.cfaEvidence0.y+pc.cfaEvidence0.z)*localShapeVariance,ci.x) : 0.0;
+            physicalNoisePressure(0.5*(localModel.y+localModel.z),ci.x) : 0.0;
         // Keep noise estimators and their diagnostics on their original domains.
         // Recovery adds only the censored-channel delta from immutable demosaic RGB.
         if(pc.padding4!=0u && pc.cfaEvidence1.x>1.5)
@@ -1046,7 +1077,7 @@ void main() {
     if (localIndex == 0u) {
         uint groupsX = (pc.frameWidth + 15u) / 16u;
         uint groupIndex = gl_WorkGroupID.y * groupsX + gl_WorkGroupID.x;
-        uint base = groupIndex * 44u;
+        uint base = groupIndex * 56u;
         for(uint k=0u;k<4u;++k)colorStats[base+24u+k]=lumaStats0[0][k];
         colorStats[base+28u]=lumaStats1[0].x;colorStats[base+29u]=lumaStats1[0].y;
         colorStats[base+30u]=lumaStats1[0].z;colorStats[base+31u]=lumaStats1[0].w;

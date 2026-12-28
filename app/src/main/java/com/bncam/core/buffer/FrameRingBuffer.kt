@@ -10,6 +10,7 @@ import android.util.Log
 import com.bncam.core.capture.FrameRequestProvenance
 import com.bncam.core.quality.FrameSensorMetadataSnapshot
 import com.bncam.core.capture.FrameSelectionExposurePolicy
+import com.bncam.core.capture.NearZslAnchorAdmissionPolicy
 import com.bncam.core.vulkan.RawStillWorkingSetPrewarmer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -130,6 +131,7 @@ data class ImageReaderPressureDiagnostics(
 )
 
 class ZslFramePair {
+    internal val qualityEvidence = com.bncam.core.runners.RawQualityCache()
     var rawGeometry: com.bncam.core.runtime.RawFrameGeometry? = null
     var frameVersion: Long = 0L
     var timestamp: Long = 0L
@@ -157,12 +159,16 @@ class ZslFramePair {
     @Volatile var lensFocusDistance: Float = 0f
     @Volatile var lensState: Int = CaptureResult.LENS_STATE_STATIONARY
     var afRegion: Rect? = null
+    @Volatile internal var measuredFocus: com.bncam.core.quality.FocusMetrics? = null
     @Volatile var focusEvaluated: Boolean = false
     @Volatile var pinCount: Int = 0
     @Volatile var disposalRequested: Boolean = false
     val isLeased: Boolean get() = pinCount > 0
 
     fun releaseHardwareBufferOnly() {
+        qualityEvidence.clear()
+        measuredFocus = null
+        focusEvaluated = false
         // Image.getHardwareBuffer() is only valid while its owning Image remains open. Release
         // both references together, with the explicitly acquired HardwareBuffer handle first.
         try { hardwareBuffer?.close() } catch (e: Exception) {
@@ -203,6 +209,7 @@ class ZslFramePair {
             lensFocusDistance = 0f
             lensState = CaptureResult.LENS_STATE_STATIONARY
             afRegion = null
+            measuredFocus = null
             focusEvaluated = false
         }
     }
@@ -243,6 +250,16 @@ class FrameLease internal constructor(
     private val onRelease: () -> Unit
 ) : AutoCloseable {
     private var released = false
+    internal val closed: Boolean @Synchronized get() = released
+    // Move the existing pin into a new lifetime. Cancellation of the dispatching coroutine
+    // must not unpin an Image that a detached processing worker still consumes.
+    @Synchronized
+    internal fun transfer(): FrameLease {
+        check(!released)
+        val next = FrameLease(pair, onRelease)
+        released = true
+        return next
+    }
     @Synchronized
     fun release() {
         if (!released) {
@@ -440,6 +457,17 @@ class FrameRingBuffer(private var capacity: Int = 35) {
 
     fun selectionControlEpochAllows(generationId: Int, epoch: Long): Boolean =
         generationId != selectionControlEpochGeneration || epoch >= selectionControlEpochFloor
+
+    // A transition in the requested shutter or ISO is a quality preference, never
+    // sufficient on its own to disqualify the last shutter-safe RAW frame.
+    @Synchronized
+    internal fun realizesSelectionTarget(pair: ZslFramePair): Boolean {
+        if (!requiresExactSensorAuthority(pair.format) || selectionExposureTargetNs <= 0L ||
+            selectionExposureConstraintGeneration != pair.generationId ||
+            selectionExposureConstraintFormat != pair.format) return true
+        val match = selectionExposureDecision(pair)
+        return match.productPreferred && match.deviationNs == 0L
+    }
 
     private fun selectionExposureAllows(pair: ZslFramePair, recordRejection: Boolean): Boolean {
         if (!selectionControlEpochAllows(pair.generationId, pair.controlRequestEpoch)) return false
@@ -1013,6 +1041,9 @@ class FrameRingBuffer(private var capacity: Int = 35) {
             SafeLog.w(tag, "addMetadata dropped metadata ts=$timestamp: All ring buffer slots are currently leased/pinned.")
             return
         }
+        pair.qualityEvidence.clear()
+        pair.measuredFocus = null
+        pair.focusEvaluated = false
         pair.metadata = result
         pair.sensorMetadataSnapshot = sensorMetadataSnapshot
         pair.generationId = generationId
@@ -1146,6 +1177,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
                 Log.i("SensorProvenance", identity.debugText())
             }
         }
+        completeByTimestamp[pair.timestamp] = pair
         if (pair.pairCompleteElapsedNs == 0L) {
             pair.pairCompleteElapsedNs = currentElapsedRealtimeNanos()
         }
@@ -1298,6 +1330,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
         if (pair.hardwareBuffer != null && pair.metadata != null) {
             framesDroppedByRingBuffer++
         }
+        completeByTimestamp.remove(pair.timestamp)
         pair.close() // Safe reset if not leased
         pair.frameVersion = ++globalFrameVersionCounter
         pair.timestamp = timestamp
@@ -1480,18 +1513,100 @@ class FrameRingBuffer(private var capacity: Int = 35) {
         val timestampNs: Long
     )
 
+    // Ring-owned references only. Index by sensor time so out-of-order Camera2 callbacks
+    // cannot push a newer frame out of a bounded shutter snapshot.
+    private val completeByTimestamp = java.util.TreeMap<Long, ZslFramePair>()
+
+    /** Cold or interrupted producer only. Select the first delivered safe pair atomically,
+     * without pinning every slot or allowing a delayed, physically stale frame to masquerade as fresh. */
+    @Synchronized
+    internal fun leaseFirstValidRepeating(
+        shutterNs: Long, nowNs: Long, generation: Int, format: Int,
+        maximumTransportAgeMs: Double, maximumDegradedPreShutterAgeMs: Double
+    ): LeasedCandidate? {
+        if (generation != activeGeneration) return null
+        fun completion(p: ZslFramePair) = p.pairCompleteElapsedNs.takeIf { it > 0L }
+            ?: maxOf(p.imageArrivalElapsedNs, p.metadataArrivalElapsedNs)
+        val chosen = completeByTimestamp.values.asSequence().filter { p ->
+            p.generationId == generation && p.format == format &&
+                p.requestProvenance?.snapshot?.submissionType == com.bncam.core.capture.CameraRequestSubmissionType.REPEATING &&
+                p.image != null && p.hardwareBuffer != null && p.metadata != null &&
+                hasCompleteProvenance(p) && selectionExposureAllows(p, false) &&
+                NearZslAnchorAdmissionPolicy.isFreshFirstValidCompletion(
+                    completion(p), shutterNs, nowNs, maximumTransportAgeMs
+                ) && (!p.sensorTimestampComparableToElapsedRealtime ||
+                    NearZslAnchorAdmissionPolicy.isAdmissibleFirstValidPhysicalAge(
+                        NearZslEligibilityPolicy.ageMs(p, shutterNs), maximumDegradedPreShutterAgeMs))
+        }.minByOrNull(::completion) ?: return null
+        val lease = leaseFrameInternal(chosen, chosen.frameVersion) ?: return null
+        return LeasedCandidate(chosen, lease, chosen.frameVersion, chosen.timestamp)
+    }
+
+    @Synchronized
+    internal fun leaseWarmWindow(
+        shutterNs: Long, generation: Int, format: Int, limit: Int,
+        exclude: Long = 0L, epoch: Long? = null, observerOf: Long? = null
+    ): List<LeasedCandidate> {
+        if (generation != activeGeneration || limit <= 0) return emptyList()
+        val byTime = if (observerOf == null) completeByTimestamp.descendingMap().values.asSequence()
+        else {
+            val earlier = completeByTimestamp.headMap(observerOf, false).descendingMap().values.iterator()
+            val later = completeByTimestamp.tailMap(observerOf, false).values.iterator()
+            sequence {
+                var a = if (earlier.hasNext()) earlier.next() else null
+                var b = if (later.hasNext()) later.next() else null
+                while (a != null || b != null) {
+                    if (a != null && (b == null || observerOf - a.timestamp <= b.timestamp - observerOf)) {
+                        yield(a)
+                        a = if (earlier.hasNext()) earlier.next() else null
+                    } else {
+                        yield(checkNotNull(b))
+                        b = if (later.hasNext()) later.next() else null
+                    }
+                }
+            }.takeWhile { kotlin.math.abs(it.timestamp - observerOf) <= com.bncam.core.runners.RawFrameDomain.OBSERVER_NS }
+        }
+        val candidates = byTime.filter { p ->
+            p.frameVersion != exclude && p.generationId == generation && p.format == format &&
+                p.image != null && p.hardwareBuffer != null && p.metadata != null &&
+                p.requestProvenance?.snapshot?.submissionType == com.bncam.core.capture.CameraRequestSubmissionType.REPEATING &&
+                (epoch == null || epoch == p.controlRequestEpoch) &&
+                hasCompleteProvenance(p) && selectionExposureAllows(p, false) &&
+                (observerOf != null || NearZslEligibilityPolicy.isFullyPreShutter(p, shutterNs))
+        }
+        // Leave at least one writable slot during optional comparisons.
+        val budget = if (exclude == 0L) limit else minOf(limit, (writableSlotCount() - 1).coerceAtLeast(0))
+        val bounded = candidates.take(budget).toList()
+        return bounded.mapNotNull { p ->
+            val lease = leaseFrameInternal(p, p.frameVersion) ?: return@mapNotNull null
+            LeasedCandidate(p, lease, p.frameVersion, p.timestamp)
+        }
+    }
+
+    @Synchronized
+    internal fun stillCurrent(candidate: LeasedCandidate): Boolean = with(candidate.frame) {
+        generationId == activeGeneration && frameVersion == candidate.frameVersion &&
+            timestamp == candidate.timestampNs && !disposalRequested && isLeased &&
+            completeByTimestamp[timestamp] === this && hasCompleteProvenance(this) && selectionExposureAllows(this, false)
+    }
+
     @Synchronized
     fun queryAndLeaseCandidates(
         userShutterTimestampNs: Long = 0L,
         maxCount: Int = 50,
         shutterTimestampDomain: String = "ELAPSED_REALTIME",
         excludeFrameVersions: Set<Long> = emptySet(),
-        expectedFormat: Int? = null
+        expectedFormat: Int? = null,
+        repeatingOnly: Boolean = false,
+        ignoreStale: Boolean = false
     ): List<LeasedCandidate> {
         if (maxCount <= 0) return emptyList()
         val valid = buffer.filter {
             it.generationId == activeGeneration &&
                     it.frameVersion !in excludeFrameVersions &&
+                    (!repeatingOnly || it.requestProvenance?.snapshot?.submissionType ==
+                        com.bncam.core.capture.CameraRequestSubmissionType.REPEATING) &&
+                    (!ignoreStale || NearZslEligibilityPolicy.notStale(it, userShutterTimestampNs)) &&
                     (expectedFormat == null || it.format == expectedFormat) &&
                     hasCompleteProvenance(it) &&
                     it.timestamp != 0L &&
@@ -1610,10 +1725,14 @@ class FrameRingBuffer(private var capacity: Int = 35) {
         val deadlineNs = currentElapsedRealtimeNanos() + maxWaitMs.coerceAtLeast(1L) * 1_000_000L
         var sequence = currentEventSequence()
         while (currentElapsedRealtimeNanos() <= deadlineNs) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             synchronized(this) {
+                if (activeGeneration != generationId) return null
                 val pair = buffer.firstOrNull { candidate ->
                     candidate.generationId == generationId &&
                         candidate.controlRequestEpoch == controlRequestEpoch &&
+                        candidate.requestProvenance?.snapshot?.submissionType !=
+                            com.bncam.core.capture.CameraRequestSubmissionType.REPEATING &&
                         candidate.format == expectedFormat &&
                         candidate.hardwareBuffer != null &&
                         candidate.metadata != null &&
@@ -1622,12 +1741,16 @@ class FrameRingBuffer(private var capacity: Int = 35) {
                 if (pair != null) return leaseFrameInternal(pair, pair.frameVersion)
             }
             kotlinx.coroutines.withTimeoutOrNull(30L) { awaitEventAfter(sequence) }
-            sequence = currentEventSequence()
+            val events = eventsAfter(sequence)
+            if (events.any { it.pipelineGeneration != generationId || it.type == FrameRingEventType.BUFFER_CLEARED }) return null
+            sequence = events.lastOrNull()?.sequence ?: sequence
         }
         return synchronized(this) {
             val pair = buffer.firstOrNull { candidate ->
                 candidate.generationId == generationId &&
                     candidate.controlRequestEpoch == controlRequestEpoch &&
+                        candidate.requestProvenance?.snapshot?.submissionType !=
+                            com.bncam.core.capture.CameraRequestSubmissionType.REPEATING &&
                     candidate.format == expectedFormat &&
                     candidate.hardwareBuffer != null &&
                     candidate.metadata != null &&
@@ -1705,6 +1828,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
             activePair.disposalRequested) {
             return false
         }
+        activePair.measuredFocus = metrics.takeIf { it.timestamp == activePair.timestamp && !it.isNoiseDominated }
         activePair.focusScore = metrics.focusScore
         activePair.focusConfidence = metrics.focusConfidence
         activePair.confidenceState = metrics.confidenceState
@@ -2130,12 +2254,14 @@ class FrameRingBuffer(private var capacity: Int = 35) {
         for (i in retained.indices) {
             newArray[i] = retained[i]
         }
+        completeByTimestamp.values.retainAll(retainedSet)
         buffer = newArray
         head = if (retained.size < capacity) retained.size else 0
     }
 
     @Synchronized
     fun clear() {
+        completeByTimestamp.clear()
         selectionExposureConstraintGeneration = -1
         selectionExposureConstraintFormat = 0
         selectionExposureTargetNs = 0L

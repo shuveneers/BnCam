@@ -85,6 +85,25 @@ class SingleRaw16Frame(
     override val frameCount: Int = 1
 }
 
+/** Retry only the optional two-input call. Release its lease before the singleton retry. */
+internal fun <T : Any> materializeWithOptionalObserver(
+    observe: Boolean, consumed: () -> Unit, render: (Boolean) -> T?
+): T? {
+    if (observe) {
+        val result = try {
+            render(true)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        } finally {
+            consumed()
+        }
+        if (result != null) return result
+    } else consumed()
+    return render(false)
+}
+
 object SingleRaw16FrameBuilder {
     private fun bootstrapCameraColorProfileBeforeFirstRender(
         nativeRaw16Buffer: NativeRaw16Buffer,
@@ -139,6 +158,7 @@ object SingleRaw16FrameBuilder {
         buffer: HardwareBuffer,
         geometry: com.bncam.core.runtime.RawFrameGeometry? = null,
         observerBuffer: HardwareBuffer? = null,
+        observerConsumed: () -> Unit = {},
         sourceFormat: Int,
         width: Int,
         height: Int,
@@ -174,11 +194,6 @@ object SingleRaw16FrameBuilder {
             ),
             qualityConfig = qualityConfig
         )
-        val sourceBuffers = if (observerBuffer != null && observerBuffer !== buffer) {
-            arrayOf(observerBuffer, buffer) // anchor must remain last
-        } else {
-            arrayOf(buffer)
-        }
         val shutterCalibration = qualityConfig.finalCalibration?.withPhysicalCaptureIdentity(
             sourceFormat = RenderQualityConfig.formatLabel(sourceFormat),
             captureIso = captureResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
@@ -187,7 +202,9 @@ object SingleRaw16FrameBuilder {
             cfaPattern = qualityConfig.cfaPattern
         )?.withPhysicalNoiseAuthority()
             ?.withSpectraNoiseAdapter()
-        val nativeRaw16Buffer = when (sourceFormat) {
+        val observe = observerBuffer != null && observerBuffer !== buffer &&
+            shutterCalibration?.spectraProcessingEnabled == true
+        fun materialize(sourceBuffers: Array<HardwareBuffer>) = when (sourceFormat) {
             ImageFormat.RAW10 -> ImageUtils.mergeRaw10NativeRaw16Safe(
                 lensId = lensId,
                 buffers = sourceBuffers,
@@ -217,6 +234,16 @@ object SingleRaw16FrameBuilder {
                 fuseSupportFrames = false
             )
             else -> null
+        }
+        var observerFallback: String? = null
+        val nativeRaw16Buffer = materializeWithOptionalObserver(observe, observerConsumed) { includeObserver ->
+            if (includeObserver) {
+                materialize(arrayOf(checkNotNull(observerBuffer), buffer)) // anchor last
+            } else {
+                if (observerBuffer != null) observerFallback =
+                    if (observe) "observer_materialization_failed" else "adapter_or_buffer_rejected"
+                materialize(arrayOf(buffer))
+            }
         } ?: return null
         val outputWidth = nativeRaw16Buffer.width
         val outputHeight = nativeRaw16Buffer.height
@@ -234,7 +261,8 @@ object SingleRaw16FrameBuilder {
             return null
         }
         return try {
-            val stats = ImageUtils.lastDngMergeStats()
+            val stats = nativeRaw16Buffer.mergeSnapshot +
+                (observerFallback?.let { ";observerRejectReason=$it" } ?: "")
             val physicalNoiseCalibration = shutterCalibration
                 ?.withPhysicalMergeStats(stats)
             val finalContract = RawWhiteDomainBinding.bindForQualityConfig(

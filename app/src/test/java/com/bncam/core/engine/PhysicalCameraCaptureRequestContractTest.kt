@@ -23,10 +23,10 @@ class PhysicalCameraCaptureRequestContractTest {
     @Test
     fun allPipelineRequestBuildersShareThePhysicalAwareContract() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        assertEquals(
-            4,
-            Regex("createPipelineCaptureRequestBuilder\\(").findAll(manager).count()
-        )
+        // The helper alone can use either Camera2 overload. Count bypasses, not consumers.
+        val outside = manager.substringBefore("private fun createPipelineCaptureRequestBuilder(") +
+            manager.substringAfter("private fun createPipelineCaptureRequestBuilder(").substringAfter("\n    }")
+        assertTrue(!outside.contains(".createCaptureRequest("))
         assertTrue(manager.contains("createPipelineCaptureRequestBuilder(camera, warmTemplate.template)"))
         assertTrue(manager.contains("createPipelineCaptureRequestBuilder(camera, CameraDevice.TEMPLATE_PREVIEW)"))
         assertTrue(manager.contains("createPipelineCaptureRequestBuilder(device, CameraDevice.TEMPLATE_STILL_CAPTURE)"))

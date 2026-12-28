@@ -16,7 +16,7 @@ class ProfileLensTuningSettingsTest {
     }
 
     @Test
-    fun `manual S O reaches authoritative lens resolver`() {
+    fun `legacy S O cannot override the physical model store`() {
         val resolved = LensHardwareSettingsResolver.resolve(
             lensId = "0",
             noiseModelType = LensHardwareTuningModes.MANUAL,
@@ -40,10 +40,8 @@ class ProfileLensTuningSettingsTest {
             manualNoiseSoString = "1e-6,2e-8,3e-6,4e-8,5e-6,6e-8,7e-6,8e-8"
         )
 
-        assertEquals(2, resolved.noiseModelNativeMode)
-        assertEquals(8, resolved.manualNoiseProfile.size)
-        assertEquals(1e-6, resolved.manualNoiseProfile[0], 0.0)
-        assertEquals(8e-8, resolved.manualNoiseProfile[7], 0.0)
+        assertEquals(0, resolved.noiseModelNativeMode)
+        assertTrue(resolved.nativeManualNoiseProfile() == null)
     }
 
     @Test
@@ -68,7 +66,7 @@ class ProfileLensTuningSettingsTest {
     }
 
     @Test
-    fun `manual decimal black levels remain floating point in resolver`() {
+    fun `legacy decimal overrides cannot replace developed black authority`() {
         val resolved = LensHardwareSettingsResolver.resolve(
             lensId = "0",
             noiseModelType = "Default",
@@ -91,9 +89,8 @@ class ProfileLensTuningSettingsTest {
             awbIntensity = 0f
         )
 
-        assertEquals(2, resolved.blackLevelNativeMode)
-        assertEquals(64.25f, resolved.manualBlackLevels[0], 0f)
-        assertEquals(63.80f, resolved.manualBlackLevels[2], 0f)
-        assertTrue(resolved.nativeManualBlackLevels()!!.all { it.isFinite() })
+        assertEquals(0, resolved.blackLevelNativeMode)
+        assertTrue(resolved.nativeManualBlackLevels() == null)
+        assertEquals(listOf(63, 64, 65, 66), resolved.effectiveBlackLevels(listOf(63, 64, 65, 66), 1023))
     }
 }

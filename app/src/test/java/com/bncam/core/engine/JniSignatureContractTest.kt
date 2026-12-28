@@ -69,7 +69,10 @@ class JniSignatureContractTest {
             .toSet()
         val expected = setOf(
             "analyzeFrameCandidateNative",
+            "analyzeYuvExposureStatisticsNative",
             "bindRawPreviewHardwareBufferToCurrentTextureNative",
+            "compareRawCandidatesNative",
+            "consumeLastUltraHdrGainmapArtifactNative",
             "createRawPreviewGlFenceNative",
             "destroyRawPreviewGlFenceNative",
             "getLastDngMergeStatsNative",
@@ -80,8 +83,10 @@ class JniSignatureContractTest {
             "getPreviewBufferTelemetryNative",
             "getRawPreviewEglDisplayPresentTimeNative",
             "getRawPreviewEglNextFrameIdNative",
+            "measureRawCandidateNative",
             "mergeNativeRaw10DirectRaw16",
             "mergeNativeRawSensorDirectRaw16",
+            "packageUltraHdrJpegNative",
             "pollRawPreviewGlFenceNative",
             "processNativeYuv",
             "releaseNativeRaw16Buffer",
@@ -90,10 +95,14 @@ class JniSignatureContractTest {
             "renderJpegFromMasterNative",
             "renderRawPreviewNative",
             "retainRawPreviewHardwareBufferNative",
+            "setPhysicalLumaDebugEnabled",
             "updateHardwareConfigNative",
             "validateDemosaicNative",
             "validateNoiseModelNative",
-            "validateOisStabilizedNative"
+            "validateOisStabilizedNative",
+            "validatePhysicalChromaNative",
+            "validatePhysicalLumaNative",
+            "validateRawPreviewRecoveryNative"
         )
 
         assertEquals(expected, kotlinExternalNames)

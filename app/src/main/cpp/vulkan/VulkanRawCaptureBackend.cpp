@@ -1,3 +1,4 @@
+#include "RawDispatch.h"
 #include "VulkanRawCaptureBackend.h"
 #include "VulkanPipelineCacheRegistry.h"
 
@@ -106,6 +107,7 @@ public:
             return true;
         }
 
+        if(planesStatus==0)AHardwareBuffer_unlock(buffer,nullptr);
         void* flat = nullptr;
         const int lockStatus = AHardwareBuffer_lock(
                 buffer,
@@ -114,6 +116,7 @@ public:
                 nullptr,
                 &flat);
         if (lockStatus != 0 || flat == nullptr) {
+            if(lockStatus==0)AHardwareBuffer_unlock(buffer,nullptr);
             failureReason = "RAW_CAPTURE_AHB_LOCK_FAILED_" + std::to_string(lockStatus);
             buffer_ = nullptr;
             return false;
@@ -202,6 +205,8 @@ bool VulkanRawCaptureBackend::ensureBufferLocked(
             &allocationResult);
     if (result != VK_SUCCESS || target.buffer == VK_NULL_HANDLE || target.allocation == nullptr ||
         (hostVisible && allocationResult.pMappedData == nullptr)) {
+        if(result==VK_SUCCESS && target.buffer && target.allocation)
+            vmaDestroyBuffer(allocator,target.buffer,target.allocation);
         target = {};
         failureReason = "RAW_CAPTURE_VMA_BUFFER_FAILED_" + std::to_string(result);
         return false;
@@ -392,7 +397,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
         VkQueue computeQueue,
         VkCommandPool commandPool,
         VulkanAllocatorOwner& allocatorOwner,
-        const RawCaptureCanonicalizeRequest& request) noexcept {
+        const RawCaptureCanonicalizeRequest& request) noexcept try {
     RawCaptureCanonicalizeResult result{};
     result.attempted = true;
     const auto totalStart = Clock::now();
@@ -412,6 +417,12 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
         result.totalMs = elapsedMs(totalStart);
         return result;
     }
+    residentOutputGeneration_=0;
+    const auto limits=dispatch::limits();
+    auto grid=limits.linear(dispatch::divUp(std::uint64_t(request.cropWidth)*request.cropHeight,2),256);
+    if(!grid || !limits.image(request.cropWidth,request.cropHeight)) {
+        result.failureReason="RAW_CAPTURE_DISPATCH_INVALID";return result;
+    }
     if (!ensureInitializedLocked(device, result.failureReason)) {
         result.totalMs = elapsedMs(totalStart);
         return result;
@@ -430,8 +441,8 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
         result.totalMs = elapsedMs(totalStart);
         return result;
     }
-    if (request.cropLeft + request.cropWidth > source.width ||
-        request.cropTop + request.cropHeight > source.height) {
+    if (std::uint64_t(request.cropLeft) + request.cropWidth > source.width ||
+        std::uint64_t(request.cropTop) + request.cropHeight > source.height) {
         result.failureReason = "RAW_CAPTURE_CROP_OUT_OF_BOUNDS";
         result.totalMs = elapsedMs(totalStart);
         return result;
@@ -445,7 +456,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
         }
     } else {
         if (source.pixelStrideBytes < 2u ||
-            source.rowStrideBytes < (source.width - 1u) * source.pixelStrideBytes + 2u) {
+            source.rowStrideBytes < std::uint64_t(source.width - 1u) * source.pixelStrideBytes + 2u) {
             result.failureReason = "RAW_CAPTURE_RAW_SENSOR_LAYOUT_INVALID";
             result.totalMs = elapsedMs(totalStart);
             return result;
@@ -466,6 +477,9 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     const std::uint64_t outputBytes = pixelCount * sizeof(std::uint16_t);
     const std::uint64_t stagingBytes = align4(sourceBytes);
     const std::uint64_t canonicalBytes = align4(outputBytes);
+    if (!limits.fits(stagingBytes)||!limits.fits(canonicalBytes)) {
+        result.failureReason="RAW_CAPTURE_DISPATCH_STORAGE_LIMIT";return result;
+    }
     std::string bufferFailure;
     if (!ensureBufferLocked(allocator_, stagingBytes, true, staging_, bufferFailure) ||
         !ensureBufferLocked(allocator_, canonicalBytes, false, canonical_, bufferFailure) ||
@@ -481,7 +495,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
                     static_cast<std::size_t>(stagingBytes - sourceBytes));
     }
     source.release();
-    vmaFlushAllocation(allocator_, staging_.allocation, 0u, static_cast<VkDeviceSize>(stagingBytes));
+    if(vmaFlushAllocation(allocator_, staging_.allocation, 0u, static_cast<VkDeviceSize>(stagingBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     result.inputStagingMs = elapsedMs(stagingStart);
     result.sourceRowStrideBytes = sourceRowStrideBytes;
     result.sourcePixelStrideBytes = sourcePixelStrideBytes;
@@ -582,9 +596,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     push.payloadBlack3 = request.payloadBlack[3];
     vkCmdPushConstants(commandBuffer, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT,
                        0u, sizeof(PushConstants), &push);
-    const std::uint64_t outputWords = (pixelCount + 1u) / 2u;
-    const std::uint32_t groups = static_cast<std::uint32_t>((outputWords + 255u) / 256u);
-    vkCmdDispatch(commandBuffer, groups, 1u, 1u);
+    vkCmdDispatch(commandBuffer, grid.x, grid.y, 1u);
 
     VkBufferMemoryBarrier computeToTransfer{};
     computeToTransfer.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -601,7 +613,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
                          0u, 0u, nullptr, 1u, &computeToTransfer, 0u, nullptr);
 
     VkBufferCopy copy{};
-    copy.size = static_cast<VkDeviceSize>(outputBytes);
+    copy.size = static_cast<VkDeviceSize>(canonicalBytes);
     vkCmdCopyBuffer(commandBuffer, canonical_.buffer, readback_.buffer, 1u, &copy);
 
     VkBufferMemoryBarrier transferToHost{};
@@ -612,7 +624,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     transferToHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     transferToHost.buffer = readback_.buffer;
     transferToHost.offset = 0u;
-    transferToHost.size = static_cast<VkDeviceSize>(outputBytes);
+    transferToHost.size = static_cast<VkDeviceSize>(canonicalBytes);
     vkCmdPipelineBarrier(commandBuffer,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT,
@@ -632,6 +644,10 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     submit.pCommandBuffers = &commandBuffer;
     const VkResult submitResult = vkQueueSubmit(computeQueue, 1u, &submit, fence);
     if (submitResult != VK_SUCCESS) {
+        if(submitResult==VK_ERROR_DEVICE_LOST){
+            result.submissionMayRemainInFlight=true;
+            result.failureReason="RAW_CAPTURE_DEVICE_LOST";return result;
+        }
         vkDestroyFence(device, fence, nullptr);
         vkFreeCommandBuffers(device, commandPool, 1u, &commandBuffer);
         result.failureReason = "RAW_CAPTURE_QUEUE_SUBMIT_FAILED_" + std::to_string(submitResult);
@@ -659,11 +675,11 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     vkFreeCommandBuffers(device, commandPool, 1u, &commandBuffer);
 
     const auto readbackStart = Clock::now();
-    vmaInvalidateAllocation(allocator_, readback_.allocation, 0u, static_cast<VkDeviceSize>(outputBytes));
+    if(vmaInvalidateAllocation(allocator_, readback_.allocation, 0u, static_cast<VkDeviceSize>(outputBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     result.outputRaw16.resize(static_cast<std::size_t>(pixelCount));
     std::memcpy(result.outputRaw16.data(), readback_.mapped, static_cast<std::size_t>(outputBytes));
     result.readbackMs = elapsedMs(readbackStart);
-    result.fullFrameGpuReadbackBytes = outputBytes;
+    result.fullFrameGpuReadbackBytes = canonicalBytes;
     result.width = request.cropWidth;
     result.height = request.cropHeight;
     const std::uint64_t requestedGeneration = request.generationId;
@@ -671,7 +687,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
             ? requestedGeneration
             : ++generationCounter_;
     residentOutputGeneration_ = residentGeneration;
-    residentOutputBytes_ = outputBytes;
+    residentOutputBytes_ = canonicalBytes;
     residentOutputWidth_ = request.cropWidth;
     residentOutputHeight_ = request.cropHeight;
     result.residentOutputProduced = true;
@@ -684,6 +700,13 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
     result.totalMs = elapsedMs(totalStart);
     return result;
 #endif
+} catch (const std::bad_alloc&) {
+    // Includes host publication and compact reductions. No generation is
+    // exposed to a caller that cannot take ownership of its payload.
+    RawCaptureCanonicalizeResult failed{};
+    failed.attempted=true;
+    failed.failureReason="RAW_HOST_OOM";
+    return failed;
 }
 
 } // namespace bncam::vulkan

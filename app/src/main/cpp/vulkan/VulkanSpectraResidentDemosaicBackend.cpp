@@ -36,6 +36,14 @@ struct ResidualSampling {
     std::uint64_t bytes = 0u;
 };
 
+// Four packed words per reduced node. Reuse the compact observer allocation
+// in disjoint dispatches. Only its original observation range is read back.
+std::uint64_t pyramidBytes(std::uint32_t width,std::uint32_t height){
+    std::uint64_t bytes=0;
+    for(unsigned side:{4u,8u,16u,32u})bytes+=std::uint64_t(width/side)*(height/side)*16u;
+    return bytes;
+}
+
 ResidualSampling residualSamplingFor(std::uint32_t width, std::uint32_t height) {
     ResidualSampling sampling{};
     if (width < 5u || height < 5u) return sampling;
@@ -149,7 +157,7 @@ bool VulkanSpectraResidentDemosaicBackend::prepareWorkingSet(
             static_cast<std::uint64_t>((frameWidth + 15u) / 16u) *
             ((frameHeight + 15u) / 16u);
     const std::uint64_t statisticsBytes =
-            std::max<std::uint64_t>(48u, groups * 44u * sizeof(float));
+            std::max<std::uint64_t>(48u, groups * 56u * sizeof(float));
     const ResidualSampling residualSampling = residualSamplingFor(frameWidth, frameHeight);
 
     bool reallocated = false;
@@ -168,7 +176,7 @@ bool VulkanSpectraResidentDemosaicBackend::prepareWorkingSet(
                                cloudCorrectionMap_, reallocated, failureReason) &&
             ensureBufferLocked(allocator, kHueSatHeaderFloats * sizeof(float), writeAccess,
                                hueSatProfile_, reallocated, failureReason) &&
-            ensureBufferLocked(allocator, std::max<std::uint64_t>(24u, residualSampling.bytes), readAccess,
+            ensureBufferLocked(allocator, std::max({std::uint64_t(24),residualSampling.bytes,pyramidBytes(frameWidth,frameHeight)}), readAccess,
                                residualCandidates_, reallocated, failureReason);
     if (!ok) return false;
 
@@ -780,6 +788,9 @@ SpectraResidentDemosaicResult VulkanSpectraResidentDemosaicBackend::executeInter
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr,
                              1u, &guideBarrier, 0u, nullptr);
         push.mode = effectiveAlgorithm == SpectraGpuDemosaicAlgorithm::AMAZE ? 6u : 8u;
+        push.residualStride=residualSampling.stride;
+        push.residualColumns=residualSampling.columns;
+        push.residualRows=residualSampling.rows;
         vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
         vkCmdDispatch(commandBuffer_, (request.frameWidth + 15u) / 16u,
                       (request.frameHeight + 15u) / 16u, 1u);
@@ -805,7 +816,7 @@ SpectraResidentDemosaicResult VulkanSpectraResidentDemosaicBackend::executeInter
     outputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &outputBarrier, 0u, nullptr, 0u, nullptr);
-    push.padding1 = request.protectReconstruction && push.mode != 0u ? 1u : 0u;
+    push.padding1 = (request.protectReconstruction && push.mode != 0u) || push.mode == 8u ? 1u : 0u;
     push.mode = 4u;
     push.residualStride = residualSampling.stride;
     push.residualColumns = residualSampling.columns;
@@ -1020,17 +1031,24 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     const std::uint64_t groupCount =
             static_cast<std::uint64_t>((request.frameWidth + 15u) / 16u) *
             static_cast<std::uint64_t>((request.frameHeight + 15u) / 16u);
-    const std::uint64_t statisticsBytes = std::max<std::uint64_t>(48u, groupCount * 44u * sizeof(float));
+    const std::uint64_t statisticsBytes = std::max<std::uint64_t>(48u, groupCount * 56u * sizeof(float));
     const ResidualSampling residualSampling = residualSamplingFor(request.frameWidth, request.frameHeight);
     // Phase 3: historical pre-WB opponent/cloud cleanup is a retired classical denoiser.
     // The transport fields remain compatibility-only; the backend cannot grant pixel authority.
     constexpr bool cloudMapContractValid = false;
-    const bool physicalShapeReady = request.physicalSpatialSigma &&
+    const auto* maps=request.noiseMaps;
+    const bool mapped=maps && maps->cols>0 && maps->rows>0 && maps->cols<=256 && maps->rows<=256 &&
+            maps->tiles.size()==std::size_t(maps->cols*maps->rows);
+    const bool physicalShapeReady = mapped || (request.physicalSpatialSigma &&
             request.physicalSpatialColumns > 0 && request.physicalSpatialRows > 0 &&
-            request.physicalSpatialColumns <= 256 && request.physicalSpatialRows <= 256;
-    const std::uint64_t cloudMapRecordCount = physicalShapeReady
+            request.physicalSpatialColumns <= 256 && request.physicalSpatialRows <= 256);
+    const std::uint64_t cloudMapRecordCount = mapped ? maps->tiles.size()*sizeof(bncam::physical::PackedTile)/16u : physicalShapeReady
             ? std::uint64_t(request.physicalSpatialColumns)*request.physicalSpatialRows : 1u;
     const std::uint64_t cloudMapBytes = cloudMapRecordCount * 4u * sizeof(float);
+    const bool pyramid=mapped && !request.physicalChromaValidationOnly &&
+            request.frameWidth>=32 && request.frameHeight>=32 &&
+            (request.baselinePhysicalChroma.valid()||request.baselinePhysicalLuma.valid());
+    const auto scratchBytes=pyramid?pyramidBytes(request.frameWidth,request.frameHeight):0u;
     const bool hueSatData1Valid = request.calibratedHueSatMapEnabled &&
             hueSatTableValid(request, request.hueSatData1, request.hueSatData1FloatCount);
     const bool hueSatSecondRequested = request.hueSatData2 != nullptr || request.hueSatData2FloatCount != 0u ||
@@ -1097,7 +1115,7 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
         !ensureBufferLocked(allocator, kColorTelemetryWords * sizeof(std::uint32_t), readAccess, colorTelemetry_, reallocated, failure) ||
         !ensureBufferLocked(allocator, cloudMapBytes, writeAccess, cloudCorrectionMap_, reallocated, failure) ||
         !ensureBufferLocked(allocator, hueSatProfileBytes, writeAccess, hueSatProfile_, reallocated, failure) ||
-        !ensureBufferLocked(allocator, std::max<std::uint64_t>(24u, residualSampling.bytes),
+        !ensureBufferLocked(allocator, std::max({std::uint64_t(24), residualSampling.bytes, scratchBytes}),
                             readAccess, residualCandidates_, reallocated, failure)) {
         result.status = "GPU_COLOR_TRANSFORM_BUFFER_ALLOCATION_FAILED";
         result.failureReason = failure;
@@ -1115,13 +1133,14 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     result.phase9SourceRawConfidenceMapUsed = sourceClipConfidenceReady;
     result.phase9SourceRawConfidenceMapBytes = sourceClipConfidenceReady ? expectedClipBytes : 0u;
 
-    // Reuse retired cloud-map storage for the compact physical spatial sigma ratios.
+    // Existing std430 binding, no new descriptors or dispatch.
     float* cloudPacked = static_cast<float*>(cloudCorrectionMap_.mapped);
-    std::fill(cloudPacked, cloudPacked + static_cast<std::ptrdiff_t>(cloudMapRecordCount * 4u), 0.0f);
-    if (physicalShapeReady) {
-        for (std::size_t i=0; i<cloudMapRecordCount; ++i) {
-            const float ratio=request.physicalSpatialSigma[i];
-            cloudPacked[i*4u]=std::isfinite(ratio) && ratio>0 ? std::clamp(ratio,0.25f,4.f) : 1.f;
+    if(mapped) {
+        std::memcpy(cloudPacked,maps->tiles.data(),cloudMapBytes);
+    } else if(physicalShapeReady) {
+        for(std::size_t i=0;i<cloudMapRecordCount;i++){
+            float s=request.physicalSpatialSigma[i];
+            cloudPacked[4*i]=std::isfinite(s)&&s>0?s*s:1.f;
         }
     }
     vmaFlushAllocation(allocator, cloudCorrectionMap_.allocation, 0u, static_cast<VkDeviceSize>(cloudMapBytes));
@@ -1290,11 +1309,11 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     push.cfaEvidence1[3] = physicalChromaReady ? 1.f : 0.f;
     // Mode 3 does not use the residual sampling stride. Reuse it as an explicit
     // heteroscedastic-statistics bit; no push-constant ABI or buffer change.
-    push.residualStride = (noise.adaptiveSpatialNoise ? 1u : 0u) |
+    push.residualStride = (mapped?8u:0u) | (noise.adaptiveSpatialNoise ? 1u : 0u) |
                           (noise.protectCoherentDetail ? 2u : 0u) |
                           (request.baselinePhysicalLuma.adaptiveCoherentLuma ? 4u : 0u);
-    push.ccm[9] = physicalShapeReady ? float(request.physicalSpatialColumns) : 0.f;
-    push.ccm[10] = physicalShapeReady ? float(request.physicalSpatialRows) : 0.f;
+    push.ccm[9] = mapped ? float(maps->cols) : physicalShapeReady ? float(request.physicalSpatialColumns) : 0.f;
+    push.ccm[10] = mapped ? float(maps->rows) : physicalShapeReady ? float(request.physicalSpatialRows) : 0.f;
     push.ccm[0] = request.colorMatrix[0];
     push.ccm[1] = request.colorMatrix[1];
     push.ccm[2] = request.colorMatrix[2];
@@ -1304,6 +1323,22 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     push.ccm[6] = request.colorMatrix[6];
     push.ccm[7] = request.colorMatrix[7];
     push.ccm[8] = request.colorMatrix[8];
+    if(pyramid){
+        push.residualStride|=16u;
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+        ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        for(unsigned mode=14;mode<=20;mode++){
+            const unsigned side=4u<<(mode<=17?mode-14:20-mode);
+            push.mode=mode;
+            vkCmdPushConstants(commandBuffer_,pipelineLayout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+            vkCmdDispatch(commandBuffer_,(request.frameWidth/side+15)/16,
+                          (request.frameHeight/side+15)/16,1);
+            vkCmdPipelineBarrier(commandBuffer_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+        }
+        push.mode=3u;
+    }
     if(request.neutralDefaultRaw && sourceClipConfidenceReady) {
         push.mode=13u;
         vkCmdPushConstants(commandBuffer_,pipelineLayout_,VK_SHADER_STAGE_COMPUTE_BIT,0u,sizeof(push),&push);
@@ -1321,26 +1356,6 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     }
     vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
     vkCmdDispatch(commandBuffer_, (request.frameWidth + 15u) / 16u, (request.frameHeight + 15u) / 16u, 1u);
-    const float peakShape=physicalShapeReady?*std::max_element(request.physicalSpatialSigma,
-        request.physicalSpatialSigma+request.physicalSpatialColumns*request.physicalSpatialRows):1.f;
-    const int levels=request.physicalChromaValidationOnly?0:noise.residualLevels(request.frameWidth,request.frameHeight,peakShape);
-    if(levels){
-        // 4 words per reduced cell fit inside the retired 3-word full-resolution input.
-        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT;
-        ready.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT;
-        push.residualColumns=levels;
-        for(unsigned mode=14;mode<=18;mode++){
-            unsigned scale=mode==18?1:(mode==15||mode==16?4:2);
-            if(scale==4&&levels<2)continue;
-            vkCmdPipelineBarrier(commandBuffer_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
-            push.mode=mode;
-            vkCmdPushConstants(commandBuffer_,pipelineLayout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
-            vkCmdDispatch(commandBuffer_,(request.frameWidth+16*scale-1)/(16*scale),
-                (request.frameHeight+16*scale-1)/(16*scale),1);
-        }
-    }
     if (queryPool_ != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 1u);
     }
@@ -1481,7 +1496,10 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     double sums[44]{};
     double flatCount=0,textureCount=0;
     for (std::uint64_t group = 0; group < groupCount; ++group) {
-        const float* record = statistics + static_cast<std::size_t>(group) * 44u;
+        const float* record = statistics + static_cast<std::size_t>(group) * 56u;
+        for(int i=0;i<12;i++)
+            if(std::isfinite(record[44+i]))
+                result.sampledGains[i]+=std::clamp(double(record[44+i]),0.,1.)/groupCount;
         if(record[37]<.10f){ result.flatAuthority+=record[36]; flatCount++; }
         if(record[37]>.35f){ result.textureAuthority+=record[36]; textureCount++; }
         for (int i = 0; i < 44; ++i) {
@@ -1500,7 +1518,7 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     result.lumaMidAuthority=sums[25]*inversePixels;
     result.lumaStructure=sums[26]*inversePixels;
     const double invGroups=1./double(groupCount);
-    result.executedLevels=levels;
+    result.executedLevels=pyramid?3:0;
     result.directionalSupport=sums[32]*invGroups;
     result.crossScale=sums[33]*invGroups;
     result.hfDelta=sums[34]*invGroups;
@@ -1512,7 +1530,7 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     result.bandRg=sums[40]*invGroups;
     result.bandBg=sums[41]*invGroups;
     result.bandAffected=sums[42]*invGroups;
-    if(levels)result.bandRetention=sums[43]*invGroups;
+    if(pyramid)result.bandRetention=sums[43]*invGroups;
     result.detailReductionMs=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-reductionStart).count();
     result.lumaAffected=sums[27]*inversePixels;

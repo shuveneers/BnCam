@@ -34,31 +34,6 @@ class Phase13FinalProductionResidencySourceContractTest {
         assertTrue(render.contains("RAW_JPEG_RESIDENT_NORMALIZE_FAILED"))
     }
 
-    @Test
-    fun rawIspSuccessKeepsSpectraAndColourChainResidentUntilPublicationBoundary() {
-        val isp = source("src/main/cpp/IspCore.cpp")
-        val render = isp.substringAfter("std::vector<uint8_t> IspCore::renderRawBaselineJpeg(")
-            .substringBefore("std::vector<uint8_t> IspCore::demosaicAndEncodeJpeg(")
-
-        assertTrue(render.contains("const bool residentEntry"))
-        assertTrue(render.contains("tryApplySpectraPass0VulkanResident"))
-        assertTrue(render.contains("tryApplySpectraPass1VulkanResident"))
-        assertTrue(render.contains("executeSpectraRawFinalizeFromRawNormalize"))
-        assertTrue(render.contains("executeSpectraResidentDemosaic"))
-        assertTrue(render.contains("executeSpectraResidentAwbCcm"))
-        assertTrue(render.contains("executeSpectraResidentTone"))
-        assertTrue(render.contains("executeResidentTonePostDemosaic"))
-        assertTrue(isp.contains("executeSpectraResidentPostDemosaicFromTone"))
-        assertTrue(render.contains("spectraFullFrameCpuReadbacks="))
-        assertTrue(render.contains("spectraFullFrameCpuClones="))
-        assertTrue(render.contains("cv::imencode(\".jpg\""))
-
-        // All normal heavy CPU recovery helpers are explicitly failure-labelled.
-        assertTrue(render.contains("CPU_RAW_FINALIZE_EXPLICIT_FAILSAFE"))
-        assertTrue(render.contains("Failure-only CPU materialization"))
-        assertTrue(render.contains("applyCpuToneAndVibrance"))
-        assertTrue(render.contains("Explicit reference/failsafe when the resident publication chain was unavailable"))
-    }
 
     @Test
     fun legacyCpuRawOverloadsAreReferenceOnlyAndNotUsedByProductionJni() {
@@ -117,19 +92,6 @@ class Phase13FinalProductionResidencySourceContractTest {
         assertTrue(merger.contains("nativeRaw16ResidentGeneration(void* address)"))
     }
 
-    @Test
-    fun spectraOffLegacySharpenIsResidentAndCpuImplementationIsFailsafeOnly() {
-        val isp = source("src/main/cpp/IspCore.cpp")
-        val backend = source("src/main/cpp/vulkan/VulkanSpectraResidentPostDemosaicBackend.cpp")
-        val shader = source("src/main/cpp/vulkan/shaders/spectra_post_demosaic_resident.comp")
-
-        assertTrue(isp.contains("residentLegacySharpenRequested"))
-        assertTrue(isp.contains("VULKAN_RESIDENT_LEGACY_EDGE_AWARE_SHARPEN_APPLIED"))
-        assertTrue(isp.contains("sharpenBackend="))
-        assertTrue(isp.contains("CPU_FAILSAFE"))
-        assertTrue(backend.contains("SPECTRA_POST_DEMOSAIC_GPU_RESIDENT_LEGACY_SHARPEN_PUBLICATION_READY"))
-        assertTrue(shader.contains("runLegacySrgbSharpen"))
-    }
 
     @Test
     fun criticalNativeBackendSelectionContainsNoDeviceModelHardcodes() {

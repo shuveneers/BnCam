@@ -154,7 +154,7 @@ private fun oisModeLabel(mode: Int?): String = when (mode) {
     else -> "UNKNOWN($mode)"
 }
 
-private data class AnalysisWrapper(
+internal data class AnalysisWrapper(
     val frame: ZslFramePair,
     val sharpness: Double,
     val ev: Double,
@@ -164,7 +164,9 @@ private data class AnalysisWrapper(
     val highClippedFraction: Double,
     val source: String,
     val analysisTimeMs: Double
-)
+) {
+    val measured get() = source == "native_sampled_pixels" || source == "raw_bayer_tiles"
+}
 
 private data class CandidateScoreInfo(
     val log: String,
@@ -182,7 +184,8 @@ private data class CandidateScoreInfo(
     val freshEnoughForSelection: Boolean,
     val rejectedForStaleSelection: Boolean,
     val temporalBiasContribution: Double,
-    val overallScore: Double
+    val overallScore: Double,
+    val comparison: RawComparison? = null
 )
 
 internal data class HeuristicCandidate(
@@ -201,7 +204,12 @@ internal data class HeuristicCandidate(
     val metadataComplete: Boolean = false,
     val aeState: Int = -1,
     val awbState: Int = -1,
-    val focusState: Int = -1
+    val focusState: Int = -1,
+    val exposureProduct: Double = 0.0,
+    val measuredFocus: Double? = null,
+    val trackedRoi: Boolean = false,
+    val validPixels: Boolean = true,
+    val quality: RawAssessment? = null
 )
 
 internal data class CandidateSelectionScore(
@@ -215,7 +223,8 @@ internal data class CandidateSelectionScore(
     val focusScore: Double,
     val trackedSubjectEvidence: Boolean = false,
     val temporalBiasContribution: Double,
-    val overallScore: Double
+    val overallScore: Double,
+    val comparison: RawComparison? = null
 )
 
 internal data class FrameSelectionResult(
@@ -227,7 +236,8 @@ internal data class FrameSelectionResult(
     val degradedFallbackUsed: Boolean,
     val effectiveSelectionBias: String,
     val weights: SingleFrameSelectionWeights,
-    val anchorSelectionReason: String
+    val anchorSelectionReason: String,
+    val exposureReference: Double?
 )
 
 data class SingleRawProcessingFeedback(
@@ -287,6 +297,7 @@ internal object FrameSelectionEngine {
         candidates: List<HeuristicCandidate>,
         freshnessWindowMs: Double,
         isTele: Boolean = false,
+        rawShutter: Boolean = false,
         nearZslFocusSelectionEnabled: Boolean = true,
         focusCaptureContext: com.bncam.core.engine.FocusCaptureContext = com.bncam.core.engine.FocusCaptureContext(),
         settings: SingleFrameSelectionSettings =
@@ -324,6 +335,16 @@ internal object FrameSelectionEngine {
             reliableTrackedSubject = trackedSubjectMode
         )
 
+        // Compare different exposures to the freshest valid measurement. Pixel
+        // clipping is only comparable at the same exposure.
+        fun eligible(c: HeuristicCandidate) = c.metadataComplete && c.exposureProduct > 0 &&
+            (c.frame.generationId == currentGen || c.frame.generationId == -1) &&
+            abs(c.deltaMs) <= freshnessWindowMs
+        val rawEvidence = rawShutter && candidates.any { it.quality != null }
+        val reference = if (rawEvidence || candidates.size < 2) null else candidates.asSequence()
+            .filter(::eligible).minByOrNull { abs(it.deltaMs) }?.exposureProduct?.takeIf { product ->
+                candidates.any { eligible(it) && abs(kotlin.math.log2(it.exposureProduct/product)) > .02 }
+            }
         val scored = candidates.map { candidate ->
             val ageAbsMs = abs(candidate.deltaMs)
             val generationMatches =
@@ -334,9 +355,10 @@ internal object FrameSelectionEngine {
             val ae = aeScore(candidate.aeState)
             val awb = awbScore(candidate.awbState)
             val focusStateVal = focusScore(candidate.focusState)
-            val realFocusConfidence = candidate.frame.focusConfidence.toDouble()
+            val realFocusConfidence = if (rawShutter) candidate.measuredFocus ?: 0.0
+                else candidate.frame.focusConfidence.toDouble()
             val candidateFocusOwner = candidate.frame.requestProvenance?.snapshot?.focusOwner ?: "UNKNOWN"
-            val trackedSubjectEvidence = candidateFocusOwner.startsWith("TRACK_") &&
+            val trackedSubjectEvidence = if (rawShutter) candidate.trackedRoi else candidateFocusOwner.startsWith("TRACK_") &&
                 candidate.frame.focusEvaluated && candidate.frame.afRegion != null
             val focus = TrackedSubjectSelectionPolicy.focusScore(
                 afStateScore = focusStateVal,
@@ -345,12 +367,23 @@ internal object FrameSelectionEngine {
                 reliableTrackedSubject = trackedSubjectMode
             )
 
+            // The RAW comparison is relative to the closest fresh eligible frame.
+            // Only metadata scores are shared with the absolute YUV heuristic.
+            if (rawEvidence) return@map CandidateSelectionScore(
+                candidate, ageAbsMs, freshEnough, false, freshness, ae, awb, focus,
+                trackedSubjectEvidence, 0.0, 0.0
+            )
+            val photometry = if (reference == null) {
+                candidate.evScore * weights.exposure + candidate.clippingScore * weights.clipping
+            } else {
+                val errorEv = abs(kotlin.math.log2(candidate.exposureProduct/reference))
+                (weights.exposure + weights.clipping) * (1.0-errorEv).coerceIn(0.0,1.0)
+            }
             val overall = if (!generationMatches) 0.0 else (
                     freshness * weights.freshness +
                             candidate.sharpnessScore * weights.sharpness +
                             candidate.motionScore * weights.motion +
-                            candidate.evScore * weights.exposure +
-                            candidate.clippingScore * weights.clipping +
+                            photometry +
                             ae * weights.ae +
                             awb * weights.awb +
                             focus * weights.focus +
@@ -388,9 +421,12 @@ internal object FrameSelectionEngine {
         val selectionPool: List<CandidateSelectionScore> =
             if (degradedFallbackUsed) completeCurrentGeneration else freshComplete
 
+        if (rawEvidence && !degradedFallbackUsed) {
+            return RawQualityRanking.select(selectionPool, weights, settings, freshnessWindowMs, nearZslFocusSelectionEnabled)
+        }
         val mostRecentScore = selectionPool.minByOrNull { it.candidateAgeAbsMs }
         val sharpnessDominanceWinner = if (
-            nearZslFocusSelectionEnabled &&
+            !rawShutter && nearZslFocusSelectionEnabled &&
             !trackedSubjectMode &&
             !degradedFallbackUsed &&
             settings.effectiveBias != SingleFrameSelectionBias.RECENCY &&
@@ -413,6 +449,11 @@ internal object FrameSelectionEngine {
         val selectedCandidate = when {
             degradedFallbackUsed ->
                 selectionPool.minByOrNull { it.candidateAgeAbsMs }
+            rawShutter && settings.effectiveBias == SingleFrameSelectionBias.RECENCY -> mostRecentScore
+            rawShutter && mostRecentScore?.candidate?.validPixels != true -> mostRecentScore
+            rawShutter -> selectionPool.filter { it.candidate.validPixels }.maxWithOrNull(
+                compareBy<CandidateSelectionScore> { it.overallScore }.thenBy { -it.candidateAgeAbsMs }
+            )
             sharpnessDominanceWinner != null -> sharpnessDominanceWinner
             else -> selectionPool.maxWithOrNull(
                 compareBy<CandidateSelectionScore> { it.overallScore }
@@ -444,8 +485,8 @@ internal object FrameSelectionEngine {
         val selected = ranked.first { it.candidate === selectedCandidate.candidate }
 
         // Clear ZslCandidateAuditor logs and record current audit
-        ZslCandidateAuditor.clear()
-        ranked.forEach { score ->
+        if (!rawShutter) ZslCandidateAuditor.clear()
+        if (!rawShutter) ranked.forEach { score ->
             val cand = score.candidate
             val isSelected = cand === selectedCandidate.candidate
             val rejectReason = when {
@@ -477,7 +518,8 @@ internal object FrameSelectionEngine {
             degradedFallbackUsed = degradedFallbackUsed,
             effectiveSelectionBias = settings.effectiveBiasLabel,
             weights = weights,
-            anchorSelectionReason = selectionReason
+            anchorSelectionReason = selectionReason,
+            exposureReference = reference
         )
     }
 }
@@ -541,6 +583,9 @@ class SingleFrameRunner(
         focusCaptureContext: com.bncam.core.engine.FocusCaptureContext = com.bncam.core.engine.FocusCaptureContext(),
         portraitCaptureContext: com.bncam.core.capture.PortraitCaptureContext = com.bncam.core.capture.PortraitCaptureContext(),
         reservedAnchor: com.bncam.core.buffer.FrameLease? = null,
+        rawDecision: RawShutterDecision? = null,
+        manualAuthority: Boolean = false,
+        physicalShutterNs: Long = userShutterTimestampNs,
         captureTriggerId: Long? = null
     ): com.bncam.core.output.CaptureSubmissionResult = withContext(Dispatchers.IO) {
         require(userShutterTimestampNs > 0L) {
@@ -563,21 +608,26 @@ class SingleFrameRunner(
         performanceTracker.setMetric("portraitMaskAvailableAtShutter", portraitCaptureContext.available)
         performanceTracker.setMetric("portraitMaskStatus", portraitCaptureContext.status)
         val captureDispatchLatencyMs =
-            ((android.os.SystemClock.elapsedRealtimeNanos() - shutterTimestampNs).coerceAtLeast(0L) / 1_000_000.0)
+            ((android.os.SystemClock.elapsedRealtimeNanos() - physicalShutterNs).coerceAtLeast(0L) / 1_000_000.0)
         val expectedCollectionGeneration = ringBuffer.currentGeneration()
+        val collectedLeases = mutableListOf<com.bncam.core.buffer.FrameLease>()
+        try {
+        if (activeZslFormat != ImageFormat.YUV_420_888) {
+            check(reservedAnchor != null && reservedAnchor.pair.generationId == recipe.pipelineGenerationId &&
+                !reservedAnchor.pair.disposalRequested) { "RAW capture requires current shutter authority" }
+        }
         val candidateCollectionResult = ShutterCandidateCollector(ringBuffer).collect(
             shutterTimestampNs = shutterTimestampNs,
             shutterTimestampDomain = shutterTimestampDomain,
             expectedGeneration = expectedCollectionGeneration,
             expectedFormat = activeZslFormat,
             requestedInitialCandidateCount = requestedBaseCandidateCount,
-            reservedAnchor = reservedAnchor
+            reservedAnchor = reservedAnchor, leases = collectedLeases
         )
-        // Candidate references remain ring-owned. The selected frame gets an explicit FrameLease
-        // below; Single YUV transfers that exact lease to CaptureProcessingQueue because the native
-        // renderer consumes its HardwareBuffer after execute() has returned Submitted.
+        // The manager owns the reserved pin. Other collector pins belong to collectedLeases.
+        // Transfer one pin to the worker before closing the capture-side scope.
         val settingsRepo = SettingsRepository(context)
-        val nearZslFocusSelectionEnabled = true
+        val nearZslFocusSelectionEnabled = recipe.executionSettings.selection.focusSelection
         val capturedSettings = recipe.executionSettings
         val activeBufferFormatLabel = formatLabel(activeZslFormat)
 
@@ -595,8 +645,8 @@ class SingleFrameRunner(
             else -> "UNRECOGNIZED($cameraTimestampSource)"
         }
         val sensorTimestampComparableToElapsedRealtime =
-            cameraTimestampSource ==
-                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+            reservedAnchor?.pair?.sensorTimestampComparableToElapsedRealtime
+                ?: (cameraTimestampSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
         val shutterTimestampComparableToSensorTimestamp =
             shutterTimestampDomain == "SENSOR_TIMESTAMP" ||
                     (shutterTimestampDomain.startsWith("ELAPSED_REALTIME") &&
@@ -1007,7 +1057,7 @@ class SingleFrameRunner(
             throw IllegalStateException("Single-frame capture has no complete warm-buffer frame.")
         }
 
-        // We gaan verder met alle candidate frames voor de scoring engine!
+        // All frames below are pinned until analysis and any ownership handoff complete.
         val takenFrames = candidateFrames.toMutableList()
         var takenFramesClosed = false
         var takenHardwareReleased = false
@@ -1043,6 +1093,7 @@ class SingleFrameRunner(
             finalCandidates: List<ZslFramePair>,
             terminalStage: String
         ) {
+            if (!enableShotLogger && rawDecision != null) return
             val takenKeys = takenFrames.map(::timingKey).toSet()
             val finalKeys = finalCandidates.map(::timingKey).toSet()
             fun timingSnapshot(frame: ZslFramePair): ZslFrameTimingSnapshot {
@@ -1118,8 +1169,8 @@ class SingleFrameRunner(
                 )
                 val collected = key in takenKeys
                 val keptForScoring = key in finalKeys
-                val rawShutterDifferenceMs =
-                    (frame.sensorTimestampNs - shutterTimestampNs) / 1_000_000.0
+                val rawShutterDifferenceMs = if (shutterTimestampComparableToSensorTimestamp)
+                    (frame.sensorTimestampNs - shutterTimestampNs) / 1_000_000.0 else null
                 val shutterDeltaMs =
                     if (shutterTimestampComparableToSensorTimestamp) {
                         formatTimingMs(rawShutterDifferenceMs)
@@ -1236,7 +1287,8 @@ class SingleFrameRunner(
                 }
                 fullyPreShutter
             } else {
-                val insidePostShutterContract = ts >= (shutterTimestampNs - 50_000_000L)
+                val insidePostShutterContract = if (shutterTimestampDomain == "SENSOR_TIMESTAMP")
+                    ts == shutterTimestampNs else frame.controlRequestEpoch == currentSubmittedControlRequestEpochAtShutter
                 if (!insidePostShutterContract) {
                     recordPruneReason(frame, "POST_SHUTTER_CONTRACT_OLDER_THAN_50MS")
                 }
@@ -1274,28 +1326,6 @@ class SingleFrameRunner(
             }
         }
 
-        if (availableFrames.isEmpty() && !requirePostShutter) {
-            val collectedTimestamps = takenFrames.map { it.timestamp }.toSet()
-            val extraWarmFrames = ringBuffer.queryCandidates(userShutterTimestampNs = userShutterTimestampNs, maxCount = ringBuffer.currentCapacity())
-            val additionalValid = mutableListOf<ZslFramePair>()
-            for (frame in extraWarmFrames) {
-                if (frame.timestamp in collectedTimestamps) {
-                    continue
-                }
-                val ts = frame.metadata?.get(CaptureResult.SENSOR_TIMESTAMP) ?: frame.timestamp
-                if (ts > 0L && isFullyPreShutter(frame)) {
-                    if (!ImageUtils.isOisStabilized(frame.metadata)) {
-                        Log.i(tag, "Search-back frame timestamp=$ts retained with moving-lens score penalty.")
-                    }
-                    additionalValid.add(frame)
-                    takenFrames.add(frame)
-                } else {
-                    recordPruneReason(frame, "WARM_BUFFER_SEARCH_BACK_REJECTED")
-                }
-            }
-            availableFrames = additionalValid
-        }
-
         if (availableFrames.isEmpty()) {
             emitCandidateTimingTelemetry(
                 finalCandidates = emptyList(),
@@ -1324,17 +1354,15 @@ class SingleFrameRunner(
             } else true
         }
 
-        if (ignoreStale && prunedList.isNotEmpty()) {
-            val currentTimeNs = android.os.SystemClock.elapsedRealtimeNanos()
+        if (ignoreStale && !requirePostShutter && prunedList.isNotEmpty()) {
             val preStaleSize = prunedList.size
             prunedList = prunedList.filter { f ->
-                val ts = f.metadata?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
                 val retainedByCurrentStalePredicate =
-                    ((currentTimeNs - ts) / 1_000_000.0) < 2000.0
+                    com.bncam.core.buffer.NearZslEligibilityPolicy.notStale(f, userShutterTimestampNs)
                 if (!retainedByCurrentStalePredicate) {
                     recordPruneReason(
                         f,
-                        "CURRENT_STALE_PREDICATE_ELAPSED_MINUS_SENSOR_GTE_2000MS"
+                        "STALE_EXPOSURE_END_OR_PAIR_COMPLETION_GTE_2000MS"
                     )
                 }
                 retainedByCurrentStalePredicate
@@ -1369,29 +1397,12 @@ class SingleFrameRunner(
             throw IllegalStateException("No frame remains after the active single-frame selection policy.")
         }
 
-        fun nativeSampleDomain(metadata: TotalCaptureResult?): Pair<Int, IntArray> {
-            if (activeZslFormat == ImageFormat.YUV_420_888) return 255 to intArrayOf(0, 0, 0, 0)
-            val dynamicWhite = metadata?.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
-            val staticWhite = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
-            val payloadWhite = (dynamicWhite ?: staticWhite)
-                ?.takeIf { it > 0 }
-                ?.coerceIn(1, 65535)
-                ?: throw IllegalStateException(
-                    "UNSAFE_TO_PROCESS:WHITE_LEVEL_METADATA_UNAVAILABLE:CANDIDATE_ANALYSIS"
-                )
-            val dynamicBlack = metadata?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.takeIf { it.size >= 4 }
-            val staticBlack = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-            val payloadBlack = FloatArray(4) { index ->
-                dynamicBlack?.get(index) ?: staticBlack?.getOffsetForIndex(index and 1, index shr 1)?.toFloat() ?: 0f
-            }
-            if (activeZslFormat != ImageFormat.RAW10) {
-                return payloadWhite to IntArray(4) { payloadBlack[it].toInt().coerceIn(0, payloadWhite - 1) }
-            }
-            val nativeWhite = 1023
-            val explicitPayloadToNativeScale = nativeWhite.toFloat() / payloadWhite.toFloat()
-            return nativeWhite to IntArray(4) {
-                (payloadBlack[it] * explicitPayloadToNativeScale).toInt().coerceIn(0, nativeWhite - 1)
-            }
+        fun nativeSampleDomain(frame: ZslFramePair): RawFrameDomain? {
+            val white = frame.sensorMetadataSnapshot?.effectiveWhiteLevelField
+            if (white?.isValid != true || (white.value ?: 0) !in 1..65535) throw IllegalStateException(
+                "UNSAFE_TO_PROCESS:WHITE_LEVEL_METADATA_UNAVAILABLE:CANDIDATE_ANALYSIS"
+            )
+            return RawFrameDomain.from(frame, quality = true)
         }
 
         fun clockSafeCandidateDeltaMs(frame: ZslFramePair, sensorTimestampNs: Long): Double {
@@ -1409,11 +1420,12 @@ class SingleFrameRunner(
             return 0.0
         }
 
-        // DELTA 0220: the three Near-ZSL candidates are independent, already-complete
-        // HardwareBuffers. Analyze them concurrently instead of paying three serial CPU-read
-        // sampling passes after shutter. awaitAll() preserves prunedList order, so scoring,
-        // freshness, selection weights and tie-breaking remain byte-for-byte policy-equivalent.
-        val analyzedCandidates = coroutineScope {
+        // A warm RAW decision includes the measured winner. Never re-lock its pixels or
+        // re-rank the singleton. Exact and cold routes have no alternative candidate.
+        val analyzedCandidates = rawDecision?.let {
+            check(it.analysis.frame === prunedList.single() && it.result.selected.candidate.timestampNs == it.analysis.frame.timestamp)
+            listOf(it.analysis)
+        } ?: coroutineScope {
             prunedList.map { candidateFrame: ZslFramePair ->
                 async(Dispatchers.Default) {
                     val metadata = candidateFrame.metadata
@@ -1439,14 +1451,21 @@ class SingleFrameRunner(
                     val sharpnessProxy = 0.50
                     val alignabilityProxy = (0.35 + (syncProxy * 0.65)).coerceIn(0.0, 1.0)
                     val buffer = candidateFrame.hardwareBuffer
-                    val domain = nativeSampleDomain(metadata)
-                    val pixelMetrics = if (buffer != null) {
-                        ImageUtils.analyzeFrameCandidateSafe(
-                            buffer, activeZslFormat, domain.first, domain.second
-                        )
+                    val pixelMetrics = if (activeZslFormat == ImageFormat.YUV_420_888 && buffer == null) {
+                        com.bncam.core.engine.FrameCandidatePixelMetrics(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "hardware_buffer_missing")
+                    } else if (activeZslFormat == ImageFormat.YUV_420_888 && buffer != null) {
+                        ImageUtils.analyzeFrameCandidateSafe(buffer, activeZslFormat, 255, intArrayOf(0,0,0,0))
                     } else {
-                        com.bncam.core.engine.FrameCandidatePixelMetrics(
-                            false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "hardware_buffer_missing"
+                        // Cold/exact shots have no choice of anchor. Only measure if the
+                        // plane and metadata are available under the existing ownership.
+                        val domain = nativeSampleDomain(candidateFrame)
+                        val measurement = if (domain == null) null else try {
+                            candidateFrame.qualityEvidence.read(domain) { domain.sample(candidateFrame) }.first.pixels
+                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                            throw cancel
+                        } catch (_: RuntimeException) { null }
+                        measurement ?: com.bncam.core.engine.FrameCandidatePixelMetrics(
+                            false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "sampling_domain_unavailable"
                         )
                     }
 
@@ -1471,7 +1490,7 @@ class SingleFrameRunner(
         }
 
         // Apply dynamic heuristic selection logic:
-        val evaluated = analyzedCandidates.mapIndexed { index, analysis: AnalysisWrapper ->
+        val evaluated = rawDecision?.let { listOf(it.result.selected.candidate) } ?: analyzedCandidates.mapIndexed { index, analysis: AnalysisWrapper ->
             val frame = analysis.frame
             val metadata = frame.metadata
             val tsNs = metadata?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
@@ -1519,14 +1538,16 @@ class SingleFrameRunner(
                 metadataComplete = metadataComplete,
                 aeState = aeState,
                 awbState = awbState,
-                focusState = focusState
+                focusState = focusState,
+                exposureProduct = (frame.sensorMetadataSnapshot?.exposureTimeNs ?: expTimeNs).toDouble() *
+                    (frame.sensorMetadataSnapshot?.sensitivityIso ?: iso)
             )
         }
 
         val selectionFreshnessWindowMs =
             ShutterCandidateFreshnessPolicy.GENUINE_NEAR_ZSL_WINDOW_MS
         val isTele = activeLens.name.contains("tele", ignoreCase = true) || activeLens.name.contains("3.4x", ignoreCase = true)
-        val selectionResult = FrameSelectionEngine.selectBestCandidate(
+        val selectionResult = rawDecision?.result ?: FrameSelectionEngine.selectBestCandidate(
             candidates = evaluated,
             freshnessWindowMs = selectionFreshnessWindowMs,
             isTele = isTele,
@@ -1535,9 +1556,20 @@ class SingleFrameRunner(
             settings = selectionSettings
         )
         val winningCandidate = selectionResult.selected.candidate
+        val evaluatedCount = rawDecision?.result?.freshCandidateCount ?: analyzedCandidates.size
+        val validPixelCount = rawDecision?.metrics?.get("rawQualityEvidenceAvailableCount")
+            ?: analyzedCandidates.count { it.measured }
+        val executedSelection = when {
+            requirePostShutter || manualAuthority -> "exact_request"
+            rawDecision != null -> rawDecision.result.effectiveSelectionBias
+            reservedAnchor != null -> "admission_fallback"
+            else -> selectionResult.effectiveSelectionBias
+        }
 
         val anchorFrame = winningCandidate.frame
-        anchorLease = ringBuffer.leaseFrame(anchorFrame)
+        check(anchorFrame.generationId == ringBuffer.currentGeneration() && !anchorFrame.disposalRequested)
+        anchorLease = reservedAnchor?.takeIf { it.pair === anchorFrame }?.transfer()
+            ?: collectedLeases.firstOrNull { it.pair === anchorFrame }?.transfer()
             ?: throw IllegalStateException(
                 "Selected Near-ZSL frame could not be leased before render: " +
                     "generation=${anchorFrame.generationId} timestamp=${anchorFrame.timestamp}"
@@ -1546,9 +1578,9 @@ class SingleFrameRunner(
         performanceTracker.setMetric("selectedFrameCount", 1)
         performanceTracker.recordDuration("frame_selection", frameSelectTimeMs)
         val selectedSensorStartNs = anchorFrame.metadata?.get(CaptureResult.SENSOR_TIMESTAMP) ?: anchorFrame.timestamp
-        val selectedExposureTimeNs = anchorFrame.metadata?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: anchorFrame.exposureTimeNs
-        val selectedRollingShutterSkewNs = anchorFrame.metadata?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
-        val selectedFullExposureEndNs = selectedSensorStartNs + selectedExposureTimeNs + selectedRollingShutterSkewNs
+        val selectedExposureTimeNs = anchorFrame.sensorMetadataSnapshot?.exposureTimeNs ?: anchorFrame.exposureTimeNs
+        val selectedFullExposureEndNs = com.bncam.core.buffer.NearZslEligibilityPolicy.calculateFullExposureEndNs(anchorFrame)
+        val selectedRollingShutterSkewNs = selectedFullExposureEndNs - selectedSensorStartNs - selectedExposureTimeNs
         val selectionReferenceTimestampNs = userShutterTimestampNs
         val selectedStartDeltaToUserShutterMs = if (sensorTimestampComparableToElapsedRealtime) {
             (selectedSensorStartNs - userShutterTimestampNs) / 1_000_000.0
@@ -1823,9 +1855,13 @@ class SingleFrameRunner(
                 val scoreComponentsUsed = buildList {
                     add(if (metadataTimestampNs > 0L) "freshness_${weights.freshness}_sensor_timestamp" else if (frame.timestamp > 0L) "freshness_${weights.freshness}_frame_timestamp" else "freshness_unavailable")
                     add("motion_${weights.motion}_${scoredCandidate.motionScoreDetails}")
-                    add("exposure_${weights.exposure}_pixel_mean_and_clipping")
+                    if (selectionResult.exposureReference != null) {
+                        add("exposure_${weights.exposure+weights.clipping}_reference_${selectionResult.exposureReference}")
+                    } else {
+                        add("exposure_${weights.exposure}_pixel_mean_and_clipping")
+                        add("clipping_${weights.clipping}_sampled_pixels")
+                    }
                     add("sharpness_${weights.sharpness}_sampled_pixels")
-                    add("clipping_${weights.clipping}_sampled_pixels")
                     add("alignability_${weights.alignability}_proxy")
                     if (candidateAeState >= 0) add("ae_${weights.ae}_state") else add("ae_${weights.ae}_unavailable")
                     if (candidateAwbState >= 0) add("awb_${weights.awb}_state") else add("awb_${weights.awb}_unavailable")
@@ -1864,7 +1900,11 @@ class SingleFrameRunner(
                     index = index,
                     timestampNs = timestampNs,
                     deltaToShutterMs = scoredData.third.delta,
-                    shutterRelation = if (timestampNs <= 0L) "UNKNOWN_TIMESTAMP" else if (timestampNs < shutterTimestampNs) "PRE_SHUTTER" else "POST_SHUTTER",
+                    shutterRelation = when {
+                        requirePostShutter -> "EXACT_STILL"
+                        !shutterTimestampComparableToSensorTimestamp -> "PRE_SHUTTER_PAIR_COMPLETION_PROXY"
+                        else -> "PRE_SHUTTER"
+                    },
                     exposureTimeNs = exposureTimeNs,
                     iso = frameIso,
                     format = activeBufferFormatLabel,
@@ -1891,7 +1931,7 @@ class SingleFrameRunner(
                     decisionReason = if (isSelected) selectionResult.anchorSelectionReason else if (rejectedForStaleSelection) "stale_while_fresh_candidate_available" else "lower_weighted_score",
                     analysisSource = scoredData.third.analysisSource,
                     candidateTimestampNs = timestampNs,
-                    candidateDeltaMs = if (timestampNs > 0L) (timestampNs - shutterTimestampNs) / 1_000_000.0 else 0.0,
+                    candidateDeltaMs = clockSafeCandidateDeltaMs(frame, timestampNs),
                     candidateIso = frameIso,
                     candidateExposureNs = exposureTimeNs,
                     candidateAeState = candidateAeState,
@@ -1962,37 +2002,13 @@ class SingleFrameRunner(
             shotLogger.recordFrameAnalysisEntries(frameDebugEntries)
         }
 
-        // SPECTRA observes one real compatible warm-buffer support frame even in
-        // single-frame mode. It is aligned and measured natively but never fused into
-        // the single-frame output. This replaces the invalid render-to-render observer.
-        val spectraObserverFrame: ZslFramePair? = if (
-            isRawFrameSource && renderQualityConfig.finalCalibration?.noiseSnapshot?.isSpectraActive() == true
-        ) {
-            val anchorExposure = captureMetadata?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-            val anchorIso = captureMetadata?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            scoredCandidates.asSequence()
-                .map { it.first }
-                .filter { candidate ->
-                    if (candidate === anchorFrame || candidate.hardwareBuffer == null) return@filter false
-                    if (candidate.generationId != anchorFrame.generationId ||
-                        candidate.controlRequestEpoch != anchorFrame.controlRequestEpoch) return@filter false
-                    val metadata = candidate.metadata ?: return@filter false
-                    val exposure = metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return@filter false
-                    val iso = metadata.get(CaptureResult.SENSOR_SENSITIVITY) ?: return@filter false
-                    val exposureCompatible = anchorExposure > 0L &&
-                        abs(exposure.toDouble() / anchorExposure.toDouble() - 1.0) <= 0.08
-                    val isoCompatible = anchorIso > 0 &&
-                        abs(iso.toDouble() / anchorIso.toDouble() - 1.0) <= 0.08
-                    val temporallyClose = abs(candidate.timestamp - anchorFrame.timestamp) <= 500_000_000L
-                    exposureCompatible && isoCompatible && temporallyClose
-                }
-                .minByOrNull { candidate -> abs(candidate.timestamp - anchorFrame.timestamp) }
-        } else {
-            null
+        collectedLeases.forEach { it.release() }
+        val selectionLogger = shotLogger.takeIf { enableShotLogger }
+        if (isRawFrameSource) {
+            recordRawSelection(rawDecision, anchorFrame, physicalShutterNs, requirePostShutter || manualAuthority,
+                selection, performanceTracker, selectionLogger)
         }
-        performanceTracker.setMetric("spectraObserverFrameAvailable", spectraObserverFrame != null)
 
-        // Release all unselected candidate leases.
         val selectedControlRequestEpochSnapshot = anchorFrame.controlRequestEpoch
         val selectedRequestProvenanceSnapshot = anchorFrame.requestProvenance
         @Suppress("NAME_SHADOWING")
@@ -2042,31 +2058,37 @@ class SingleFrameRunner(
                         check(geometry.accepts(anchorBuffer.width, anchorBuffer.height, activeZslFormat,
                             anchorFrame.generationId, anchorFrame.timestamp)) { "Stale RAW capture geometry" }
                     }
-                    SingleRaw16FrameBuilder.build(
-                        lensId = activeLens.id,
-                        buffer = anchorBuffer,
-                        geometry = anchorFrame.rawGeometry,
-                        observerBuffer = spectraObserverFrame?.hardwareBuffer,
-                        sourceFormat = activeZslFormat,
-                        width = frameWidth,
-                        height = frameHeight,
-                        characteristics = rawAuthorityCharacteristics,
-                        captureResult = rawAuthorityCaptureResult,
-                        qualityConfig = renderQualityConfig,
-                        orientationDegrees = finalJpegRotation,
-                        demosaicAfHints = demosaicAfHints,
-                        phoneAssistanceSensorsEnabled = phoneAssistanceSensorsEnabled,
-                        colorSensorReading = colorSensorReading,
-                        colorSensorContributionWeight = colorSensorContributionWeight
-                    )
+                    check(!anchorFrame.disposalRequested && anchorFrame.generationId == ringBuffer.currentGeneration())
+                    SpectraObserver.withObserver(ringBuffer, anchorFrame,
+                        requested = renderQualityConfig.profileNoiseTuning?.spectraEnabled == true,
+                        enabled = !requirePostShutter && renderQualityConfig.finalCalibration?.spectraProcessingEnabled == true,
+                        performanceTracker, shotLogger.takeIf { enableShotLogger }
+                    ) { observer, consumed ->
+                        SingleRaw16FrameBuilder.build(
+                            lensId = activeLens.id,
+                            buffer = anchorBuffer,
+                            geometry = anchorFrame.rawGeometry,
+                            observerBuffer = observer?.hardwareBuffer,
+                            observerConsumed = consumed,
+                            sourceFormat = activeZslFormat,
+                            width = frameWidth,
+                            height = frameHeight,
+                            characteristics = rawAuthorityCharacteristics,
+                            captureResult = rawAuthorityCaptureResult,
+                            qualityConfig = renderQualityConfig,
+                            orientationDegrees = finalJpegRotation,
+                            demosaicAfHints = demosaicAfHints,
+                            phoneAssistanceSensorsEnabled = phoneAssistanceSensorsEnabled,
+                            colorSensorReading = colorSensorReading,
+                            colorSensorContributionWeight = colorSensorContributionWeight
+                        )
+                    }.also { acquiredRawInputForCleanup = it }
                 }
             } catch (failure: Throwable) {
                 rawWorkReservation?.fail(
                     "raw16_materialization_failed:${failure.javaClass.simpleName}"
                 )
                 throw failure
-            } finally {
-                // Native RAW16 materialization finished. Leases remain managed by outer finally.
             }
         } else {
             null
@@ -2077,6 +2099,17 @@ class SingleFrameRunner(
             0.0
         }
         acquiredRawInputForCleanup = acquiredRawInput
+        val rawDiagnostics = com.bncam.core.isp.raw.RawShotDiagnostics(attemptId,selectedFrameGeneration.toString(),
+            anchorFrame.sensorMetadataSnapshot?.sensorIdentity?.cameraDeviceId ?: activeLens.id,selectedFrameTimestampNs,
+            shotLogger.takeIf { enableShotLogger })
+        acquiredRawInput?.let { input ->
+            val jpeg = plan.outputPolicy.producesJpeg
+            val dng = plan.outputPolicy.producesRaw
+            val purpose = if (jpeg && dng) "JPEG_AND_DNG" else if (jpeg) "JPEG" else "DNG"
+            val record = rawDiagnostics.bind(input,purpose,1,1,listOf(selectedFrameTimestampNs),frameWidth,frameHeight)
+            rawDiagnostics.outputs(record.takeIf { jpeg },record.takeIf { dng })
+        }
+        acquiredRawInput?.let { SpectraObserver.recordNative(it, performanceTracker, shotLogger.takeIf { enableShotLogger }) }
         if (qualificationScene != null && acquiredRawInput != null) {
             val evidenceStartNs = android.os.SystemClock.elapsedRealtimeNanos()
             performanceTracker.setMetric("qualification.raw", com.bncam.core.debug.QualificationEvidence.raw(
@@ -2141,6 +2174,23 @@ class SingleFrameRunner(
             anchorFrame
         }
 
+        // Post-publication diagnostic only. Never feed an eventual RAW16
+        // count back into the candidate selection that preceded publication.
+        fun recordHighlightComparison(dng: Map<String,String>, isp: Map<String,String>) {
+            if (enableShotLogger && rawDecision != null && rawDecision.analysis.frame === anchorFrame &&
+                acquiredRawInput?.captureResult?.get(CaptureResult.SENSOR_TIMESTAMP) == rawDecision.selectedDomain.timestamp) {
+                val ref = highlightReference(rawDecision.selectedDomain, dng, isp)
+                val evidence = winningCandidate.quality?.raw
+                shotLogger.recordPipelineEvent("RAW Highlights", "rawHighlightReferenceAvailable", (ref != null).toString())
+                if (ref != null && evidence?.distributed == true) {
+                    shotLogger.recordPipelineEvent("RAW Highlights", "rawHighlightReferenceSource", ref.first)
+                    shotLogger.recordPipelineEvent("RAW Highlights", "rawHighlightFullFrameSaturationFraction", ref.second.toString())
+                    shotLogger.recordPipelineEvent("RAW Highlights", "rawHighlightAbsoluteEstimationError",
+                        kotlin.math.abs(evidence[26] - ref.second).toString())
+                }
+            }
+        }
+
         if (plan.outputPolicy == OutputPolicy.RAW_ONLY) {
             require(
                 plan.route == CaptureRoute.SingleRaw10RawOnly ||
@@ -2149,6 +2199,7 @@ class SingleFrameRunner(
             val baseFilename = "$photoPrefix${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}"
             val rawInput = acquiredRawInput
                 ?: throw IllegalStateException("Single RAW16 unpack failed; RAW-only output was not created.")
+            if (enableShotLogger) recordHighlightComparison(parseNativeStats(rawInput.dngMergeStats), emptyMap())
             performanceTracker.mark("raw_unpack_time")
             val dngUri = preInsertImageToMediaStore("$baseFilename.dng", saveLocation, "image/x-adobe-dng")
                 ?: run {
@@ -2287,10 +2338,10 @@ class SingleFrameRunner(
                         requested = recipe.frameSelectionMethod.requestedId,
                         supported = recipe.frameSelectionMethod.supported.toString(),
                         resolved = recipe.frameSelectionMethod.resolvedId,
-                        executed = "balanced",
+                        executed = executedSelection,
                         result = "selected_timestamp_$selectedFrameTimestampNs",
                         fallback = false,
-                        reason = "single_frame_weighted_candidate_selection"
+                        reason = rawDecision?.result?.anchorSelectionReason ?: executedSelection
                     )
                     captureTrace.decision(
                         section = com.bncam.core.tracing.CaptureTraceSection.ALIGNMENT,
@@ -2451,7 +2502,8 @@ class SingleFrameRunner(
                     ultraHdrGainmapArtifact = jpegResult?.ultraHdrGainmap
 
                     dngMergeStats = singleRawFrame?.dngMergeStats ?: ImageUtils.lastDngMergeStats()
-                    masterIspStats = ImageUtils.lastMasterIspStats()
+                    masterIspStats = if (jpegResult != null) ImageUtils.lastMasterIspStats() else "render_unavailable"
+                    rawInput?.let { rawDiagnostics.rendered(it, masterIspStats) }
                     parseNativeStats(dngMergeStats).forEach { (key, value) ->
                         performanceTracker.setMetric("nativeRawInput.$key", value)
                     }
@@ -2558,7 +2610,7 @@ class SingleFrameRunner(
                         )
                         Log.i(tag, "Single RAW16 profile render succeeded. JPEG received (${renderedJpegBytes.size} bytes).")
 
-                        val rejectedReasons = ZslCandidateAuditor.getLogs()
+                        val rejectedReasons = if (rawDecision != null) emptyMap() else ZslCandidateAuditor.getLogs()
                             .associate { it.timestampNs to it.rejectReason }
 
                         val colorAuditSummary = colorAudit.diagnostics.joinToString("; ")
@@ -2643,7 +2695,7 @@ class SingleFrameRunner(
                         Log.i(tag, "Native C++ YUV processing (native rotation) succeeded. JPEG received (${jpegResult.size} bytes).")
                         finalJpegBytes = jpegResult
 
-                        val rejectedReasons = ZslCandidateAuditor.getLogs()
+                        val rejectedReasons = if (rawDecision != null) emptyMap() else ZslCandidateAuditor.getLogs()
                             .associate { it.timestampNs to it.rejectReason }
                         val jpegChannelStats = "JPEG Size: ${jpegResult.size} bytes"
 
@@ -3510,7 +3562,7 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "completedPairCountTotal", completedPairCountTotalVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "ringRetainedCountAtShutter", ringRetainedCountVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesEligible", initialAvailableCount.toString())
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesScored", scoredCandidates.size.toString())
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesScored", evaluatedCount.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesRejectedStale", framesRejectedStaleVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesDroppedByImageReaderMeasured", "false")
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesDroppedByImageReader", "unknown")
@@ -3539,15 +3591,17 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("Shutter Candidate Freshness", "anchorSelectionReason", selectionResult.anchorSelectionReason)
                 shotLogger.recordPipelineEvent("Frame Selection Quality", "effectiveSelectionBias", selectionResult.effectiveSelectionBias)
                 val selectedPixelAnalysis = analyzedCandidates.first { it.frame === anchorFrame }
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "pixelMetricsValid", (selectedPixelAnalysis.source == "native_sampled_pixels").toString())
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "pixelCandidateCount", analyzedCandidates.count { it.source == "native_sampled_pixels" }.toString())
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedSharpnessScore", String.format(Locale.US, "%.5f", winningCandidate.sharpnessScore))
+                fun pixelScore(value: Double) = if (selectedPixelAnalysis.measured)
+                    String.format(Locale.US, "%.5f", value) else "unavailable"
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "pixelMetricsValid", (selectedPixelAnalysis.measured).toString())
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "pixelCandidateCount", validPixelCount.toString())
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedSharpnessScore", pixelScore(winningCandidate.sharpnessScore))
                 shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedMotionScore", String.format(Locale.US, "%.5f", winningCandidate.motionScore))
                 shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedMotionModel", winningCandidate.motionScoreDetails)
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedClippingScore", String.format(Locale.US, "%.5f", winningCandidate.clippingScore))
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedLowClippedPct", String.format(Locale.US, "%.5f", selectedPixelAnalysis.lowClippedFraction * 100.0))
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedHighClippedPct", String.format(Locale.US, "%.5f", selectedPixelAnalysis.highClippedFraction * 100.0))
-                shotLogger.recordPipelineEvent("Frame Selection Quality", "analysisTimeMsTotal", String.format(Locale.US, "%.3f", analyzedCandidates.sumOf { it.analysisTimeMs }))
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedClippingScore", pixelScore(winningCandidate.clippingScore))
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedLowClippedPct", pixelScore(selectedPixelAnalysis.lowClippedFraction * 100.0))
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "selectedHighClippedPct", pixelScore(selectedPixelAnalysis.highClippedFraction * 100.0))
+                shotLogger.recordPipelineEvent("Frame Selection Quality", "analysisTimeMsTotal", String.format(Locale.US, "%.3f", rawDecision?.metrics?.get("rawCandidateSampleTimeSumMs") ?: analyzedCandidates.sumOf { it.analysisTimeMs }))
                 shotLogger.recordPipelineEvent("Frame Selection Quality", "scoreSource", selectedPixelAnalysis.source)
 
                 shotLogger.recordPipelineEvent("Thumbnail / URI Lifecycle", "thumbnailUriReturnedAfterSave", "false")
@@ -3559,7 +3613,7 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("Thumbnail / URI Lifecycle", "captureExecuteReturnedAfterRenderMs", totalProcessingTimeMs.toString())
                 shotLogger.recordPipelineEvent("Thumbnail / URI Lifecycle", "detachedIspLaunchUsed", isRawFrameSource.toString())
 
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "Candidate Frames Analyzed", scoredCandidates.size.toString())
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "Candidate Frames Analyzed", evaluatedCount.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "Selected Anchor Rank", (selectedAnchorRank + 1).toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "Selected Anchor Timestamp", frameDebugEntries.firstOrNull { it.selectedAnchor }?.timestampNs?.toString() ?: "not recorded")
                 shotLogger.recordPipelineEvent("Renderer Pipeline", "Render Time", "$renderTimeMs ms")
@@ -3573,6 +3627,7 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("Timing Breakdown", "Save Time", "$saveTimeMs ms")
                 val dngPerformanceStats = parseNativeStats(dngMergeStats)
                 val rawIspPerformanceStats = parseNativeStats(masterIspStats)
+                recordHighlightComparison(dngPerformanceStats, rawIspPerformanceStats)
                 val yuvPerformanceStats = parseNativeStats(yuvNativeStats)
                 val jpegEncodeMs = rawIspPerformanceStats["jpegEncodeMs"]
                     ?: yuvPerformanceStats["yuvJpegEncodeMs"]
@@ -3594,7 +3649,7 @@ class SingleFrameRunner(
                 }
 
                 val avgAlign = if (scoredCandidates.isNotEmpty()) totalAlign / scoredCandidates.size else 0.0
-                if (scoredCandidates.size < 3) {
+                if (evaluatedCount < 3 && !isRawFrameSource) {
                     val warning = if (completePairCountVal < 3) {
                         "Ring held $completePairCountVal complete pair(s) at shutter; ${scoredCandidates.size} candidate frame(s) were analyzed."
                     } else {
@@ -3679,7 +3734,7 @@ class SingleFrameRunner(
                     },
                     routeRunner = "SingleFrameRunner",
                     basePosition = basePosition,
-                    candidatesAnalyzed = scoredCandidates.size,
+                    candidatesAnalyzed = evaluatedCount,
                     includeInMerge = baseInclude,
                     primaryBias =
                         "${selectionSettings.effectiveBiasLabel} via " +
@@ -3952,7 +4007,7 @@ class SingleFrameRunner(
             captureTrace.record(
                 com.bncam.core.tracing.CaptureTraceSection.FRAME_CANDIDATES,
                 "analyzedCandidateCount",
-                scoredCandidates.size
+                evaluatedCount
             )
             captureTrace.decision(
                 section = com.bncam.core.tracing.CaptureTraceSection.FRAME_SELECTION,
@@ -3960,7 +4015,7 @@ class SingleFrameRunner(
                 requested = recipe.frameSelectionMethod.requestedId,
                 supported = recipe.frameSelectionMethod.supported.toString(),
                 resolved = recipe.frameSelectionMethod.resolvedId,
-                executed = "balanced",
+                executed = executedSelection,
                 result = "selected_timestamp_$selectedFrameTimestampNs",
                 fallback = selectionResult.degradedFallbackUsed,
                 reason = selectionResult.anchorSelectionReason
@@ -4289,6 +4344,9 @@ class SingleFrameRunner(
                 closeTakenFrames()
             }
             anchorLease?.release()
+        }
+        } finally {
+            collectedLeases.forEach { it.release() }
         }
     }
 

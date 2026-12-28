@@ -7,19 +7,30 @@ float physicalNoisePressure(float v,float signal) {
     float q=v/(v+0.0004);
     return (q*q/(q*q+(1.0-q)*(1.0-q)))*(v/(v+0.01*signal*signal));
 }
-float physicalChromaShape(ivec2 p) {
+// std430 PackedTile in PhysicalNoiseMaps.h. The legacy scalar path is
+// used only by the synthetic native parity harness.
+bool mappedNoise(){return (pc.residualStride&8u)!=0u;}
+vec4 noiseRecord(ivec2 p,uint slot) {
     uint cols=uint(pc.padding1), rows=uint(pc.padding2);
-    if(cols==0u || rows==0u) return 1.0;
+    if(cols==0u || rows==0u) return vec4(1);
     p=clamp(p,ivec2(0),ivec2(pc.frameWidth,pc.frameHeight)-1);
     vec2 grid=clamp((vec2(p)+0.5)*vec2(cols,rows)/vec2(pc.frameWidth,pc.frameHeight)-0.5,
                     vec2(0),vec2(cols,rows)-1.0);
-    ivec2 t=ivec2(grid),u=min(t+1,ivec2(cols,rows)-1);vec2 f=grid-vec2(t);
-    vec4 s=vec4(cloudCorrectionMap[uint(t.y)*cols+uint(t.x)].x,
-                cloudCorrectionMap[uint(t.y)*cols+uint(u.x)].x,
-                cloudCorrectionMap[uint(u.y)*cols+uint(t.x)].x,
-                cloudCorrectionMap[uint(u.y)*cols+uint(u.x)].x);
-    s*=s;
-    return sqrt(mix(mix(s.x,s.y,f.x),mix(s.z,s.w,f.x),f.y));
+    uvec2 t=uvec2(grid),u=min(t+1u,uvec2(cols,rows)-1u);vec2 f=fract(grid);
+    uint stride=mappedNoise()?19u:1u;
+    vec4 a=cloudCorrectionMap[(t.y*cols+t.x)*stride+slot];
+    vec4 b=cloudCorrectionMap[(t.y*cols+u.x)*stride+slot];
+    vec4 c=cloudCorrectionMap[(u.y*cols+t.x)*stride+slot];
+    vec4 d=cloudCorrectionMap[(u.y*cols+u.x)*stride+slot];
+    return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+}
+vec4 chromaNoise(ivec2 p){
+    vec4 m=noiseRecord(p,0u);
+    return mappedNoise()?m:pc.cfaEvidence0*m.x;
+}
+uint noisePhase(ivec2 p){return uint((p.x&1)+2*(p.y&1));}
+float cameraVariance(ivec2 p){
+    return mappedNoise()?noiseRecord(p,2u)[noisePhase(p)]:pc.padding0*noiseRecord(p,0u).x;
 }
 vec3 physicalChromaRead(ivec2 p) {
     p=clamp(p,ivec2(0),ivec2(pc.frameWidth,pc.frameHeight)-1);
@@ -41,8 +52,8 @@ layout(constant_id=0) const bool bncamCoherentDetail=false;
 vec4 physicalDetailSample(ivec2 xy,mat3 transform,vec3 centre,float s,float sr,float sb,float rho,float tail,float ySigma) {
     vec3 q=opponentAtRgb(transform*physicalChromaRead(xy));
     float u=(q.y-centre.y)/sr,v=((q.z-centre.z)/sb-rho*u)/tail;
-    float sigma=physicalChromaShape(xy);
-    return vec4(u,v,(q.x-centre.x)/ySigma,sigma*sigma/s);
+    float relativeY=chromaNoise(xy).x/(ySigma*ySigma);
+    return vec4(u,v,(q.x-centre.x)/ySigma,relativeY);
 }
 vec2 physicalChromaCoherence(ivec2 xy,mat3 transform,vec3 centre,vec4 model,float s,float sr,float sb,float rho,float tail) {
     vec2 protection=vec2(0);float lumaProtection=0.0,ySigma=sqrt(model.x*s);
@@ -86,30 +97,37 @@ vec2 physicalChromaCoherence(ivec2 xy,mat3 transform,vec3 centre,vec4 model,floa
     }
     return protection*(1.0-lumaProtection);
 }
-vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
-    authority=vec2(0);
+vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority,out vec2 gainEstimate) {
+    authority=vec2(0);gainEstimate=vec2(0);
     if(!(pc.cfaEvidence1.w>0.0) || !physicalChromaFinite(inputRgb)) return inputRgb;
-    vec4 m=pc.cfaEvidence0;
+    vec4 m=chromaNoise(xy);
+    vec4 info=mappedNoise()?noiseRecord(xy,1u):vec4(0,0,1,1);
+    if(any(lessThanEqual(m.xyz,vec3(0)))||!(info.w>0.0))return inputRgb;
     mat3 transform=physicalChromaTransform();
     vec3 p=opponentAtRgb(transform*inputRgb);
-    float s=physicalChromaShape(xy);s*=s;
+    float s=1.0;
     if(!(s>0.0)||isnan(s)||isinf(s))return inputRgb;
     float sr=sqrt(m.y*s),sb=sqrt(m.z*s);
     float rho=clamp(m.w/sqrt(m.y*m.z),-0.99999,0.99999),tail=sqrt(1.0-rho*rho);
     vec2 mean=vec2(0);vec3 moment=vec3(0);float weight=0.0,weight2=0.0;
-    float noiseWeight=0.0,noiseWeight2=0.0;
-    bool protect=bncamCoherentDetail && (pc.residualStride&2u)!=0u && all(greaterThanEqual(xy,ivec2(2))) &&
+    vec2 first=vec2(0),second=vec2(0),amplitude=vec2(0);
+    bool interior=all(greaterThanEqual(xy,ivec2(2))) &&
                  all(lessThan(xy,ivec2(pc.frameWidth,pc.frameHeight)-2));
+    bool protect=bncamCoherentDetail && (pc.residualStride&2u)!=0u && interior;
     for(int dy=-2;dy<=2;++dy) for(int dx=-2;dx<=2;++dx) {
         ivec2 pos=xy+ivec2(dx,dy);
         vec3 q=opponentAtRgb(transform*physicalChromaRead(pos));
         if(!physicalChromaFinite(q)){if(protect)return inputRgb;continue;}
-        float ns=physicalChromaShape(pos),yd=q.x-p.x;
-        if(!(ns>0.0)||isnan(ns)||isinf(ns))return inputRgb;
-        float w=exp(-yd*yd/(4.0*m.x*(s+ns*ns)));
+        vec4 local=chromaNoise(pos);
+        if(!(local.x>0.0))return inputRgb;
+        float yd=q.x-p.x;
+        float w=exp(-yd*yd/(4.0*(m.x+local.x)));
         float u=(q.y-p.y)/sr,v=((q.z-p.z)/sb-rho*u)/tail;
         mean+=w*vec2(u,v);moment+=w*vec3(u*u,v*v,u*v);weight+=w;weight2+=w*w;
-        noiseWeight+=w*ns*ns;noiseWeight2+=w*w*ns*ns;
+        float ur=local.y/(sr*sr);
+        float ub=(local.z/(sb*sb)-2.0*rho*local.w/(sr*sb)+rho*rho*ur)/(tail*tail);
+        vec2 n=max(vec2(0),vec2(ur,ub));
+        first+=w*n;second+=w*w*n;amplitude+=w*sqrt(n);
     }
     if(!(weight>1.001))return inputRgb;
     mean/=weight;
@@ -117,9 +135,11 @@ vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
         (weight*weight/max(1e-6,weight*weight-weight2));
     float a=max(0.0,cov.x),d=max(0.0,cov.y),b=cov.z;
     if((pc.residualStride&1u)!=0u) {
-        float expected=(weight*noiseWeight-noiseWeight2)/((weight*weight-weight2)*s);
-        if(!(expected>0.0)||isnan(expected)||isinf(expected))return inputRgb;
-        a/=expected;d/=expected;b/=expected;
+        vec2 pair=interior?info.xy:vec2(0);
+        vec2 meanNumerator=second+pair*(amplitude*amplitude-second);
+        vec2 expected=(weight*first-meanNumerator)/(weight*weight-weight2);
+        if(any(lessThanEqual(expected,vec2(0)))||any(isnan(expected))||any(isinf(expected)))return inputRgb;
+        a/=expected.x;d/=expected.y;b/=sqrt(expected.x*expected.y);
     }
     float gap=sqrt((a-d)*(a-d)+4.0*b*b);
     float lo=max(0.0,0.5*(a+d-gap)),hi=0.5*(a+d+gap);
@@ -127,8 +147,8 @@ vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
     vec2 delta=sl*mean;
     if(gap>1e-5)delta+=(sh-sl)/gap*vec2((a-lo)*mean.x+b*mean.y,b*mean.x+(d-lo)*mean.y);
     float conditional=sb*sb*tail*tail;
-    float strength=chromaBudget(sr*sr,p.x,hi,mean.x,1.0);
-    float blue=chromaBudget(conditional,p.x,hi,mean.y,1.0);
+    float strength=chromaBudget(sr*sr,p.x,hi,mean.x,info.w);
+    float blue=chromaBudget(conditional,p.x,hi,mean.y,info.w);
     vec2 factors=vec2(1);
     if(protect)factors-=physicalChromaCoherence(xy,transform,p,m,s,sr,sb,rho,tail);
     delta*=factors;
@@ -137,6 +157,7 @@ vec3 physicalChromaDenoise(ivec2 xy,vec3 inputRgb,out vec2 authority) {
     vec3 correction=vec3(gd+chromaDelta.x,gd,gd+chromaDelta.y);
     vec3 result=inputRgb+inverse(transform)*correction;
     if(!physicalChromaFinite(result))return inputRgb;
+    gainEstimate=vec2(strength,blue)*factors*sh;
     authority=vec2(strength,0);
     return result;
 }

@@ -23,7 +23,7 @@ class HdrEnhancedTemporalFusionSourceContractTest {
         val bracketAuthority = shader.substringAfter("if (hdrExposureBracketSupport) {")
             .substringBefore("} else {")
         assertTrue(bracketAuthority.contains("sourceAuthority"))
-        assertTrue(bracketAuthority.contains("if (sourceAuthority < 0.01) return false"))
+        assertTrue(bracketAuthority.contains("if (sourceAuthority < 0.01) return 5u"))
         assertTrue(shader.contains("temporalMismatchGate"))
         assertTrue(shader.contains("if (!hdr || hdrTemporalMainSupport)"))
         assertFalse(
@@ -37,7 +37,7 @@ class HdrEnhancedTemporalFusionSourceContractTest {
         val merger = File(appDir, "src/main/cpp/DngMerger.cpp").readText()
         val runner = File(appDir, "src/main/java/com/bncam/core/runners/MultiFrameRunner.kt").readText()
 
-        assertTrue(backend.contains("supportStatsWords[3] = 0u"))
+        assertTrue(backend.contains("std::fill_n(supportStatsWords,sr.contributionBins.size(),0u)"))
         assertTrue(backend.contains("sr.fusionContributedPixels = supportStatsWords[3]"))
         assertTrue(backend.contains("if (sr.fusionContributedPixels == 0u)"))
         assertTrue(backend.contains("sr.acceptedForFusion=true"))

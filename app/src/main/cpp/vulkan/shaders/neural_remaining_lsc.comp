@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "RawStatistics.h"
 
 // Phase 5 remaining software LSC. Hard defect/green correction has already run
 // before neural inference. This shader never denoises and never reconstructs CFA.
@@ -119,9 +121,11 @@ void sampleAutoScene() {
     if (gid.x >= pc.sampleColumns || gid.y >= pc.sampleRows) return;
     uint sampleIndex = gid.y * pc.sampleColumns + gid.x;
     autoSamples[sampleIndex] = vec4(0.0);
-    int x = 4 + int(gid.x * pc.sampleStride);
-    int y = 4 + int(gid.y * pc.sampleStride);
-    if (x >= int(pc.frameWidth) - 4 || y >= int(pc.frameHeight) - 4) return;
+    uvec2 size = uvec2(pc.sampleColumns,pc.sampleRows) & ~1u;
+    if(any(greaterThanEqual(gid,size))) return;
+    uint seed=spatialHash(gid.x/2u,gid.y/2u);
+    int x=int(sceneAxis(gid.x,size.x,pc.frameWidth,seed));
+    int y=int(sceneAxis(gid.y,size.y,pc.frameHeight,seed>>16u));
     float center = outputAt(x, y);
     float signedDx = 0.5 * (outputAt(x + 2, y) - outputAt(x - 2, y));
     float signedDy = 0.5 * (outputAt(x, y + 2) - outputAt(x, y - 2));

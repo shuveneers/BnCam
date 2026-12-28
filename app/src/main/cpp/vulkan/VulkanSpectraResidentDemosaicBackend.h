@@ -127,6 +127,8 @@ struct SpectraResidentColorTransformRequest {
     bool neutralDefaultRaw = false;
     bncam::chroma::Model baselinePhysicalChroma{};
     bncam::luma::Model baselinePhysicalLuma{};
+    const bncam::physical::Maps* noiseMaps=nullptr;
+    // Synthetic validation requests only.
     const float* physicalSpatialSigma = nullptr;
     std::uint32_t physicalSpatialColumns = 0, physicalSpatialRows = 0;
     // Explicit diagnostic only: return the pre-AWB stage for CPU/GPU verification.
@@ -172,6 +174,7 @@ struct SpectraResidentColorTransformRequest {
 };
 
 struct SpectraResidentColorTransformResult {
+    std::array<double,12> sampledGains{}; // Y,RG,BG for fine,4,8,16
     bool baselinePhysicalLumaApplied = false;
     double directionalSupport=0,crossScale=0,flatAuthority=0,textureAuthority=0;
     double hfDelta=0,midDelta=0,rgDelta=0,bgDelta=0,bandRg=0,bandBg=0;

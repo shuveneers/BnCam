@@ -62,7 +62,7 @@ class SensorNoiseCalibrationTest {
     }
 
     @Test
-    fun testSnapshotToMapperAgreement() {
+    fun retiredAdjustmentsDoNotReachCaptureSnapshot() {
         val snapshot: ResolvedLensHardwareSettings = LensHardwareSettingsResolver.resolve(
             lensId = "0",
             noiseModelType = "Auto",
@@ -88,12 +88,8 @@ class SensorNoiseCalibrationTest {
             lumaAuthorityAdj = -0.4f
         )
 
-        val mapperFactor = SensorNoiseCalibrationMapper.noiseModelCalibrationFactor(0.5).toFloat()
-        val mapperChromaStops = SensorNoiseCalibrationMapper.effectiveChromaAuthorityStops(0.2).toFloat()
-        val mapperLumaStops = SensorNoiseCalibrationMapper.effectiveLumaAuthorityStops(-0.4).toFloat()
-
-        assertEquals(mapperFactor, snapshot.noiseModelCalibrationFactor, 1e-4f)
-        assertEquals(mapperChromaStops, snapshot.effectiveChromaAuthorityStops, 1e-4f)
-        assertEquals(mapperLumaStops, snapshot.effectiveLumaAuthorityStops, 1e-4f)
+        assertEquals(1f, snapshot.noiseModelCalibrationFactor, 0f)
+        assertEquals(SensorNoiseCalibrationMapper.BASE_CHROMA_AUTHORITY_STOPS.toFloat(), snapshot.effectiveChromaAuthorityStops, 0f)
+        assertEquals(SensorNoiseCalibrationMapper.BASE_LUMA_AUTHORITY_STOPS.toFloat(), snapshot.effectiveLumaAuthorityStops, 0f)
     }
 }

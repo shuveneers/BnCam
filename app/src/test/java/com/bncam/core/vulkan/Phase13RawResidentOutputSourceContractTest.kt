@@ -48,7 +48,7 @@ class Phase13RawResidentOutputSourceContractTest {
     fun dngPublicationReadbackIsStillExplicitlyRetainedAtThisCheckpoint() {
         val cpp = source("src/main/cpp/vulkan/VulkanRawMultiFrameBackend.cpp")
         assertTrue(cpp.contains("vkCmdCopyBuffer(cmd,finalRaw_.buffer,readback_.buffer"))
-        assertTrue(cpp.contains("out.fullFrameGpuReadbackBytes=rawBytes"))
+        assertTrue(cpp.contains("out.fullFrameGpuReadbackBytes=packedBytes"))
         assertTrue(cpp.contains("out.finalReadbackPerformed=true"))
         assertFalse(cpp.contains("out.outputRaw16.clear(); // Phase13 production no-readback"))
     }

@@ -24,7 +24,12 @@ class Phase8RawHdrGpuContractTest {
         assertTrue(shader.contains("hdrReconstruct"))
         assertTrue(backend.contains("request.spectra.enabled || request.computationalHdr"))
         assertTrue(backend.contains("hdr_forward_backward_inconsistent"))
-        assertTrue(shader.contains("unrelated moving detail does not get a special saturation bypass"))
+        assertTrue(shader.contains("anchorSignal >= 0.992 || supportNativeSignal >= 0.992"))
+        assertTrue(shader.contains("if (mismatch > temporalMismatchGate) return 7u"))
+        val bypass = backend.substringAfter("if (!request.fuseSupportFrames || out.supportAccepted==0)")
+            .substringBefore("} else {")
+        assertTrue(bypass.contains("publishAnchor(anchor_, finalRaw_)"))
+        assertFalse(bypass.contains("dispatchFusion("))
         assertFalse(shader.contains("mix(exp(-20.0 * mismatch * mismatch), 1.0"))
     }
 

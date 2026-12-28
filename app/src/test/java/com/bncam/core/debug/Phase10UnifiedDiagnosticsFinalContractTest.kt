@@ -27,7 +27,7 @@ class Phase10UnifiedDiagnosticsFinalContractTest {
     @Test
     fun `shot folder identity and transient crash state have separate ownership`() {
         val logger = read("src/main/java/com/bncam/core/debug/ShotLogger.kt")
-        assertTrue("val folderName = \"${'$'}{safeSensorName}_${'$'}{modeToken}_${'$'}timeStamp\"" in logger)
+        assertTrue("val folderName = \"${'$'}{safeSensorName}_${'$'}{modeToken}_${'$'}{safeFeature}_${'$'}timeStamp\"" in logger)
         assertTrue("yyyyMMdd_HHmmss_SSS" in logger)
         assertTrue("TRANSIENT_STATE_PREFIX" in logger)
         assertTrue("currentStateDir" in logger)
@@ -49,8 +49,13 @@ class Phase10UnifiedDiagnosticsFinalContractTest {
             .toSet()
         val allowed = setOf(
             "src/main/java/com/bncam/core/debug/ShotLogger.kt",
-            "src/main/java/com/bncam/core/capture/HardwareQualificationRunner.kt"
+            "src/main/java/com/bncam/core/capture/HardwareQualificationRunner.kt",
+            "src/main/java/com/bncam/core/debug/DebugTestReceiver.kt",
+            "src/main/java/com/bncam/core/debug/Phase0PerformanceTrace.kt",
+            "src/main/java/com/bncam/core/debug/QualityCaptureReplay.kt",
+            // Explicit physical-luma A/B dumps.
+            "src/main/java/com/bncam/core/engine/ImageUtils.kt"
         )
-        assertTrue(directWriters.all { it in allowed }, "Unexpected direct diagnostic writers: ${'$'}{directWriters - allowed}")
+        assertTrue(directWriters.all { it in allowed }, "Unexpected direct diagnostic writers: ${directWriters - allowed}")
     }
 }

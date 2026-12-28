@@ -110,7 +110,7 @@ object BnAutoRawMeter {
         val broadBright = brightCells.toDouble()/cells
         // Brightness alone does not identify a lamp. Require a compact connected component,
         // strong contrast against the body of the scene and a small total spatial footprint.
-        val noiseFloor = kotlin.math.sqrt(((noiseSlope ?: 0.0) * percentile(0.50) +
+        val noiseFloor = kotlin.math.sqrt(((noiseSlope ?: 0.0) * percentile(0.20) +
             (noiseOffset ?: 0.0)).coerceAtLeast(0.0))
         val brightThreshold = maxOf(percentile(0.50) * 8, percentile(0.80) * 4, noiseFloor * 6, 1.0 / 4095)
         val bright = work.bright

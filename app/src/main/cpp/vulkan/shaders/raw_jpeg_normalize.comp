@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer CanonicalRawInput {
@@ -34,7 +35,7 @@ layout(push_constant) uniform PushConstants {
     vec4 noiseO;
 
     uint mode; // 0 = normalize + residual hot-pixel correction, 1 = known-map sparse correction
-    uint padding0;
+    uint payloadWhite;
     uint padding1;
     uint padding2;
 } pc;
@@ -57,7 +58,24 @@ float quantizationStep(int x, int y) {
     return 1.0 / max(1.0, pc.whiteLevel - siteBlack(x, y));
 }
 
-float normalizedRawAt(int x, int y) {
+float sampleRaw(int x,int y);
+bool mapped(int x,int y);
+#include "SignedRaw.h"
+
+// Sorted by local row-major index after the final JPEG crop.
+bool mapped(int x,int y){
+    uint lo=0u,hi=pc.knownDefectCount;
+    uint target=outputIndex(x,y);
+    while(lo<hi){
+        uint m=(lo+hi)/2u;
+        uint key=outputIndex(defectCoordinates[2u*m],defectCoordinates[2u*m+1u]);
+        if(key==target)return true;
+        if(key<target)lo=m+1u;else hi=m;
+    }
+    return false;
+}
+
+float rawCode(int x, int y) {
     x = clamp(x, 0, int(pc.width) - 1);
     y = clamp(y, 0, int(pc.height) - 1);
     uint sourceX = uint(x) + pc.cropLeft;
@@ -65,11 +83,19 @@ float normalizedRawAt(int x, int y) {
     uint sourceIndex = sourceY * pc.inputWidth + sourceX;
     uint word = inputWords[sourceIndex >> 1u];
     uint shift = (sourceIndex & 1u) * 16u;
-    float raw = float((word >> shift) & 0xffffu);
+    return float((word >> shift) & 0xffffu);
+}
+
+bool atPayloadWhite(float raw) {
+    return raw >= (pc.payloadWhite==0u ? pc.whiteLevel : float(pc.payloadWhite));
+}
+float normalized(float raw,int x,int y) {
     float black = siteBlack(x, y);
     float inverseRange = 1.0 / max(1.0, pc.whiteLevel - black);
-    return clamp((raw - black) * inverseRange, 0.0, 1.0);
+    return raw==pc.whiteLevel ? 1.0 : signedMeasurement(raw, black, inverseRange);
 }
+
+float sampleRaw(int x,int y) { return normalized(rawCode(x,y),x,y); }
 
 // BnCam physical S/O arrays use canonical [R, Gr, Gb, B] order.
 // Gr = green on red row; Gb = green on blue row.
@@ -90,106 +116,33 @@ float channelO(int ch) {
     return ch == 0 ? pc.noiseO.x : (ch == 1 ? pc.noiseO.y : (ch == 2 ? pc.noiseO.z : pc.noiseO.w));
 }
 
-float predictedSigma(float signal, int channel) {
-    if (pc.noiseModelEnabled == 0u) return 0.0;
-    float s = max(0.0, channelS(channel));
-    float o = max(0.0, channelO(channel));
-    return sqrt(max(0.0, s * clamp(signal, 0.0, 1.0) + o));
-}
-
-void sort8(inout float values[8]) {
-    for (int i = 1; i < 8; ++i) {
-        float key = values[i];
-        int j = i - 1;
-        while (j >= 0 && values[j] > key) {
-            values[j + 1] = values[j];
-            --j;
-        }
-        values[j + 1] = key;
-    }
-}
-
-float sameCfaMedian8(int x, int y) {
-    float neighbours[8];
-    neighbours[0] = normalizedRawAt(x - 2, y);
-    neighbours[1] = normalizedRawAt(x + 2, y);
-    neighbours[2] = normalizedRawAt(x, y - 2);
-    neighbours[3] = normalizedRawAt(x, y + 2);
-    neighbours[4] = normalizedRawAt(x - 2, y - 2);
-    neighbours[5] = normalizedRawAt(x + 2, y - 2);
-    neighbours[6] = normalizedRawAt(x - 2, y + 2);
-    neighbours[7] = normalizedRawAt(x + 2, y + 2);
-    sort8(neighbours);
-    return 0.5 * (neighbours[3] + neighbours[4]);
-}
-
-float noiseAdaptiveHotCorrectedAt(int x, int y, float center, out bool corrected) {
-    corrected = false;
-    if (x < 2 || y < 2 || x >= int(pc.width) - 2 || y >= int(pc.height) - 2) {
-        return center;
-    }
-
-    float n0 = normalizedRawAt(x - 2, y);
-    float n1 = normalizedRawAt(x + 2, y);
-    float n2 = normalizedRawAt(x, y - 2);
-    float n3 = normalizedRawAt(x, y + 2);
-    float neighbourMin = min(min(n0, n1), min(n2, n3));
-    float neighbourMax = max(max(n0, n1), max(n2, n3));
-
-    int noiseChannel = canonicalNoiseChannel(x, y);
-    float localSignal = 0.5 * (neighbourMin + neighbourMax);
-    float q = quantizationStep(x, y);
-    float preSpread = max(2.0 * q, neighbourMax - neighbourMin);
-    float preThreshold = max(
-        max(3.0 * q, 3.0 * preSpread),
-        5.0 * predictedSigma(localSignal, noiseChannel)
-    );
-    if (!(center > neighbourMax + preThreshold)) return center;
-
-    float neighbours[8];
-    neighbours[0] = n0;
-    neighbours[1] = n1;
-    neighbours[2] = n2;
-    neighbours[3] = n3;
-    neighbours[4] = normalizedRawAt(x - 2, y - 2);
-    neighbours[5] = normalizedRawAt(x + 2, y - 2);
-    neighbours[6] = normalizedRawAt(x - 2, y + 2);
-    neighbours[7] = normalizedRawAt(x + 2, y + 2);
-    sort8(neighbours);
-
-    float median = 0.5 * (neighbours[3] + neighbours[4]);
-    float robustSpread = max(2.0 * q, neighbours[6] - neighbours[1]);
-    float threshold = max(
-        max(4.0 * q, 4.0 * robustSpread),
-        6.0 * predictedSigma(median, noiseChannel)
-    );
-
-    // Positive residuals only. Cold/dark residuals are not scene-safe without a known
-    // sensor map. Real point/edge structure raises the same-CFA robust spread.
-    if (center > median + threshold) {
-        corrected = true;
-        return median;
-    }
-    return center;
-}
-
+shared uint countAtWhite;
 void normalizeAndCorrect() {
-    uint x = gl_GlobalInvocationID.x;
-    uint y = gl_GlobalInvocationID.y;
-    if (x >= pc.width || y >= pc.height) return;
-
-    float center = normalizedRawAt(int(x), int(y));
-    bool corrected = false;
-    float value = noiseAdaptiveHotCorrectedAt(int(x), int(y), center, corrected);
-    outputPixels[y * pc.width + x] = value;
-    if (corrected) atomicAdd(telemetry[1], 1u);
+    int x=int(gl_GlobalInvocationID.x),y=int(gl_GlobalInvocationID.y);
+    bool valid=x<int(pc.width)&&y<int(pc.height);
+    if(gl_LocalInvocationIndex==0u)countAtWhite=0u;
+    barrier();
+    float code=valid?rawCode(x,y):0.0;
+    bool clipped=atPayloadWhite(code);
+    if(clipped)atomicAdd(countAtWhite,1u);
+    barrier();
+    if(gl_LocalInvocationIndex==0u&&countAtWhite>0u)atomicAdd(telemetry[6],countAtWhite);
+    if(!valid)return;
+    float center=normalized(code,x,y);
+    if(clipped){outputPixels[outputIndex(x,y)]=center;return;}
+    int ch=canonicalNoiseChannel(x,y),kind;
+    float shot=pc.noiseModelEnabled!=0u?channelS(ch):0.0;
+    float offset=pc.noiseModelEnabled!=0u?channelO(ch):0.0;
+    outputPixels[outputIndex(x,y)]=correctSite(x,y,int(pc.width),int(pc.height),
+        center,quantizationStep(x,y),shot,offset,false,kind);
+    if(kind==1)atomicAdd(telemetry[1],1u);
+    if(kind==2||kind==4)atomicAdd(telemetry[4],1u);
 }
 
 void applyKnownDefect() {
     // The full-frame kernel uses the 16x16 workgroup. For this sparse pass only y==0
     // participates, so each workgroup handles 16 known coordinates without a second shader.
-    if (gl_GlobalInvocationID.y != 0u) return;
-    uint defectIndex = gl_GlobalInvocationID.x;
+    uint defectIndex = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 16u);
     if (defectIndex >= pc.knownDefectCount) return;
 
     int x = defectCoordinates[defectIndex * 2u];
@@ -198,16 +151,14 @@ void applyKnownDefect() {
         atomicAdd(telemetry[3], 1u);
         return;
     }
-    if (x < 2 || y < 2 || x >= int(pc.width) - 2 || y >= int(pc.height) - 2) {
-        atomicAdd(telemetry[2], 1u);
-        return;
-    }
-
-    // Camera2's sensor map is high-confidence metadata. Replace regardless of sign:
-    // mapped pixels may be hot, cold, or stuck. The same-CFA median is computed from
-    // the immutable RAW16 input, so simultaneous sparse writes cannot affect each other.
-    outputPixels[outputIndex(x, y)] = sameCfaMedian8(x, y);
-    atomicAdd(telemetry[0], 1u);
+    int kind;
+    float center=sampleRaw(x,y);
+    float v=correctSite(x,y,int(pc.width),int(pc.height),center,
+                        quantizationStep(x,y),0.0,0.0,true,kind);
+    if(kind!=3){atomicAdd(telemetry[2],1u);return;}
+    outputPixels[outputIndex(x,y)]=v;
+    atomicAdd(telemetry[0],1u);
+    if(atPayloadWhite(rawCode(x,y)))atomicAdd(telemetry[5],1u);
 }
 
 void main() {

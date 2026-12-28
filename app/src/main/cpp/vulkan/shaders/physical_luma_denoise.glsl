@@ -5,17 +5,15 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
     telemetry=vec3(0); detail=vec4(0);
     if(pc.cfaEvidence1.y<=0.0 || !physicalChromaFinite(postChroma)) return postChroma;
     float center=opponentAtRgb(physicalChromaRead(xy)).x;
-    float s=physicalChromaShape(xy),variance=pc.padding0;
-    float v=variance*s*s;
+    float v=cameraVariance(xy);
+    float confidence=mappedNoise()?noiseRecord(xy,1u).z:pc.cfaEvidence1.y;
+    if(!(confidence>0.0))return postChroma;
     if(!(v>0.0) || isnan(v) || isinf(v)) return postChroma;
     float pressure=physicalNoisePressure(v,center);
     // Separate from the chroma flag on fused and Spectra routes.
     bool adaptiveCoherentLuma=(pc.residualStride&4u)!=0u;
     float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
     float authority[2],applied[2],previous[4],priorSupport[4];
-    // [1,-1/2,-1/2] energy. Use the independent upper estimate for
-    // positive, decaying demosaic correlations when no lag model exists.
-    float noise=1.5f*v;
     const ivec2 directions[4]=ivec2[4](ivec2(1,0),ivec2(0,1),ivec2(1,1),ivec2(1,-1));
     for(int dir=0;dir<4;++dir){
         previous[dir]=0.f;
@@ -23,6 +21,10 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
     }
     for(int band=0;band<2;++band){
         int radius=band+1;
+        vec4 prediction=vec4(1.5*v);
+        if(mappedNoise()&&all(greaterThanEqual(xy,ivec2(4)))&&
+           all(lessThan(xy,ivec2(pc.frameWidth,pc.frameHeight)-4)))
+            prediction=noiseRecord(xy,3u+2u*noisePhase(xy)+uint(band));
         float axisMean=0.f;
         float delta=0.f,weight=0.f,veto=0.f,flatEvidence=0.f;
         for(int dir=0;dir<4;++dir){
@@ -40,11 +42,12 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
                 else residual=r;
                 power+=r*r;
             }
+            if(!(prediction[dir]>0.f))continue;
             DirectionResult q=lumaDirection(left,right,residual,.2f*power,
-                    noise,previous[dir],priorSupport[dir]);
+                    prediction[dir],previous[dir],priorSupport[dir]);
             // Pool capped energy across directions. One narrow structure
             // cannot promote every other direction to texture.
-            flatEvidence+=.25f*(1.f-lumaRamp((.2f*power/noise-1.f)/1.5f));
+            flatEvidence+=.25f*(1.f-lumaRamp((.2f*power/prediction[dir]-1.f)/1.5f));
             previous[dir]=residual;
             priorSupport[dir]=q.support;
             support+=.125f*q.support;
@@ -56,8 +59,8 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
             // Project the parallel profiles onto the two image axes.
             // Suppress resolved edges in the diagonal prediction.
             float projection=projectedResponse(
-                    .2f*(residual+2.f*(left+right)),noise,false);
-            q.weight=directionalWeight(q.weight,.2f*power,noise,q.structure,false);
+                    .2f*(residual+2.f*(left+right)),prediction[dir],mappedNoise());
+            q.weight=directionalWeight(q.weight,.2f*power,prediction[dir],q.structure,mappedNoise());
             if(dir<2)axisMean+=(1.f-lumaRamp((q.structure-.35f)/.55f))*projection;
             else projection=axisMean;
             delta+=q.weight*(residual-.85f*projection);
@@ -66,7 +69,7 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
         // The two predictions share their centre. Spend only the remaining
         // weight on the parent. The two budgets sum to at most one.
         float gain=.25f*detailBudget(band,v,center,pressure,
-                pc.cfaEvidence1.y,flatEvidence*flatEvidence,veto,adaptiveCoherentLuma,false);
+                confidence,flatEvidence*flatEvidence,veto,adaptiveCoherentLuma,mappedNoise());
         if(band==1)gain*=1.f-authority[0];
         authority[band]=gain*weight;
         applied[band]=gain*delta;

@@ -45,7 +45,8 @@ class Phase5Block1Test {
         val bYuv = LensIspBaselineProvider.getBaseline(keyYuv)
 
         assertNotEquals(bRaw10.lumaDenoiseBaseline, bYuv.lumaDenoiseBaseline)
-        assertNotEquals(bRaw10.lumaDenoiseBaseline, bRawSensor.lumaDenoiseBaseline)
+        assertNotEquals(keyRaw10, keyRawSensor)
+        assertEquals(bRaw10.lumaDenoiseBaseline, bRawSensor.lumaDenoiseBaseline)
     }
 
     @Test

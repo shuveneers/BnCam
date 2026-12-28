@@ -120,7 +120,7 @@ public:
             VkQueue computeQueue,
             VkCommandPool commandPool,
             VulkanAllocatorOwner& allocatorOwner,
-            const SpectraTemporalObserverRequest& request
+            const SpectraTemporalObserverRequest& request, std::mutex* queueMutex=nullptr
     ) noexcept;
 
     void destroy(VkDevice device) noexcept;

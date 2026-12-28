@@ -25,7 +25,7 @@ class FocusTrackRestorationSourceContractTest {
     fun tapAndLongPressHaveBoundedAndPinnedTrackingSemantics() {
         val screen = File(appDir, "src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").readText()
         assertTrue(screen.contains("pinned = false"))
-        assertTrue(screen.contains("reason = \"focus_lock_timeout\""))
+        assertTrue(File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText().contains("if (focusTrackingPinned) FocusOwner.TRACK_PINNED else FocusOwner.TRACK_TIMED"))
         assertTrue(screen.contains("pinned = true"))
         assertTrue(screen.contains("tapToFocusAndStartTracking("))
     }

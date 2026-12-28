@@ -8,7 +8,7 @@ import org.junit.Test
 
 class LensHardwareNoiseTransportRetirementTest {
     @Test
-    fun legacyNoiseAndIsoNrAreFailClosedWhileOtherLensControlsRemainActive() {
+    fun legacyNoiseBlackAndAwbStayNeutralWhileValidatedMatrixRemainsActive() {
         val resolved = LensHardwareSettingsResolver.resolve(
             lensId = "main",
             noiseModelType = "Manual",
@@ -55,11 +55,11 @@ class LensHardwareNoiseTransportRetirementTest {
         assertEquals(0.0f, resolved.dynamicLumaAuthorityAdjustment, 0.0f)
         assertEquals(1.0f, resolved.noiseModelCalibrationFactor, 1.0e-6f)
 
-        assertEquals(2, resolved.blackLevelNativeMode)
-        assertEquals(listOf(64, 65, 66, 67), resolved.effectiveBlackLevels(listOf(10, 10, 10, 10), 1024))
+        assertEquals(0, resolved.blackLevelNativeMode)
+        assertEquals(listOf(10, 10, 10, 10), resolved.effectiveBlackLevels(listOf(10, 10, 10, 10), 1024))
         assertEquals(1, resolved.colorMatrixNativeMode)
         assertTrue(resolved.colorMatrixValidationPassed)
-        assertEquals(1, resolved.awbNativeMode)
+        assertEquals(0, resolved.awbNativeMode)
         assertTrue(resolved.anyManualEffectActive)
         assertTrue(resolved.warnings.any { it.contains("PhysicalNoiseModelSettingsStore") })
     }

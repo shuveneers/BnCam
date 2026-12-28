@@ -357,10 +357,6 @@ class CaptureStabilityAndColorTest {
 
     @Test
     fun testMatrixMultiplication() {
-        val resolverClass = Class.forName("com.bncam.core.quality.SensorCalibrationResolver")
-        val multiplyMethod = resolverClass.getDeclaredMethod("multiply3x3", FloatArray::class.java, FloatArray::class.java)
-        multiplyMethod.isAccessible = true
-
         val identity = floatArrayOf(
             1f, 0f, 0f,
             0f, 1f, 0f,
@@ -372,17 +368,12 @@ class CaptureStabilityAndColorTest {
             7f, 8f, 9f
         )
 
-        val resolverInstance = resolverClass.getField("INSTANCE").get(null)
-        val result = multiplyMethod.invoke(resolverInstance, identity, matrix) as FloatArray
+        val result = com.bncam.core.quality.RawColorTransformEngine.multiply3x3(identity, matrix)
         assertArrayEquals(matrix, result, 1e-5f)
     }
 
     @Test
     fun testMatrixInversion() {
-        val resolverClass = Class.forName("com.bncam.core.quality.SensorCalibrationResolver")
-        val invertMethod = resolverClass.getDeclaredMethod("invert3x3", FloatArray::class.java)
-        invertMethod.isAccessible = true
-
         val matrix = floatArrayOf(
             1f, 0f, 2f,
             0f, 3f, 0f,
@@ -393,8 +384,7 @@ class CaptureStabilityAndColorTest {
             0f, 0.3333333f, 0f,
             1.3333333f, 0f, -0.3333333f
         )
-        val resolverInstance = resolverClass.getField("INSTANCE").get(null)
-        val result = invertMethod.invoke(resolverInstance, matrix) as FloatArray
+        val result = com.bncam.core.quality.RawColorTransformEngine.invert3x3(matrix)
         assertArrayEquals(expected, result, 1e-4f)
     }
 

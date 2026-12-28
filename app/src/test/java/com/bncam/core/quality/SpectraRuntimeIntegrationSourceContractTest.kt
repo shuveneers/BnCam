@@ -17,8 +17,8 @@ class SpectraRuntimeIntegrationSourceContractTest {
         val policy = File(app, "src/main/java/com/bncam/core/quality/PhysicalTemporalNoisePolicy.kt").readText()
 
         assertTrue(imageUtils.contains("toPhysicalTemporalNoisePayload"))
-        assertTrue(imageUtils.contains("spectraMode = 0"))
-        assertTrue(imageUtils.contains("spectraAdaptiveCalibrationEnabled = false"))
+        assertFalse(imageUtils.contains("spectraMode ="))
+        assertFalse(imageUtils.contains("spectraAdaptiveCalibrationEnabled"))
         assertFalse(imageUtils.contains("toSpectraMergePayload"))
         assertFalse(policy.contains("spectraProcessingEnabled"))
         assertFalse(policy.contains("adaptiveSpectraCalibration"))

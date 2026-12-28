@@ -1,6 +1,7 @@
 #pragma once
 #include "SpectraNoisePropagation.h"
 #include "PhysicalNoiseAuthority.h"
+#include "PhysicalNoiseMaps.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,6 +16,10 @@ extern thread_local DiagnosticMode diagnosticMode;
 #endif
 // No Spectra/demosaic/ISO switch belongs in this contract. Covariance is already
 // propagated through the selected reconstruction and actual RAW exposure gains.
+struct ResidualLevels {
+    int red=0,blue=0;
+    int dispatches()const{return std::max(red,blue);}
+};
 struct Model {
     float y = 0, rg = 0, bg = 0, cross = 0;
     // Optional exact WB/CCM analysis domain. Identity is the synthetic/oracle default.
@@ -22,10 +27,10 @@ struct Model {
     std::array<float,9> inverse{1,0,0,0,1,0,0,0,1};
     bool colorDomain = false;
     // Estimate visible residual pressure in linear opponent units.
-    int residualLevels(int w,int h,float peakShape) const {
-        if(!valid() || !colorDomain || w<8 || h<8) return 0;
-        float v=.5f*(rg+bg)*peakShape*peakShape;
-        return v>1.6e-5f ? 2 : v>2.25e-6f ? 1 : 0;
+    ResidualLevels residualLevels(int w,int h,const physical::Maps* field)const{
+        if(!valid()||!colorDomain||w<8||h<8)return {};
+        auto count=[](float v){return v>1.6e-5f?2:v>2.25e-6f?1:0;};
+        return {count(field?field->peakRG:rg),count(field?field->peakBG:bg)};
     }
     bool adaptiveSpatialNoise = false;
     bool protectCoherentDetail = false;
@@ -72,7 +77,7 @@ inline Pixel rgb(Pixel p) {
 inline bool finite(Pixel p) {
     return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
 }
-struct Result { Pixel pixel; float hf=0, lf=0; };
+struct Result { Pixel pixel; float hf=0, lf=0; float redGain=0,blueGain=0; };
 // Directional repeatability on the EXISTING 5x5 support. Five parallel
 // residuals fit at axial spacings 1/2; three fit at diagonal spacing 1.
 // Per whitened chroma component, mean^2/Var(mean) follows F(1,N-1)
@@ -139,35 +144,50 @@ inline std::array<float,2> coherentDetail(const std::array<std::array<float,2>,2
 // read(x,y) is immutable POST_DEMOSAIC_LINEAR_RGB; shape(x,y) is the existing
 // local/mean physical sigma ratio (including LSC), or unity when unavailable.
 template<class Read, class Shape>
-Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true) {
+Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true, physical::View field={}) {
     Pixel in = read(x,y);
     if (!m.valid() || !finite(in)) return {in};
     // A single estimator in the linearly transformed domain; return its correction
     // through the inverse transform so the established colour owner still runs once.
     auto analyse=[&](int xx,int yy) {auto p=read(xx,yy);return opponent(m.colorDomain?transformPixel(m.transform,p):p);};
     Pixel p=analyse(x,y);
-    float s=shape(x,y);s*=s;
+    physical::Record info{0,0,1,1};
+    float s=1;
+    if(field.maps) {
+        auto local=field.chroma(x,y);
+        info=field.info(x,y);
+        m.y=local[0];m.rg=local[1];m.bg=local[2];m.cross=local[3];
+        if(!m.valid()||!(info[3]>0))return {in};
+    } else {s=shape(x,y);s*=s;}
     if (!(s > 0) || !std::isfinite(s)) return {in};
     const float sr=std::sqrt(m.rg*s), sb=std::sqrt(m.bg*s);
     const float rho=std::clamp(m.cross/std::sqrt(m.rg*m.bg),-.99999f,.99999f);
     const float tail=std::sqrt(1-rho*rho);
     float sumR=0,sumB=0,rr=0,bb=0,rb=0,weight=0,weight2=0;
-    float noiseWeight=0,noiseWeight2=0;
+    Pixel first{},second{},amplitude{};
     std::array<std::array<float,2>,25> patch{};
     std::array<float,25> patchVariance{},patchY{};
     for(int dy=-2;dy<=2;++dy) for(int dx=-2;dx<=2;++dx) {
         auto q=analyse(x+dx,y+dy);
         if(!finite(q)) {if(m.protectCoherentDetail&&interior)return {in};continue;}
-        float ns=shape(x+dx,y+dy),dyv=q[0]-p[0];
-        if (!(ns > 0) || !std::isfinite(ns)) return {in};
-        float w=std::exp(-dyv*dyv/(4*m.y*(s+ns*ns)));
+        float ns=field.maps?1.f:shape(x+dx,y+dy);
+        auto local=field.maps?field.chroma(x+dx,y+dy):
+            physical::Record{m.y*ns*ns,m.rg*ns*ns,m.bg*ns*ns,m.cross*ns*ns};
+        if(!(ns>0)||!(local[0]>0))return {in};
+        float dyv=q[0]-p[0],w=std::exp(-dyv*dyv/(4*(m.y*s+local[0])));
         float u=(q[1]-p[1])/sr,v=((q[2]-p[2])/sb-rho*u)/tail;
         if(m.protectCoherentDetail && interior) {
-            int i=(dy+2)*5+dx+2;patch[i]={u,v};patchVariance[i]=ns*ns/s;
+            int i=(dy+2)*5+dx+2;patch[i]={u,v};patchVariance[i]=local[0]/(m.y*s);
             patchY[i]=dyv/std::sqrt(m.y*s);
         }
         sumR+=w*u;sumB+=w*v;rr+=w*u*u;bb+=w*v*v;rb+=w*u*v;weight+=w;weight2+=w*w;
-        noiseWeight+=w*ns*ns;noiseWeight2+=w*w*ns*ns;
+        // Neighbour covariance in the centre's whitened axes.
+        float ur=local[1]/(sr*sr);
+        float ub=(local[2]/(sb*sb)-2*rho*local[3]/(sr*sb)+rho*rho*ur)/(tail*tail);
+        for(int j=0;j<2;j++) {
+            float n=std::max(0.f,j?ub:ur);
+            first[j]+=w*n;second[j]+=w*w*n;amplitude[j]+=w*std::sqrt(n);
+        }
     }
     if(!(weight>1.001f))return {in};
     float mr=sumR/weight,mb=sumB/weight;
@@ -176,20 +196,20 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true)
     float d=std::max(0.f,(bb/weight-mb*mb)*correction);
     float b=(rb/weight-mr*mb)*correction;
     if (m.adaptiveSpatialNoise) {
-        // E[weighted sample variance] for unequal independent sample variances:
-        // (W sum(w_i v_i) - sum(w_i^2 v_i)) / (W^2 - sum(w_i^2)).
-        // The existing whitening divides by the centre variance s. Account for
-        // each neighbour's LSC variance before interpreting eigenvalues as SNR.
-        const float expected=(weight*noiseWeight-noiseWeight2)/
-                ((weight*weight-weight2)*s);
-        if (!(expected > 0) || !std::isfinite(expected)) return {in};
-        a/=expected;d/=expected;b/=expected;
+        float expected[2];
+        for(int j=0;j<2;j++) {
+            float rhoPair=interior?info[j]:0.f;
+            float meanNumerator=second[j]+rhoPair*(amplitude[j]*amplitude[j]-second[j]);
+            expected[j]=(weight*first[j]-meanNumerator)/(weight*weight-weight2);
+            if(!(expected[j]>0)||!std::isfinite(expected[j]))return {in};
+        }
+        a/=expected[0];d/=expected[1];b/=std::sqrt(expected[0]*expected[1]);
     }
     float gap=std::sqrt((a-d)*(a-d)+4*b*b);
     float lo=std::max(0.f,.5f*(a+d-gap)),hi=.5f*(a+d+gap);
     float sl=residual::eigenRemoval(lo),sh=residual::eigenRemoval(hi),dr=sl*mr,db=sl*mb;
     if(gap>1e-5f){float k=(sh-sl)/gap;dr+=k*((a-lo)*mr+b*mb);db+=k*(b*mr+(d-lo)*mb);}
-    float trust=1.f;
+    float trust=field.maps?info[3]:1.f;
     float conditional=sb*sb*tail*tail;
     float authority=residual::chromaBudget(sr*sr,p[0],hi,mr,trust);
     float blue=residual::chromaBudget(conditional,p[0],hi,mb,trust);
@@ -203,7 +223,7 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true)
     Pixel delta=rgb({0,cr-p[1],cb-p[2]});
     if(m.colorDomain)delta=transformPixel(m.inverse,delta);
     Pixel out{in[0]+delta[0],in[1]+delta[1],in[2]+delta[2]};
-    return finite(out)?Result{out,authority,0}:Result{in};
+    return finite(out)?Result{out,authority,0,authority*redFactor*sh,blue*blueFactor*sh}:Result{in};
 }
 // Float32 acceptance on normalized linear RGB (including values up to 4).
 // Eight float epsilons per unit magnitude; relative edge/HF tolerance 2e-5.

@@ -18,7 +18,7 @@ class CameraSessionTransitionSourceContractTest {
 
     @Test
     fun `all producer transitions share one serialized owner`() {
-        val source = managerSource()
+        val source = managerSource().replace("\r\n", "\n")
 
         assertTrue(source.contains("private val pipelineTransitionMutex = Mutex()"))
         assertTrue(source.contains("): Boolean = pipelineTransitionMutex.withLock {\n        startCameraAndZslOwned("))
@@ -35,7 +35,7 @@ class CameraSessionTransitionSourceContractTest {
 
     @Test
     fun `session close request and onClosed acknowledgement are separate contracts`() {
-        val source = managerSource()
+        val source = managerSource().replace("\r\n", "\n")
 
         assertTrue(source.contains("private data class SessionCloseTicket("))
         assertTrue(source.contains("private fun requestCaptureSessionClose("))
@@ -59,7 +59,7 @@ class CameraSessionTransitionSourceContractTest {
 
     @Test
     fun `camera device close barrier never fabricates an acknowledgement`() {
-        val source = managerSource()
+        val source = managerSource().replace("\r\n", "\n")
 
         assertTrue(source.contains("private val cameraDeviceCloseBarriers"))
         assertTrue(source.contains("private fun requestCameraDeviceClose("))
@@ -73,7 +73,7 @@ class CameraSessionTransitionSourceContractTest {
 
     @Test
     fun `camera background teardown is non blocking and cannot self join`() {
-        val source = managerSource()
+        val source = managerSource().replace("\r\n", "\n")
 
         assertTrue(source.contains("threadToStop.quitSafely()"))
         assertTrue(source.contains("blockingJoin=false"))
@@ -89,22 +89,24 @@ class CameraSessionTransitionSourceContractTest {
         assertTrue(manager.contains("fun closeCameraForSurfaceRelease("))
         assertTrue(manager.contains("event=PREVIEW_SURFACE_SAFE_TO_RELEASE"))
         assertTrue(screen.contains("bnCameraManager.closeCameraForSurfaceRelease("))
-        assertTrue(screen.contains("camera2Handshake=ON_CLOSED_ACKNOWLEDGED"))
+        val release = screen.substringAfter("bnCameraManager.closeCameraForSurfaceRelease(")
+        assertTrue(release.substringBefore("outputSurface.release()").contains("surface = outputSurface"))
+        assertTrue(release.contains("outputSurface.release()"))
         assertFalse(screen.contains("bnCameraManager.closeCamera()"))
     }
 
     @Test
     fun `fast reattach requires exact Surface identity`() {
-        val source = managerSource()
-
-        assertTrue(source.contains("val exactSurfaceAlreadyAttached = lastPreviewSurface === previewSurface"))
-        assertTrue(source.contains("activeSession != null && exactSurfaceAlreadyAttached"))
-        assertFalse(source.contains("lastPreviewSurface = previewSurface\n            pipelineTransitionState = PipelineTransitionState.PREVIEW_ATTACHED\n            startWarmBufferWatchdog"))
+        val manager = managerSource()
+        val guard = manager.substringBefore("lastPreviewSurface !== previewSurface").takeLast(300)
+        assertTrue(guard.contains("cameraDevice == null || captureSession == null"))
+        assertTrue(guard.contains("activeLensId != cameraId"))
+        assertTrue(manager.substringAfter("lastPreviewSurface !== previewSurface").take(100).contains("return@withLock false"))
     }
 
     @Test
     fun `physical sibling handover retains logical device but remains serialized`() {
-        val source = managerSource()
+        val source = managerSource().replace("\r\n", "\n")
 
         assertTrue(source.contains("previousIdentity.logicalCameraId == requestedIdentity.logicalCameraId"))
         assertTrue(source.contains("camera.id == requestedIdentity.logicalCameraId"))

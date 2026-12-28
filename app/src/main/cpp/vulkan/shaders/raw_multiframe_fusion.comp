@@ -1,8 +1,10 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "RawStatistics.h"
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer AnchorRawBuffer { uint anchorWords[]; } anchorBuf;
-layout(std430, binding = 1) readonly buffer SupportRawBuffer { uint supportWords[]; } supportBuf;
+layout(std430, binding = 1) buffer SupportRawBuffer { uint supportWords[]; } supportBuf;
 layout(std430, binding = 2) buffer AccumBuffer { float values[]; } accumBuf;
 layout(std430, binding = 3) buffer WeightBuffer { float values[]; } weightBuf;
 layout(std430, binding = 4) buffer WeightSqBuffer { float values[]; } weightSqBuf;
@@ -10,7 +12,7 @@ layout(std430, binding = 5) buffer CorrelationBuffer { float values[]; } corrBuf
 layout(std430, binding = 6) readonly buffer StaticFieldBuffer { float values[]; } staticBuf;
 layout(std430, binding = 7) readonly buffer ParamsBuffer { uint words[]; } paramsBuf;
 layout(std430, binding = 8) writeonly buffer FinalRawBuffer { uint words[]; } finalBuf;
-layout(std430, binding = 9) writeonly buffer FusionStatsBuffer { vec4 records[]; } statsBuf;
+layout(std430, binding = 9) buffer FusionStatsBuffer { vec4 records[]; } statsBuf;
 layout(std430, binding = 10) buffer FinalStatsBuffer { uint values[]; } finalStatsBuf;
 
 layout(push_constant) uniform PushConstants { uint mode; } pc;
@@ -108,14 +110,21 @@ float referenceVariance(int ch, float signalRef) {
     return max(1.0e-12, pF(P_S0 + uint(ch)) * signalRef + pF(P_O0 + uint(ch)));
 }
 
-// Sparse unscaled second moment for Kish count, separate from variance-weighted sum.
-uint momentIndex(uint x,uint y) {
-    return width()*height()+(y/32u)*((width()+31u)/32u)+x/32u;
+// Statistics use canonical Gr/Gb. Preserve the existing weight/calibration
+// path above verbatim, including the legacy green ordering for GBRG.
+uint noisePlane(uint x,uint y){return uint(mosaicPhase(int(x),int(y)))^(pU(P_CFA)&3u);}
+bool sampled(uint x,uint y){
+    return x==momentAxis(x>>5u,width()) &&
+           y==momentAxis(y>>5u,height());
 }
-void initPixel(uint x, uint y) {
-    if (x >= width() || y >= height()) return;
-    uint idx = y * width() + x;
-    float anchor = anchorRaw(idx);
+uint momentIndex(uint x,uint y){
+    return 5u*((y>>5u)*((width()+31u)/32u)+(x>>5u));
+}
+float sensorVar(uint ch,float signal){
+    float s=pF(P_S0+ch),o=pF(P_O0+ch);
+    return s>=0.0&&o>=0.0?s*signal+o:0.0;
+}
+float referenceWeight(uint x,uint y,float anchor){
     float anchorWeight = 1.0;
     if (pU(P_SPECTRA) != 0u) {
         int ch = cfaChannel(int(x), int(y));
@@ -124,20 +133,37 @@ void initPixel(uint x, uint y) {
         float inv = clamp(referenceVariance(ch, 0.18) / variance, 0.25, 4.0);
         anchorWeight = 1.0 + pF(P_MODEL_CONFIDENCE) * pF(P_TEMPORAL_AUTHORITY) * (inv - 1.0);
     }
+    return anchorWeight;
+}
+void initPixel(uint x, uint y) {
+    if (x >= width() || y >= height()) return;
+    uint idx = y * width() + x;
+    float anchor = anchorRaw(idx);
+    float anchorWeight=referenceWeight(x,y,anchor);
     accumBuf.values[idx] = anchor * anchorWeight;
     weightBuf.values[idx] = anchorWeight;
-    weightSqBuf.values[idx] = anchorWeight * anchorWeight;
-    if(((x|y)&31u)==0u) weightSqBuf.values[momentIndex(x,y)]=anchorWeight*anchorWeight;
-    corrBuf.values[idx] = 0.0;
+    if(sampled(x,y)){
+        uint i=momentIndex(x,y);
+        float v=sensorVar(noisePlane(x,y),normalizedSignal(anchor,int(x),int(y)));
+        float w=anchorWeight;
+        statsBuf.records[i]=vec4(w,w,w*w,0);
+        statsBuf.records[i+1u]=vec4(v,w*w*v,w*sqrt(v),0);
+        statsBuf.records[i+2u]=vec4(0);
+        statsBuf.records[i+3u]=vec4(0,0,0,v);
+        statsBuf.records[i+4u]=vec4(1,v,0,0);
+    }
 }
 
-bool fusePixel(uint x, uint y) {
-    if (x >= width() || y >= height()) return false;
+// Exact mutually exclusive outcomes. Padding lanes never enter a bin.
+const uint INVALID=0xffffffffu;
+uint fusePixel(uint x, uint y, out float acceptedWeight) {
+    acceptedWeight=0.0;
+    if (x >= width() || y >= height()) return INVALID;
     int dx = pI(P_DX);
     int dy = pI(P_DY);
     int sx = int(x) - dx;
     int sy = int(y) - dy;
-    if (sx < 0 || sy < 0 || sx >= int(width()) || sy >= int(height())) return false;
+    if (sx < 0 || sy < 0 || sx >= int(width()) || sy >= int(height())) return 4u;
     uint idx = y * width() + x;
     uint sidx = uint(sy) * width() + uint(sx);
     float anchor = anchorRaw(idx);
@@ -145,7 +171,6 @@ bool fusePixel(uint x, uint y) {
     float support = supportNative;
     float diff = abs(anchor - supportNative);
     float weight = pF(P_SUPPORT_WEIGHT);
-    float relativeVarianceRatio = 1.0;
     float localStatic = 1.0;
 
     bool hdr = pU(P_HDR_ENABLED) != 0u;
@@ -180,15 +205,15 @@ bool fusePixel(uint x, uint y) {
                 smooth01((supportNativeSignal - 0.015) / 0.12) *
                 (1.0 - smooth01((supportNativeSignal - 0.90) / 0.08));
             float sourceAuthority = max(highlightAuthority, shadowAuthority);
-            if (sourceAuthority < 0.01) return false;
+            if (sourceAuthority < 0.01) return 5u;
             weight *= sourceAuthority * ghostConfidence;
         } else {
             // HDR Enhanced main frames deliberately share one exposure state. They must still
             // contribute across the normal scene domain to improve SNR. Reject clipped samples
             // and large normalized disagreements rather than silently discarding the whole frame.
-            if (anchorSignal >= 0.992 || supportNativeSignal >= 0.992) return false;
+            if (anchorSignal >= 0.992 || supportNativeSignal >= 0.992) return 6u;
             float temporalMismatchGate = clamp(0.10 - 0.055 * pF(P_STRICTNESS), 0.040, 0.10);
-            if (mismatch > temporalMismatchGate) return false;
+            if (mismatch > temporalMismatchGate) return 7u;
             weight *= ghostConfidence;
         }
     }
@@ -196,7 +221,7 @@ bool fusePixel(uint x, uint y) {
     if (pU(P_SPECTRA) != 0u) {
         localStatic = staticProbabilityAt(int(x), int(y));
         float authority = localFusionAuthority(localStatic);
-        if (authority < 0.025) return false;
+        if (authority < 0.025) return 8u;
         weight *= authority;
         int ch = cfaChannel(int(x), int(y));
         float physicalS = pF(P_S0 + uint(ch));
@@ -204,13 +229,11 @@ bool fusePixel(uint x, uint y) {
         // Noise is measured in each source's native exposure domain. For HDR the comparison
         // gate is transformed to anchor code values after exposure normalization.
         float supportVariance = max(1.0e-12, physicalS * supportNativeSignal + physicalO);
-        float anchorVariance = max(1.0e-12, physicalS * anchorSignal + physicalO);
-        relativeVarianceRatio = clamp((supportVariance / max(exposureScale * exposureScale, 1.0e-4)) / anchorVariance, 0.10, 8.0);
         float sigmaCode = sqrt(supportVariance) * supportRange / exposureScale;
         float robustSigma = max(3.5 * sigmaCode, 1.5);
         float rejectGate = max(8.0 * sigmaCode, anchorRange * ((hdrExposureBracketSupport) ? 0.035 : 0.012));
-        if ((!hdr || hdrTemporalMainSupport) && diff > rejectGate) return false;
-        if (hdrExposureBracketSupport && anchorSignal < 0.90 && diff > rejectGate) return false;
+        if ((!hdr || hdrTemporalMainSupport) && diff > rejectGate) return 9u;
+        if (hdrExposureBracketSupport && anchorSignal < 0.90 && diff > rejectGate) return 9u;
         float normalized = diff / robustSigma;
         float robustWeight = exp(-0.5 * normalized * normalized);
         float inv = clamp(max(1.0e-12, physicalS * 0.15 + physicalO) / supportVariance, 0.25, 4.0);
@@ -222,28 +245,33 @@ bool fusePixel(uint x, uint y) {
             hdrTemporalMainSupport ? 0.040 : 0.08,
             hdrTemporalMainSupport ? 0.10 : 0.35
         );
-        if (diff > fallbackMaxDiff) return false;
+        if (diff > fallbackMaxDiff) return 7u;
     }
 
-    // Physical residual variance is independent of the optional Spectra weighting.
-    // This changes statistics only; accumulated RAW values/weights stay identical.
-    if (pU(P_SPECTRA) == 0u) {
-        int ch=cfaChannel(int(x),int(y));
-        float physicalS=pF(P_S0+uint(ch)),physicalO=pF(P_O0+uint(ch));
-        float av=physicalS*anchorSignal+physicalO;
-        float sv=physicalS*supportNativeSignal+physicalO;
-        if(av>0.0 && sv>=0.0 && !isnan(av) && !isinf(av) && !isnan(sv) && !isinf(sv))
-            relativeVarianceRatio=sv/(exposureScale*exposureScale*av);
-    }
-    if (weight < 0.01) return false;
+    if(isnan(weight)||isinf(weight)||isnan(support)||isinf(support))return 11u;
+    if (weight < 0.01) return 10u;
     accumBuf.values[idx] += support * weight;
     weightBuf.values[idx] += weight;
-    weightSqBuf.values[idx] += weight * weight * relativeVarianceRatio;
-    if(((x|y)&31u)==0u) weightSqBuf.values[momentIndex(x,y)]+=weight*weight;
-    if (pU(P_SPECTRA) != 0u) {
-        corrBuf.values[idx] += weight * pF(P_MEAN_CORRELATION) * localStatic;
+    if(sampled(x,y)){
+        uint i=momentIndex(x,y);
+        float v=sensorVar(noisePlane(uint(sx),uint(sy)),supportNativeSignal)/(exposureScale*exposureScale);
+        float av=statsBuf.records[i+1u].x;
+        float visibility=pU(P_SPECTRA)!=0u?localStatic:0.0;
+        float fb=clamp(pF(P_FORWARD_BACK),0.0,1.0);
+        float motion=pU(P_SPECTRA)!=0u?clamp(pF(P_MOTION_CONFIDENCE),0.0,1.0):0.0;
+        float d=supportAnchorSignal-anchorSignal;
+        float q=0.0;
+        if(visibility>=.72&&fb>=.20&&motion>0.0&&av+v>0.0&&
+           supportNativeSignal<1.0&&anchorSignal<1.0)
+            q=weight*fb*motion*visibility*exp(-.5*d*d/(av+v));
+        statsBuf.records[i]+=vec4(0,weight,weight*weight,1);
+        statsBuf.records[i+1u]+=vec4(0,weight*weight*v,weight*sqrt(v),
+                                     weight*pF(P_MEAN_CORRELATION)*visibility);
+        statsBuf.records[i+2u]+=vec4(weight*fb,weight*motion,weight*visibility,q);
+        statsBuf.records[i+3u]+=vec4(q*d,q*d*d,q*v,0);
     }
-    return true;
+    acceptedWeight=weight;
+    return 3u;
 }
 
 float hdrReconstruct(float rawValue, uint pixelIndex) {
@@ -269,6 +297,59 @@ float hdrReconstruct(float rawValue, uint pixelIndex) {
     return black + clamp(reconstructed, 0.0, 0.995) * range;
 }
 
+// Bilinear confidence from the staggered observer. A missing observation
+// supplies no evidence against a pixel. Only unresolved disagreement can
+// change weight, so a noisy but consistent static stack keeps all support.
+float observedRisk(uint x,uint y){
+    vec2 p=vec2(x,y)/32.0;
+    uvec2 cell=uvec2(p);
+    vec2 f=fract(p);
+    float risk=0.0;
+    for(uint j=0u;j<2u;j++)for(uint k=0u;k<2u;k++){
+        uvec2 q=min(cell+uvec2(k,j),uvec2((width()-1u)/32u,(height()-1u)/32u));
+        uint i=momentIndex(q.x*32u,q.y*32u);
+        vec2 weights=statsBuf.records[i].xy;
+        float support=weights.y-weights.x;
+        if(support<=1e-5)continue;
+        vec4 evidence=statsBuf.records[i+2u]/support;
+        float motion=min(evidence.x,min(evidence.y,evidence.z));
+        float trust=clamp(.5*(motion+evidence.w),0.0,1.0);
+        risk+=(1.0-trust)*(k==0u?1.0-f.x:f.x)*(j==0u?1.0-f.y:f.y);
+    }
+    return risk;
+}
+// Limit disagreement with the reference after the per-frame alignment,
+// visibility and static gates. Only the JPEG stream uses this estimate.
+// HDR has its own exposure-dependent robust gates and shoulder Jacobian.
+float jpegMean(uint idx,float raw,float w,out float factor){
+    factor=1.0;
+    if(pU(P_SPECTRA)==0u||pU(P_HDR_ENABLED)!=0u)return raw;
+    uint x=idx%width(),y=idx/width();
+    float anchor=anchorRaw(idx);
+    float a=referenceWeight(x,y,anchor);
+    if(w<=a)return raw;
+    float signal=normalizedSignal(anchor,int(x),int(y));
+    float v=sensorVar(noisePlane(x,y),signal);
+    if(!(v>0.0)||signal>=.99)return raw;
+    float d=normalizedSignal(raw,int(x),int(y))-signal;
+    // Var(mean - anchor) for independent equal-exposure samples.
+    // Use a conservative floor for unequal robust weights and quantisation.
+    float variance=v*max(.5,1.0-a/w)+1.0/max(1.0,pF(P_WHITE)*pF(P_WHITE));
+    float z2=d*d/variance;
+    if(z2<=2.25)return raw;
+    float risk=observedRisk(x,y);
+    float excess=max(0.0,z2-mix(4.0,2.25,risk))/mix(9.0,4.0,risk);
+    float trust=clamp(pF(P_MODEL_CONFIDENCE)*pF(P_TEMPORAL_AUTHORITY),0.0,1.0);
+    factor=mix(1.0,1.0/(1.0+excess*excess),trust);
+    if(factor==1.0)return raw;
+    return mix(anchor,raw,factor*w/(a+factor*(w-a)));
+}
+uint jpegCode(uint idx,float raw,float w,uint fallback){
+    float factor;
+    float value=jpegMean(idx,raw,w,factor);
+    return factor==1.0?fallback:uint(clamp(round(value),0.0,65535.0));
+}
+shared uint bins[34];
 void finalizeWord(uint wordIndex) {
     uint totalPixels = width() * height();
     uint pixel0 = wordIndex * 2u;
@@ -276,21 +357,25 @@ void finalizeWord(uint wordIndex) {
     float w0 = max(1.0e-6, weightBuf.values[pixel0]);
     float raw0 = accumBuf.values[pixel0] / w0;
     uint v0 = uint(clamp(round(hdrReconstruct(raw0, pixel0)), 0.0, 65535.0));
-    uint v1 = 0u;
+    uint v1 = 0u,j1=0u;
     if (pixel0 + 1u < totalPixels) {
         float w1 = max(1.0e-6, weightBuf.values[pixel0 + 1u]);
         float raw1 = accumBuf.values[pixel0 + 1u] / w1;
         v1 = uint(clamp(round(hdrReconstruct(raw1, pixel0 + 1u)), 0.0, 65535.0));
+        j1=jpegCode(pixel0+1u,raw1,w1,v1);
     }
+    // Last support has already been consumed. Keep finalBuf for publication.
+    supportBuf.supportWords[wordIndex]=jpegCode(pixel0,raw0,w0,v0)|(j1<<16u);
     finalBuf.words[wordIndex] = (v0 & 0xffffu) | ((v1 & 0xffffu) << 16u);
 
-    atomicMin(finalStatsBuf.values[0], v0);
-    atomicMax(finalStatsBuf.values[1], v0);
-    if (v0 >= uint(max(1.0, pF(P_WHITE)))) atomicAdd(finalStatsBuf.values[2], 1u);
+    atomicAdd(bins[3], 1u);
+    atomicMin(bins[0], v0);
+    atomicMax(bins[1], v0);
+    if (v0 >= uint(max(1.0, pF(P_WHITE)))) atomicAdd(bins[2], 1u);
     if (pixel0 + 1u < totalPixels) {
-        atomicMin(finalStatsBuf.values[0], v1);
-        atomicMax(finalStatsBuf.values[1], v1);
-        if (v1 >= uint(max(1.0, pF(P_WHITE)))) atomicAdd(finalStatsBuf.values[2], 1u);
+        atomicMin(bins[0], v1);
+        atomicMax(bins[1], v1);
+        if (v1 >= uint(max(1.0, pF(P_WHITE)))) atomicAdd(bins[2], 1u);
     }
 }
 
@@ -298,49 +383,67 @@ void sampleFusionStats(uint sx, uint sy) {
     uint sampleCols = pU(P_SAMPLE_COLS);
     uint sampleRows = pU(P_SAMPLE_ROWS);
     if (sx >= sampleCols || sy >= sampleRows) return;
-    uint stride = max(1u, pU(P_SAMPLE_STRIDE));
-    uint x = min(width() - 1u, sx * stride);
-    uint y = min(height() - 1u, sy * stride);
-    uint idx = y * width() + x;
-    float totalWeight = max(1.0e-6, weightBuf.values[idx]);
-    float independent = clamp(weightSqBuf.values[idx] / (totalWeight * totalWeight), 0.02, 1.0);
-    float supportWeight = max(0.0, totalWeight - 1.0);
-    if (pU(P_SPECTRA) != 0u) {
-        float anchor = anchorRaw(idx);
-        int ch = cfaChannel(int(x), int(y));
-        float signal = normalizedSignal(anchor, int(x), int(y));
-        float variance = max(1.0e-12, pF(P_S0 + uint(ch)) * signal + pF(P_O0 + uint(ch)));
-        float inv = clamp(referenceVariance(ch, 0.18) / variance, 0.25, 4.0);
-        float anchorWeight = 1.0 + pF(P_MODEL_CONFIDENCE) * pF(P_TEMPORAL_AUTHORITY) * (inv - 1.0);
-        supportWeight = max(0.0, totalWeight - anchorWeight);
+    uint x=momentAxis(sx,width()),y=momentAxis(sy,height());
+    uint idx=y*width()+x,i=momentIndex(x,y);
+    float raw=accumBuf.values[idx]/max(weightBuf.values[idx],1e-6);
+    float slope=1.0;
+    if(pU(P_HDR_ENABLED)!=0u){
+        float black=clamp(blackAt(int(x),int(y)),0.0,pF(P_WHITE)-1.0);
+        float z=max(0.0,(raw-black)/max(1.0,pF(P_WHITE)-black));
+        // Jacobian of hdrReconstruct, leaving the pixel path unchanged.
+        if(z>.72)slope=.275/.62*exp(-(z-.72)/.62);
+        else if(z<.30){
+            float u=z/.30;
+            slope+=.16*(1.0-smooth01(u)-6.0*u*u*(1.0-u));
+        }
     }
-    float rho = supportWeight > 1.0e-5 ? clamp(corrBuf.values[idx] / supportWeight, 0.0, 0.95) : 0.0;
-    float localScale = clamp(independent + rho * (1.0 - independent), independent, 1.0);
-    float effective = max(1.0,totalWeight*totalWeight/max(1e-12,weightSqBuf.values[momentIndex(x,y)]));
-    uint outIdx = sy * sampleCols + sx;
-    statsBuf.records[outIdx] = vec4(localScale, effective, supportWeight > 1.0e-5 ? 0.0 : 1.0, totalWeight);
+    statsBuf.records[i+1u].xy*=slope*slope;
+    statsBuf.records[i+1u].z*=slope;
+    float signal=normalizedSignal(round(hdrReconstruct(raw,idx)),int(x),int(y));
+    statsBuf.records[i+3u].w=sensorVar(noisePlane(x,y),signal);
+    float factor;
+    float jpeg=jpegMean(idx,raw,weightBuf.values[idx],factor);
+    float model=sensorVar(noisePlane(x,y),normalizedSignal(round(jpeg),int(x),int(y)));
+    statsBuf.records[i+4u]=vec4(factor,model,0,0);
 }
 
-shared uint workgroupContributionCount;
+
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
     if (pc.mode == 0u) { initPixel(x, y); return; }
+    uint lane=gl_LocalInvocationIndex;
     if (pc.mode == 1u) {
-        if (gl_LocalInvocationIndex == 0u) workgroupContributionCount = 0u;
+        if(lane<34u)bins[lane]=0u;
         barrier();
-        bool contributed = fusePixel(x, y);
-        if (contributed) atomicAdd(workgroupContributionCount, 1u);
+        float w;
+        uint bin=fusePixel(x,y,w);
+        if(bin!=INVALID)atomicAdd(bins[bin],1u);
+        if(bin==3u){
+            atomicAdd(bins[14u+noisePlane(x,y)],1u);
+            atomicAdd(bins[18u+4u*(y*4u/height())+x*4u/width()],1u);
+            // Accepted weights are <= 4. Q16 sum per group fits uint.
+            atomicAdd(bins[12],uint(round(w*65536.0)));
+        }
         barrier();
-        if (gl_LocalInvocationIndex == 0u && workgroupContributionCount > 0u) {
-            atomicAdd(finalStatsBuf.values[3], workgroupContributionCount);
+        if(lane<34u && bins[lane]!=0u){
+            uint old=atomicAdd(finalStatsBuf.values[lane],bins[lane]);
+            if(lane==12u && old>0xffffffffu-bins[12])atomicAdd(finalStatsBuf.values[13],1u);
         }
         return;
     }
     if (pc.mode == 2u) {
-        if (gl_LocalInvocationID.y != 0u || gl_GlobalInvocationID.y != 0u) return;
-        finalizeWord(x);
+        if(lane<4u)bins[lane]=lane==0u?65535u:0u;
+        barrier();
+        finalizeWord(x+y*gl_NumWorkGroups.x*16u);
+        barrier();
+        if(lane==0u && bins[3]>0u){
+            atomicMin(finalStatsBuf.values[0],bins[0]);
+            atomicMax(finalStatsBuf.values[1],bins[1]);
+            atomicAdd(finalStatsBuf.values[2],bins[2]);
+            atomicAdd(finalStatsBuf.values[3],bins[3]);
+        }
         return;
     }
     if (pc.mode == 3u) { sampleFusionStats(x, y); return; }

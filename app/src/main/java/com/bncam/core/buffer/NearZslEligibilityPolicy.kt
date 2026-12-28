@@ -11,12 +11,25 @@ object NearZslEligibilityPolicy {
     const val CONSERVATIVE_FALLBACK_ROLLING_SHUTTER_SKEW_NS = 30_000_000L // 30 ms
 
     fun calculateFullExposureEndNs(pair: ZslFramePair): Long {
-        val sensorStartNs = try { pair.metadata?.get(CaptureResult.SENSOR_TIMESTAMP) } catch (_: Throwable) { null } ?: pair.timestamp
-        val exposureTimeNs = try { pair.metadata?.get(CaptureResult.SENSOR_EXPOSURE_TIME) } catch (_: Throwable) { null } ?: pair.exposureTimeNs
-        val rollingShutterSkewNs = try { pair.metadata?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) } catch (_: Throwable) { null }
+        val sensorStartNs = pair.sensorMetadataSnapshot?.sensorTimestampNs ?: try { pair.metadata?.get(CaptureResult.SENSOR_TIMESTAMP) } catch (_: Throwable) { null } ?: pair.timestamp
+        val exposureTimeNs = pair.sensorMetadataSnapshot?.exposureTimeNs ?: try { pair.metadata?.get(CaptureResult.SENSOR_EXPOSURE_TIME) } catch (_: Throwable) { null } ?: pair.exposureTimeNs
+        val rollingShutterSkewNs = pair.sensorMetadataSnapshot?.rollingShutterSkewNs ?: try { pair.metadata?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) } catch (_: Throwable) { null }
             ?: if (pair.rollingShutterSkewNs > 0L) pair.rollingShutterSkewNs else CONSERVATIVE_FALLBACK_ROLLING_SHUTTER_SKEW_NS
         return sensorStartNs + exposureTimeNs + rollingShutterSkewNs
     }
+
+    fun referenceNs(pair: ZslFramePair): Long? =
+        if (pair.sensorTimestampComparableToElapsedRealtime) calculateFullExposureEndNs(pair)
+        else (pair.pairCompleteElapsedNs.takeIf { it > 0L }
+            ?: maxOf(pair.imageArrivalElapsedNs, pair.metadataArrivalElapsedNs)).takeIf { it > 0L }
+
+    fun ageMs(pair: ZslFramePair, elapsedNs: Long): Double? =
+        referenceNs(pair)?.let { (elapsedNs - it) / 1_000_000.0 }
+
+    // Existing stale-frame preference is a reliability ceiling, separate from the
+    // much shorter window in which quality may influence the shutter moment.
+    fun notStale(pair: ZslFramePair, elapsedNs: Long): Boolean =
+        ageMs(pair, elapsedNs)?.let { it >= 0.0 && it < 2000.0 } == true
 
     fun isFullyPreShutter(
         pair: ZslFramePair,

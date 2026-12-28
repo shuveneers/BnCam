@@ -16,6 +16,9 @@ class ViewfinderStreamSelectionTest {
 
     @Test
     fun selectedBufferTracksRawProfilesButKeepsYuvOnYuvProfile() {
+        assertEquals(ViewfinderEffectiveSource.YUV, resolveEffectiveViewfinderSource(
+            ViewfinderStream.SELECTED_BUFFER, ViewfinderEffectiveSource.RAW10, profileId = ""
+        ))
         assertEquals(
             ViewfinderEffectiveSource.YUV,
             resolveEffectiveViewfinderSource(
@@ -27,14 +30,14 @@ class ViewfinderStreamSelectionTest {
             ViewfinderEffectiveSource.RAW10,
             resolveEffectiveViewfinderSource(
                 ViewfinderStream.SELECTED_BUFFER,
-                ViewfinderEffectiveSource.RAW10
+                ViewfinderEffectiveSource.RAW10, profileId = "test-raw10"
             )
         )
         assertEquals(
             ViewfinderEffectiveSource.RAW_SENSOR,
             resolveEffectiveViewfinderSource(
                 ViewfinderStream.SELECTED_BUFFER,
-                ViewfinderEffectiveSource.RAW_SENSOR
+                ViewfinderEffectiveSource.RAW_SENSOR, profileId = "test-raw"
             )
         )
     }

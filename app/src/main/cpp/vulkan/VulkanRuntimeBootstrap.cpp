@@ -1,3 +1,4 @@
+#include "RawDispatch.h"
 #include "VulkanRuntimeBootstrap.h"
 #include "VulkanRuntime.h"
 #include "VulkanDebugUtilsAdapter.h"
@@ -577,6 +578,7 @@ BootstrapResult VulkanRuntimeBootstrap::initialize(
         vkGetPhysicalDeviceProperties(result.handles.physicalDevice, &devProps);
 
         result.capabilities.schemaVersion = kRuntimeSchemaVersion;
+        dispatch::publish(devProps);
         result.capabilities.selectedDeviceName = devProps.deviceName;
         result.capabilities.vendorId = devProps.vendorID;
         result.capabilities.deviceId = devProps.deviceID;

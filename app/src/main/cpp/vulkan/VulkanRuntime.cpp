@@ -574,6 +574,7 @@ SpectraNoiseMapPlannerResult VulkanRuntime::executeRawNoiseMapPlannerFromNormali
 SpectraTemporalObserverResult VulkanRuntime::executeSpectraTemporalObserver(
         const SpectraTemporalObserverRequest& request
 ) noexcept {
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
     SpectraTemporalObserverResult rejected{};
     rejected.attempted = true;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
@@ -670,8 +671,16 @@ bool VulkanRuntime::readbackSpectraRawFinalizeResident(
     bool ok = false;
     {
         std::lock_guard<std::mutex> submitLock(submissionMutex_);
-        ok = spectraRawFinalizeBackend_.readbackResidentOutput(
-                device, queue, generation, output);
+        VkBuffer lsc=VK_NULL_HANDLE;
+        std::uint64_t bytes=0;
+        std::uint32_t width=0,height=0;
+        if(spectraNeuralRemainingLscBackend_.resolveResidentOutput(generation,lsc,bytes,width,height)){
+            const auto imageBytes=std::uint64_t(width)*height*sizeof(float);
+            ok=imageBytes<=bytes && spectraRawFinalizeBackend_.readbackResidentOutput(
+                    device,queue,generation,output,lsc,imageBytes);
+        }else{
+            ok=spectraRawFinalizeBackend_.readbackResidentOutput(device,queue,generation,output);
+        }
     }
     completeSubmission();
     return ok;
@@ -868,6 +877,7 @@ std::uint64_t VulkanRuntime::rawPreviewOutputHardwareBufferUsage() const noexcep
 RawCaptureCanonicalizeResult VulkanRuntime::executeRawCaptureCanonicalize(
         const RawCaptureCanonicalizeRequest& request
 ) noexcept {
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
     RawCaptureCanonicalizeResult rejected{};
     rejected.attempted = true;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
@@ -907,6 +917,7 @@ RawCaptureCanonicalizeResult VulkanRuntime::executeRawCaptureCanonicalize(
 RawMultiFrameResult VulkanRuntime::executeRawMultiFrame(
         const RawMultiFrameRequest& request
 ) noexcept {
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
     RawMultiFrameResult rejected{};
     rejected.attempted = true;
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
@@ -958,6 +969,8 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromMultiFrame(
         const RawJpegNormalizeRequest& request,
         std::uint64_t rawMultiFrameGeneration
 ) noexcept {
+    std::lock_guard<std::mutex> orchestrationLock(neuralOrchestrationMutex_);
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
     RawJpegNormalizeResult rejected{};
     rejected.attempted = true;
     VkDevice device = VK_NULL_HANDLE;
@@ -986,9 +999,10 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromMultiFrame(
         std::uint64_t residentBytes = 0u;
         std::uint32_t residentWidth = 0u;
         std::uint32_t residentHeight = 0u;
+        std::vector<float> jpegGrid;
         if (!rawMultiFrameBackend_.resolveResidentOutput(
                     rawMultiFrameGeneration, residentRaw, residentBytes,
-                    residentWidth, residentHeight) ||
+                    residentWidth, residentHeight, &jpegGrid) ||
             residentWidth != request.inputWidth || residentHeight != request.inputHeight) {
             result.attempted = true;
             result.failureReason = "RAW_JPEG_NORMALIZE_RESIDENT_MULTIFRAME_GENERATION_INVALID";
@@ -999,6 +1013,7 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromMultiFrame(
             if (resolved.generationId == 0u) resolved.generationId = rawMultiFrameGeneration;
             result = rawJpegNormalizeBackend_.execute(
                     device, queue, commandPool, *allocator, resolved);
+            result.jpegFusionGrid=std::move(jpegGrid);
         }
     }
     if (result.submissionMayRemainInFlight) {
@@ -1013,6 +1028,8 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromResidentRaw(
         const RawJpegNormalizeRequest& request,
         std::uint64_t residentRawGeneration
 ) noexcept {
+    std::lock_guard<std::mutex> orchestrationLock(neuralOrchestrationMutex_);
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
     RawJpegNormalizeResult rejected{};
     rejected.attempted = true;
     if (residentRawGeneration == 0u || request.inputWidth == 0u || request.inputHeight == 0u ||
@@ -1047,8 +1064,9 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromResidentRaw(
         std::uint64_t residentBytes = 0u;
         std::uint32_t residentWidth = 0u;
         std::uint32_t residentHeight = 0u;
+        std::vector<float> jpegGrid;
         bool resolved = rawMultiFrameBackend_.resolveResidentOutput(
-                residentRawGeneration, residentRaw, residentBytes, residentWidth, residentHeight);
+                residentRawGeneration, residentRaw, residentBytes, residentWidth, residentHeight, &jpegGrid);
         const char* sourceBackend = "RAW_MULTIFRAME_RESIDENT";
         if (!resolved) {
             resolved = rawCaptureBackend_.resolveResidentOutput(
@@ -1070,6 +1088,7 @@ RawJpegNormalizeResult VulkanRuntime::executeRawJpegNormalizeFromResidentRaw(
             }
             result = rawJpegNormalizeBackend_.execute(
                     device, queue, commandPool, *allocator, resolvedRequest);
+            result.jpegFusionGrid=std::move(jpegGrid);
             if (result.success) {
                 result.backend += std::string("_FROM_") + sourceBackend;
             }

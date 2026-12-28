@@ -37,14 +37,11 @@ class DefaultRawApi36AuthoritySourceContractTest {
 
     @Test
     fun `advertised capability is not sufficient once runtime route is rejected`() {
-        val source = manager()
-        val exposure = source.substringAfter("private fun applyExposurePolicy")
-            .substringBefore("private fun cancelFocusTimingJobs")
-
-        assertTrue(exposure.contains("priorityModeAllowed = priorityModeSupported"))
-        assertTrue(exposure.contains("defaultRawApi36AuthorityTracker.isAllowed(pipelineGeneration)"))
+        val exposure = manager().substringAfter("private fun applyExposurePolicy")
+        assertTrue(exposure.contains("authorityAllowed = defaultRawApi36AuthorityTracker.isAllowed(pipelineGeneration)"))
+        assertTrue(exposure.contains("val priorityModeAllowed = api36Route.useExposureTimePriority && centralPriorityAllocation != null"))
         assertTrue(exposure.contains("if (priorityModeAllowed)"))
-        assertTrue(exposure.contains("fallback=AE_LUMA_ANCHOR_BOOTSTRAP"))
-        assertTrue(exposure.contains("fallback=MANUAL_LINEAR_LUMA_FEEDBACK"))
+        assertTrue(exposure.contains("if (api36Route.aeOwnsSensorSensitivity)"))
+        assertTrue(exposure.contains("if (api36Route.aeOwnsSensorFrameDuration)"))
     }
 }

@@ -90,7 +90,7 @@ uint decodePixel(uint localPixelIndex) {
 }
 
 void main() {
-    uint wordIndex = gl_GlobalInvocationID.x;
+    uint wordIndex = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x);
     uint totalPixels = pc.outputWidth * pc.outputHeight;
     uint totalWords = (totalPixels + 1u) / 2u;
     if (wordIndex >= totalWords) return;

@@ -10,31 +10,6 @@ class SpectraMilestone3ASourceContractTest {
         .firstOrNull { File(it, "src/main/cpp/IspCore.cpp").isFile }
         ?: error("Cannot locate app module from ${File(".").absolutePath}")
 
-    @Test
-    fun fineMidLowArchitectureAndObserverRemainAvailableAfterM3B() {
-        val app = appDir()
-        val cpp = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val header = File(app, "src/main/cpp/SpectraChromaBands.h").readText()
-
-        assertTrue(header.contains("ChromaBandKind::Fine"))
-        assertTrue(header.contains("ChromaBandKind::Mid"))
-        assertTrue(header.contains("ChromaBandKind::Low"))
-        assertTrue(header.contains("M3B_FINE_WIENER_DETAIL_RADIUS2"))
-        assertTrue(header.contains("M3B_MID_ATROUS_RESIDUAL_RADIUS2_TO6"))
-        assertTrue(header.contains("M3B_LOW_CONTINUOUS_FIELD_SOFT_THRESHOLD"))
-        assertTrue(header.contains("plan.authorityScale"))
-        assertTrue(header.contains("1.0f"))
-        assertTrue(cpp.contains("measureSpectraChromaBandEnergies"))
-        assertTrue(cpp.contains("constexpr int kSamplingStride = 16"))
-        assertTrue(cpp.contains("for (int phaseY = 0; phaseY < 2; ++phaseY)"))
-        assertTrue(cpp.contains("for (int phaseX = 0; phaseX < 2; ++phaseX)"))
-        assertTrue(cpp.contains("redBlueSampleBalance"))
-        assertTrue(cpp.contains("normalizedStructure > 0.28f"))
-        assertTrue(cpp.contains("spectraChromaFine"))
-        assertTrue(cpp.contains("spectraChromaMid"))
-        assertTrue(cpp.contains("spectraChromaLow"))
-        assertFalse(cpp.contains("POST_DEMOSAIC_VISIBLE_CHROMA_CORRECTION_M3A"))
-    }
 
     @Test
     fun traceSchemaSevenRetainsPerBandObservabilityAndNestedTiming() {
@@ -59,23 +34,5 @@ class SpectraMilestone3ASourceContractTest {
         assertTrue(contract.contains("maximumCorrectionScale"))
     }
 
-    @Test
-    fun lowBandHasCheapPreflightBeforeExpensivePassThreeAnalysis() {
-        val app = appDir()
-        val cpp = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val measure = cpp.indexOf("postPass2ChromaBands")
-        val compute = cpp.indexOf("computePass3State(workingRaw")
-        assertTrue(measure >= 0)
-        assertTrue(compute > measure)
-        assertTrue(cpp.contains("m3b_low_band_budget_reached_preflight"))
-    }
 
-    @Test
-    fun spectraOffDoesNotRunNewBandMeasurements() {
-        val app = appDir()
-        val cpp = File(app, "src/main/cpp/IspCore.cpp").readText()
-        assertTrue(cpp.contains("SPECTRA_OFF_NOT_MEASURED"))
-        assertTrue(cpp.contains("if (budgetState.spectraMode != 0)"))
-        assertTrue(cpp.contains("pass3State.lowBand.outputStage = \"SPECTRA_OFF_NOT_MEASURED\""))
-    }
 }

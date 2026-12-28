@@ -11,7 +11,7 @@ class FocusTrackingAccuracySourceContractTest {
     @Test
     fun trackingRunsAtAvailableAnalysisCadenceAndUsesAdaptiveAfRegions() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        assertTrue(manager.contains("val runTracking = wantsTrackingAnalysis"))
+        assertTrue(manager.contains("if (wantsTrackingAnalysis)"))
         assertFalse(manager.contains("wantsTrackingAnalysis && frameIndex % 2L"))
         assertTrue(manager.contains("FocusTrackingPolicy.adaptiveAfRegionPct"))
         assertTrue(manager.contains("FocusTrackingPolicy.reacquisitionSearchRadius"))

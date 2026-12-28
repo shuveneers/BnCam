@@ -1,6 +1,8 @@
+#include "RawDispatch.h"
 #include "VulkanComputePipelineManager.h"
 #include "VulkanShaderBytecode.h"
 #include "Raw10UnpackSpirv.h"
+#include "Raw16CanonicalizeSpirv.h"
 #include "vk_mem_alloc.h"
 
 #include "VulkanRuntime.h"
@@ -85,7 +87,7 @@ bool VulkanComputePipelineManager::initializePipelines(VkDevice device) {
     }
 
     // 4. RAW16 Canonicalize Pipeline
-    const auto& raw16Spirv = getRaw16CanonicalizeSpirv();
+    const auto& raw16Spirv = getRaw16CanonicalizeSpirvGenerated();
     VkShaderModuleCreateInfo raw16ModInfo{};
     raw16ModInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     raw16ModInfo.codeSize = raw16Spirv.size() * sizeof(std::uint32_t);
@@ -489,11 +491,18 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRaw10Unpack(
     result.diagnostics.inputResourceIdentity = "raw10-input-" + std::to_string(generationId);
     result.diagnostics.outputResourceIdentity = "canonical-raw16-" + std::to_string(generationId);
     result.diagnostics.inputBytes = inputBytes;
-    result.diagnostics.outputBytes = static_cast<std::uint64_t>(width) * height * 2u;
+    const auto limits=dispatch::limits();
+    const auto words=dispatch::divUp(std::uint64_t(width)*height,2);
+    const auto grid=limits.linear(words,256);
+    if(!grid || !limits.image(width,height) || !limits.fits(words*4) ||
+       !limits.fits(inputBytes) || inputRowStrideBytes < dispatch::divUp(width,4u)*5u ||
+       std::uint64_t(height)*inputRowStrideBytes > inputBytes || inputBytes%4) {
+        result.diagnostics.failureReason=result.failureReason="RAW_DISPATCH_OR_LAYOUT_INVALID";
+        return result;
+    }
+    result.diagnostics.outputBytes = words*4;
     result.diagnostics.readbackBytes = result.diagnostics.outputBytes;
-    const std::uint64_t outputWords = (static_cast<std::uint64_t>(width) * height + 1u) / 2u;
-    const std::uint32_t dispatchGroups = static_cast<std::uint32_t>((outputWords + 255u) / 256u);
-    result.diagnostics.dispatchDimensions = "(" + std::to_string(dispatchGroups) + ", 1, 1)";
+    result.diagnostics.dispatchDimensions = "(" + std::to_string(grid.x) + ", " + std::to_string(grid.y) + ", 1)";
     result.diagnostics.fallback = false;
 
     if (!initialized_ || device == VK_NULL_HANDLE || inputBuffer == VK_NULL_HANDLE || raw10Pipeline_ == VK_NULL_HANDLE) {
@@ -584,7 +593,7 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRaw10Unpack(
 
     RawStagePushConstants push{width, height, inputRowStrideBytes, width * 2u};
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, dispatchGroups, 1, 1);
+    vkCmdDispatch(cmd, grid.x, grid.y, 1);
     vkEndCommandBuffer(cmd);
 
     VkFence fence = VK_NULL_HANDLE;
@@ -642,9 +651,18 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRaw16Canonicalize(
     result.diagnostics.inputResourceIdentity = "raw16-input-" + std::to_string(generationId);
     result.diagnostics.outputResourceIdentity = "canonical-raw16-" + std::to_string(generationId);
     result.diagnostics.inputBytes = inputBytes;
-    result.diagnostics.outputBytes = static_cast<std::uint64_t>(width) * height * 2u;
+    const auto limits=dispatch::limits();
+    const auto words=dispatch::divUp(std::uint64_t(width)*height,2);
+    const auto grid=limits.linear(words,256);
+    if(!grid || !limits.image(width,height) || !limits.fits(words*4) ||
+       !limits.fits(inputBytes) || inputRowStrideBytes < std::uint64_t(width)*2u ||
+       std::uint64_t(height)*inputRowStrideBytes > inputBytes || inputBytes%4) {
+        result.diagnostics.failureReason=result.failureReason="RAW_DISPATCH_OR_LAYOUT_INVALID";
+        return result;
+    }
+    result.diagnostics.outputBytes = words*4;
     result.diagnostics.readbackBytes = result.diagnostics.outputBytes;
-    result.diagnostics.dispatchDimensions = "(" + std::to_string((width * height + 255) / 256) + ", 1, 1)";
+    result.diagnostics.dispatchDimensions = "(" + std::to_string(grid.x) + ", " + std::to_string(grid.y) + ", 1)";
     result.diagnostics.fallback = false;
 
     if (!initialized_ || device == VK_NULL_HANDLE || inputBuffer == VK_NULL_HANDLE || raw16Pipeline_ == VK_NULL_HANDLE) {
@@ -735,7 +753,7 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRaw16Canonicalize(
 
     RawStagePushConstants push{width, height, inputRowStrideBytes, width * 2u};
     vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, (width * height + 255u) / 256u, 1, 1);
+    vkCmdDispatch(cmd, grid.x, grid.y, 1);
     vkEndCommandBuffer(cmd);
 
     VkFence fence = VK_NULL_HANDLE;
@@ -789,12 +807,17 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRawLinearization(
     std::uint64_t generationId
 ) {
     ComputeExecutionResult result{};
+    const auto limits=dispatch::limits();
+    if(!limits.plane(width,height)||!limits.fits(std::uint64_t(width)*height*4)) {
+        result.diagnostics.failureReason=result.failureReason="RAW_COMPUTE_DISPATCH_INVALID";
+        return result;
+    }
     result.diagnostics.stageId = "RAW_LINEARIZATION";
     result.diagnostics.shaderVersion = "SPIR-V 1.0 (GLSL 450)";
     result.diagnostics.pipelineIdentity = "vulkan-raw-linearization-pipeline";
     result.diagnostics.inputResourceIdentity = "canonical-raw16-" + std::to_string(generationId);
     result.diagnostics.outputResourceIdentity = "linear-raw32f-" + std::to_string(generationId);
-    result.diagnostics.inputBytes = static_cast<std::uint64_t>(width) * height * 2u;
+    result.diagnostics.inputBytes = dispatch::divUp(std::uint64_t(width)*height,2)*4;
     result.diagnostics.outputBytes = static_cast<std::uint64_t>(width) * height * 4u;
     result.diagnostics.readbackBytes = result.diagnostics.outputBytes;
     result.diagnostics.dispatchDimensions = "(" + std::to_string((width + 15) / 16) + ", " + std::to_string((height + 15) / 16) + ", 1)";
@@ -1237,6 +1260,11 @@ ComputeExecutionResult VulkanComputePipelineManager::executeRawRobustMeanFusion(
     std::uint64_t generationId
 ) {
     ComputeExecutionResult result{};
+    const auto limits=dispatch::limits();
+    if(!limits.plane(width,height)||!limits.fits(std::uint64_t(width)*height*4)) {
+        result.diagnostics.failureReason=result.failureReason="RAW_COMPUTE_DISPATCH_INVALID";
+        return result;
+    }
     result.diagnostics.stageId = "RAW_ROBUST_MEAN_FUSION";
     result.diagnostics.shaderVersion = "SPIR-V 1.0 (GLSL 450)";
     result.diagnostics.pipelineIdentity = "vulkan-raw-robust-mean-fusion-pipeline";

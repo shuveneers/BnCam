@@ -126,6 +126,7 @@ internal class ShutterCandidateCollector(
         expectedGeneration: Int,
         expectedFormat: Int,
         requestedInitialCandidateCount: Int,
+        leases: MutableList<com.bncam.core.buffer.FrameLease>,
         reservedAnchor: com.bncam.core.buffer.FrameLease? = null
     ): ShutterCandidateCollectionResult {
         val collectorStartedElapsedNs = SystemClock.elapsedRealtimeNanos()
@@ -328,7 +329,7 @@ internal class ShutterCandidateCollector(
                 ownedCandidates.clear()
             } else {
                 ownedCandidates.sortByDescending { pair: ZslFramePair ->
-                    val deltaMs = if (shutterTimestampNs > 0L && pair.timestamp > 0L) kotlin.math.abs(pair.timestamp - shutterTimestampNs) / 1_000_000.0 else 0.0
+                    val deltaMs = kotlin.math.abs(sensorDeltaMs(pair.timestamp) ?: completionRelativeToShutterMs(pair.pairCompleteElapsedNs) ?: 0.0)
                     val recency = kotlin.math.max(0.0, 1.0 - (deltaMs / 100.0))
                     val focusConf = pair.focusConfidence.toDouble()
                     val afScore = when (pair.afState) {
@@ -436,20 +437,13 @@ internal class ShutterCandidateCollector(
         }
 
         try {
-            var initialCandidates = ringBuffer.queryCandidates(
-                userShutterTimestampNs = shutterTimestampNs,
-                maxCount = initialCandidateLimit,
-                shutterTimestampDomain = shutterTimestampDomain
-            )
+            fun initial() = ringBuffer.queryAndLeaseCandidates(
+                shutterTimestampNs, initialCandidateLimit, shutterTimestampDomain, expectedFormat = expectedFormat
+            ).map { leases.add(it.lease); it.frame }
+            var initialCandidates = initial()
             if (initialCandidates.isEmpty()) {
-                val coldFrame = ringBuffer.awaitColdStartPreShutterFrame(
-                    userShutterTimestampNs = shutterTimestampNs,
-                    maxWaitMs = 200L,
-                    shutterTimestampDomain = shutterTimestampDomain
-                )
-                if (coldFrame != null) {
-                    initialCandidates = listOf(coldFrame)
-                }
+                ringBuffer.awaitColdStartPreShutterFrame(shutterTimestampNs, 200L, shutterTimestampDomain)
+                initialCandidates = initial()
             }
             initialCandidates.forEach { considerTransferredFrame(it, "INITIAL_COMPLETE_PAIR") }
 
@@ -588,11 +582,11 @@ internal class ShutterCandidateCollector(
                         reason = "DOES_NOT_IMPROVE_SHUTTER_PROXIMITY_OR_TEMPORAL_COVERAGE"
                     )
                 } else {
-                    val transferred = ringBuffer.takeCompleteFrame(
+                    val transferred = ringBuffer.leaseCompleteFrameForAnalysis(
                         timestampNs = event.sensorTimestampNs,
                         generationId = expectedGeneration,
                         expectedFormat = expectedFormat
-                    )
+                    )?.also { leases.add(it) }?.pair
                     if (transferred == null) {
                         recordConsideration(
                             origin = "COMPLETED_DURING_COLLECTION",

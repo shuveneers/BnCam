@@ -25,8 +25,12 @@ class Phase4SensorColorNeutralitySourceContractTest {
         assertFalse("transform.getElement(row, column)" in engine)
         assertFalse("getElement(index / 3, index % 3)" in manager)
         assertTrue(production.filterValues { "getElement(" in it }.keys == setOf(
-            File(appDir, "src/main/java/com/bncam/core/quality/RawColorTransformEngine.kt")
+            File(appDir, "src/main/java/com/bncam/core/quality/RawColorTransformEngine.kt"),
+            File(appDir, "src/main/java/com/bncam/core/quality/PhysicalSensorProfileRegistry.kt"),
+            File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         ))
+        assertTrue("getElement(n%3,n/3)" in manager)
+        assertTrue(production.values.any { "getElement(column, row).safeFloatOrNull()" in it })
     }
 
     @Test

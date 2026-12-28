@@ -78,6 +78,8 @@ struct IspFrameMetadata {
     // Optional developer-only intermediate dumps. Disabled by default and never used by DNG.
     bool rawJpegDebugDumpsEnabled = false;
     std::string rawJpegDebugDumpDirectory;
+    std::string exactMasterDirectory;
+    int exactCropX=0,exactCropY=0;
 
     // Auxiliary phone color sensor fields (Phase 4S)
     bool phoneAssistanceSensorsEnabled = false;
@@ -247,6 +249,7 @@ struct SpectraPass2State {
 // Phase 13 final production RAW-JPEG entry. Pixel ownership stays in Vulkan;
 // masterRaw16 is used only for bounded compact planning and explicit CPU failsafe after GPU failure.
 struct ResidentRawRenderInput {
+    std::vector<float> jpegFusionGrid;
     RawNormalizedSampleView sampleView{};
     std::uint64_t rawNormalizeGeneration = 0u;
 };

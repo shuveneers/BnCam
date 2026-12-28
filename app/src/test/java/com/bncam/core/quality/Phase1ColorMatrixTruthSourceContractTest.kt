@@ -21,8 +21,8 @@ class Phase1ColorMatrixTruthSourceContractTest {
     @Test
     fun `diagnostics expose pre and effective matrix row sums separately`() {
         val source = File(appDir, "src/main/java/com/bncam/core/quality/SensorCalibration.kt").readText()
-        assertTrue("Color Matrix Metadata Pre-Normalization Values" in source)
-        assertTrue("Color Matrix Pre-Normalization Row Sums" in source)
+        assertTrue("Color Matrix Original Metadata Values" in source)
+        assertTrue("Color Matrix Original Row Sums" in source)
         assertTrue("Color Matrix Effective Row Sums" in source)
         assertTrue("Color Matrix Neutral Row Normalization Applied" in source)
     }

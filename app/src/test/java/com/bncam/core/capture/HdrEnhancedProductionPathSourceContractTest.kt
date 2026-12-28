@@ -15,7 +15,7 @@ class HdrEnhancedProductionPathSourceContractTest {
         val manager = File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
         assertTrue(authority.contains("computationalHdrRouteEnabled -> CaptureStrategy.HDR_ENHANCED"))
         assertTrue(manager.contains("CaptureStrategy.HDR_ENHANCED ->"))
-        assertTrue(manager.contains("HdrEnhancedRunner(context, cameraManager)"))
+        assertTrue(manager.contains("HdrEnhancedRunner(context.applicationContext, cameraManager)"))
         assertTrue(manager.contains("acquireDeliberateBurst = {"))
     }
 

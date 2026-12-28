@@ -33,7 +33,10 @@ class FlashCaptureSequenceSourceContractTest {
         val manager = File(appRoot(), "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
         val single = File(appRoot(), "src/main/java/com/bncam/core/runners/SingleFrameRunner.kt").readText()
 
-        assertTrue(manager.contains("dedicatedFlashStill -> CaptureStrategy.SINGLE_FRAME_ZSL"))
+        val resolver = File(appRoot(), "src/main/java/com/bncam/core/capture/CaptureAuthorityResolver.kt").readText()
+        assertTrue(resolver.contains("dedicatedFlashStill -> CaptureStrategy.SINGLE_FRAME_ZSL"))
+        assertTrue(manager.contains("val effectiveCaptureStrategy = authorityResolution.effectiveCaptureStrategy"))
+        assertTrue(manager.contains("onExactFrame = { preleasedSingleAnchor = it }"))
         assertTrue(manager.contains("awaitAndLeaseExactRequestFrame("))
         assertTrue(manager.contains("awaitAndLeaseExactRequestEpochFrame("))
         assertTrue(single.contains("frame.controlRequestEpoch == currentSubmittedControlRequestEpochAtShutter"))

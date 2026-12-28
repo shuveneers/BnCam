@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <opencv2/core.hpp>
 
@@ -29,6 +30,9 @@ enum class RawSampleTransform {
 };
 
 struct RawDomainInfo {
+    // JPEG-crop coordinates, sorted, unique. Never written into the DNG.
+    std::vector<uint32_t> knownDefects;
+    std::array<float,4> defectShot{},defectRead{};
     RawSourceFormat sourceFormat = RawSourceFormat::RAW_SENSOR;
     int width = 0;
     int height = 0;
@@ -117,12 +121,14 @@ struct RawNormalizationDiagnostics {
     std::string failureReason = "not_run";
     std::array<RawNormalizationChannelStats, 4> channels;
     uint64_t sampledPixels = 0;
+    uint64_t originalAtWhite=0, mappedAtWhite=0;
+    uint64_t knownCorrected=0, inferredHot=0, protectedSites=0, skippedKnown=0;
     bool negativeValuesTrackedBeforeClamp = false;
     bool clampAppliedAfterStats = false;
 };
 
 struct LinearFloatRaw {
-    cv::Mat mosaic; // CV_32FC1, black-subtracted and normalized to [0, 1].
+    cv::Mat mosaic; // CV_32FC1 signed measurement until the final linear gains.
     RawDomainInfo info;
     RawNormalizationDiagnostics diagnostics;
 };

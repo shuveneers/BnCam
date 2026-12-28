@@ -23,7 +23,7 @@ class Phase8HdrCaptureContractTest {
         assertTrue(factory.contains("MultiFrameFusionRegistry.HDR_ENHANCED_TEMPORAL.id"))
         assertTrue(factory.contains("reason = \"hdr_enhanced_deliberate_raw_temporal_stack\""))
         assertTrue(recipe.contains("val hdrEnhancedFrameSetting: String"))
-        assertTrue(factory.contains("if (computationalHdrRouteEnabled) return 1"))
+        assertTrue(factory.contains("computationalHdrRouteEnabled ||"))
     }
 
     @Test fun `hdr frame ceiling is a global app setting rather than profile state`() {

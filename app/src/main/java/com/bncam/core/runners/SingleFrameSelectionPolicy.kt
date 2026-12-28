@@ -50,7 +50,7 @@ internal object SingleFrameSelectionSettingsResolver {
             )
         }
         return when {
-            normalized.contains("recent") || normalized.contains("latest") ->
+            normalized.contains("recen") || normalized.contains("latest") ->
                 ParsedBias(SingleFrameSelectionBias.RECENCY, true, true)
             normalized.contains("sharp") || normalized.contains("detail") ->
                 ParsedBias(SingleFrameSelectionBias.SHARPNESS, true, true)

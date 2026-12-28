@@ -90,7 +90,7 @@ class MainThreadHygieneSourceContractTest {
 
         assertTrue(config.contains("withContext(Dispatchers.IO)"))
         assertTrue(profileTransfer.contains("withContext(Dispatchers.IO)"))
-        assertTrue(interop.contains("reportScope.launch"))
-        assertTrue(interop.contains("SupervisorJob() + Dispatchers.IO"))
+        assertFalse(interop.contains("FileWriter("))
+        assertFalse(interop.contains(".writeText("))
     }
 }

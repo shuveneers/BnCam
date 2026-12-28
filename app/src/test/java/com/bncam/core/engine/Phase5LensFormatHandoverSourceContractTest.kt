@@ -72,9 +72,9 @@ class Phase5LensFormatHandoverSourceContractTest {
         assertTrue(shader.contains("uint outWordIdx = gl_GlobalInvocationID.x"))
         assertTrue(shader.contains("outputWords[outWordIdx] = lo | hi"))
         assertFalse(shader.contains("outputWords[outWordIdx] = (outputWords[outWordIdx]"))
-        assertTrue(manager.contains("const std::uint64_t outputWords"))
+        assertTrue(manager.contains("limits.linear(words,256)"))
         assertTrue(manager.contains("getRaw10UnpackSpirvGenerated()"))
-        assertTrue(cmake.contains("add_dependencies(bncam bncam_raw10_unpack_shader)"))
+        assertTrue(cmake.contains("add_dependencies(bncam bncam_raw10_unpack_shader bncam_raw16_canonicalize_shader)"))
     }
 
     @Test

@@ -65,7 +65,7 @@ class BufferBackpressureSourceContractTest {
         assertTrue(ring.contains("addImage rejected duplicate/mutation for leased frame"))
         assertTrue(ring.contains("addMetadata rejected mutation for leased frame"))
         assertTrue(ring.contains("!it.isLeased &&"))
-        assertTrue(ring.contains("expectedVersion = expectedVersion"))
+        assertTrue(ring.contains("target.frameVersion != expectedVersion"))
         assertTrue(ring.contains("activePair.frameVersion != expectedVersion"))
     }
 
@@ -85,7 +85,8 @@ class BufferBackpressureSourceContractTest {
         assertTrue(trace.contains("private const val MAX_DRAIN_BATCH_LINES = 256"))
         assertTrue(trace.contains("Thread(runnable, \"RawRecoveryTraceIO\")"))
         assertTrue(drainBody.contains("while (drained < MAX_DRAIN_BATCH_LINES)"))
-        assertTrue(drainBody.contains("FileWriter(file, true)"))
+        assertTrue(drainBody.contains("DiagnosticsAggregator.record("))
+        assertTrue(drainBody.contains("content = batch.toString()"))
     }
 
     @Test

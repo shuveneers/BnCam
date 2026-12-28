@@ -188,6 +188,28 @@ if(BNCAM_GLSLC)
     add_custom_target(bncam_raw10_unpack_shader DEPENDS "${BNCAM_RAW10_UNPACK_HEADER}")
 endif()
 
+set(BNCAM_RAW16_CANONICALIZE_SPV "${BNCAM_GENERATED_SHADER_DIR}/raw16_canonicalize.spv")
+set(BNCAM_RAW16_CANONICALIZE_HEADER "${BNCAM_GENERATED_SHADER_DIR}/Raw16CanonicalizeSpirv.h")
+if(BNCAM_GLSLC)
+    add_custom_command(
+            OUTPUT "${BNCAM_RAW16_CANONICALIZE_HEADER}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${BNCAM_GENERATED_SHADER_DIR}"
+            COMMAND "${BNCAM_GLSLC}" --target-env=vulkan1.1 -O
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw16_canonicalize.comp"
+                    -o "${BNCAM_RAW16_CANONICALIZE_SPV}"
+            COMMAND "${CMAKE_COMMAND}"
+                    -DINPUT=${BNCAM_RAW16_CANONICALIZE_SPV}
+                    -DOUTPUT=${BNCAM_RAW16_CANONICALIZE_HEADER}
+                    -DSYMBOL=getRaw16CanonicalizeSpirvGenerated
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
+            DEPENDS
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw16_canonicalize.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
+            VERBATIM
+    )
+    add_custom_target(bncam_raw16_canonicalize_shader DEPENDS "${BNCAM_RAW16_CANONICALIZE_HEADER}")
+endif()
+
 # Production RAW capture canonicalization. Moves RAW10/RAW_SENSOR unpack, pre-correction crop
 # and sample-domain mapping off CPU/OpenCV while preserving the existing DNG payload contract.
 set(BNCAM_RAW_CAPTURE_CANONICALIZE_SPV "${BNCAM_GENERATED_SHADER_DIR}/raw_capture_canonicalize.spv")
@@ -234,6 +256,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw_jpeg_normalize.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/SignedRaw.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
     )
@@ -264,6 +287,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw_multiframe_alignment.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawStatistics.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
     )
@@ -282,6 +306,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/raw_multiframe_fusion.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawStatistics.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
     )
@@ -455,6 +480,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/spectra_raw_finalize.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawStatistics.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
     )
@@ -595,7 +621,7 @@ if(TARGET bncam_raw_preview_image_shader)
     add_dependencies(bncam bncam_raw_preview_image_shader)
 endif()
 if(TARGET bncam_raw10_unpack_shader)
-    add_dependencies(bncam bncam_raw10_unpack_shader)
+    add_dependencies(bncam bncam_raw10_unpack_shader bncam_raw16_canonicalize_shader)
 endif()
 if(TARGET bncam_raw_capture_canonicalize_shader)
     add_dependencies(bncam bncam_raw_capture_canonicalize_shader)

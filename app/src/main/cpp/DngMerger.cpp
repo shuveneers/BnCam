@@ -1,3 +1,6 @@
+#include "vulkan/RawDispatch.h"
+#include <atomic>
+#include "ObserverOutput.h"
 #include "DngMerger.h"
 #include "RawCfaLevelMapping.h"
 #include "RawSupportRejectionTelemetry.h"
@@ -332,22 +335,28 @@ struct Raw16FullStats {
     double saturatedPct = 0.0;
 };
 
+// One pass over <=5000 spatial strata, all sites from the same payload.
+template<class F> void visitRawCells(const cv::Mat& image,F accept){
+    unsigned w=image.cols/2,h=image.rows/2;
+    if(!w||!h)return;
+    unsigned cols=std::min(w,std::clamp(unsigned(std::sqrt(5000.*w/h)),1u,5000u));
+    unsigned rows=std::min(h,5000u/cols);
+    for(unsigned j=0;j<rows;j++)for(unsigned i=0;i<cols;i++){
+        unsigned seed=bncam::statistics::spatialHash(i,j);
+        unsigned x=bncam::statistics::cellAxis(i,cols,image.cols,seed);
+        unsigned y=bncam::statistics::cellAxis(j,rows,image.rows,seed>>16);
+        for(unsigned q=0;q<4;q++)accept(image.ptr<uint16_t>(y+q/2)[x+q%2]);
+    }
+}
+
 Raw16SampleStats computeRaw16SampleStats(const cv::Mat& bayer16) {
     Raw16SampleStats stats{};
     if (bayer16.empty() || bayer16.type() != CV_16UC1) return stats;
 
     const size_t total = static_cast<size_t>(bayer16.rows) * static_cast<size_t>(bayer16.cols);
-    const size_t step = std::max<size_t>(1u, total / 20000u);
     std::vector<uint16_t> samples;
-    samples.reserve(std::min<size_t>(20000u, total));
-
-    // This is intentionally a compact statistic: jump directly to the sampled indices instead
-    // of traversing every RAW pixel just to keep ~20k values.
-    for (size_t linear = 0; linear < total; linear += step) {
-        const size_t y = linear / static_cast<size_t>(bayer16.cols);
-        const size_t x = linear % static_cast<size_t>(bayer16.cols);
-        samples.push_back(bayer16.ptr<uint16_t>(static_cast<int>(y))[x]);
-    }
+    samples.reserve(std::min<size_t>(20000u,total));
+    visitRawCells(bayer16,[&](uint16_t value){samples.push_back(value);});
     if (samples.empty()) return stats;
 
     std::sort(samples.begin(), samples.end());
@@ -395,18 +404,13 @@ Raw16FullStats estimateRaw16FullStatsFromBoundedSample(
     if (bayer16.empty() || bayer16.type() != CV_16UC1) return stats;
     const size_t total = static_cast<size_t>(bayer16.rows) * static_cast<size_t>(bayer16.cols);
     if (total == 0u) return stats;
-    const size_t step = std::max<size_t>(1u, total / 20000u);
     const uint16_t saturatedThreshold = static_cast<uint16_t>(std::clamp(saturationLevel, 1, 65535));
     uint64_t sampledCount = 0u;
     uint64_t sampledSaturated = 0u;
-    for (size_t linear = 0u; linear < total; linear += step) {
-        const size_t y = linear / static_cast<size_t>(bayer16.cols);
-        const size_t x = linear % static_cast<size_t>(bayer16.cols);
-        if (bayer16.ptr<uint16_t>(static_cast<int>(y))[x] >= saturatedThreshold) {
-            ++sampledSaturated;
-        }
+    visitRawCells(bayer16,[&](uint16_t value){
+        sampledSaturated+=value>=saturatedThreshold;
         ++sampledCount;
-    }
+    });
     stats.minValue = sampled.minValue;
     stats.maxValue = sampled.maxValue;
     stats.saturatedPct = sampledCount > 0u
@@ -773,25 +777,27 @@ bool unpackRawSensorToSensorRaw16(
     return true;
 }
 
-cv::Mat buildAlignmentImage(const cv::Mat& bayer16, int maxLongEdge, double& scaleOut, int whiteLevel) {
+cv::Mat buildAlignmentImage(const cv::Mat& bayer16, int maxLongEdge, double& scaleOut, int whiteLevel, const std::array<int,4>& black) {
     const int width = bayer16.cols;
     const int height = bayer16.rows;
     const int longest = std::max(width, height);
     const double scale = longest > maxLongEdge ? static_cast<double>(maxLongEdge) / static_cast<double>(longest) : 1.0;
     scaleOut = scale;
 
-    // 1. EERST resizen we het originele 16-bit beeld (dit is super efficiënt)
-    cv::Mat small16;
-    if (scale < 1.0) {
-        cv::resize(bayer16, small16, cv::Size(), scale, scale, cv::INTER_NEAREST);
-    } else {
-        small16 = bayer16;
+    // Average like-normalized sites before spatial decimation. Nearest
+    // neighbour decimation of the mosaic could select a single phase.
+    cv::Mat small32(std::max(1,int(std::round(height*scale))),
+                    std::max(1,int(std::round(width*scale))),CV_32F);
+    for(int j=0;j<small32.rows;j++)for(int i=0;i<small32.cols;i++){
+        int x=std::max(0,std::min(width-2,int(i/scale)&~1));
+        int y=std::max(0,std::min(height-2,int(j/scale)&~1));
+        float signal=0;
+        for(int q=0;q<4;++q){
+            int code=bayer16.ptr<uint16_t>(std::min(y+q/2,height-1))[std::min(x+q%2,width-1)];
+            signal+=std::clamp(float(code-black[q])/std::max(1,whiteLevel-black[q]),0.f,1.f);
+        }
+        small32.ptr<float>(j)[i]=signal*.25f;
     }
-
-    // 2. DAARNA pas converteren naar werkbaar 32-bit float formaat, geschaald naar het actuele whiteLevel
-    cv::Mat small32;
-    const double scaleTo32F = 1.0 / static_cast<double>(std::clamp(whiteLevel, 1, 65535));
-    small16.convertTo(small32, CV_32F, scaleTo32F);
     cv::GaussianBlur(small32, small32, cv::Size(3, 3), 0.0);
 
     cv::Scalar mean, stddev;
@@ -1435,7 +1441,20 @@ SpectraSupportObservation analyzeAlignedSupportNoise(
     return observation;
 }
 
-void mergeAlignedSupport(
+struct SampleLattice {
+    unsigned width,height,cols,rows;
+    std::vector<bncam::FusionSample> samples;
+    SampleLattice(unsigned w,unsigned h):width(w),height(h),cols((w+31)/32),rows((h+31)/32),
+            samples(cols*rows){}
+    bncam::FusionSample* at(unsigned x,unsigned y){
+        if(x!=bncam::fusionCoord(x/32,width)||y!=bncam::fusionCoord(y/32,height))return nullptr;
+        return &samples[y/32*cols+x/32];
+    }
+};
+
+// Count at the point of mutation, including in the reference fallback.
+struct SupportContribution { std::uint64_t pixels=0; double integrated=0; };
+SupportContribution mergeAlignedSupport(
         const cv::Mat& anchor32,
         const cv::Mat& support16,
         const AlignmentDecision& decision,
@@ -1447,8 +1466,7 @@ void mergeAlignedSupport(
         const SpectraSupportObservation& observation,
         cv::Mat& accum32,
         cv::Mat& weight32,
-        cv::Mat& weightSq32,
-        cv::Mat& correlationWeighted32
+        SampleLattice& moments
 ) {
     const int dx = decision.applyDx;
     const int dy = decision.applyDy;
@@ -1464,7 +1482,8 @@ void mergeAlignedSupport(
     const int yEnd = std::min(anchor32.rows, support16.rows + dy);
     const int xStart = std::max(0, dx);
     const int xEnd = std::min(anchor32.cols, support16.cols + dx);
-    if (xStart >= xEnd || yStart >= yEnd) return;
+    if (xStart >= xEnd || yStart >= yEnd) return {};
+    std::vector<SupportContribution> rows(anchor32.rows);
     cv::parallel_for_(cv::Range(yStart, yEnd), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             const int srcY = y - dy;
@@ -1472,24 +1491,12 @@ void mergeAlignedSupport(
             const uint16_t* pSupport = support16.ptr<uint16_t>(srcY);
             float* pAccum = accum32.ptr<float>(y);
             float* pWeight = weight32.ptr<float>(y);
-            float* pWeightSq = weightSq32.ptr<float>(y);
-            float* pCorrelationWeighted = spectraValid
-                    ? correlationWeighted32.ptr<float>(y)
-                    : nullptr;
-
             for (int x = xStart; x < xEnd; ++x) {
                 const int srcX = x - dx;
                 const float supportValue = static_cast<float>(pSupport[srcX]);
                 const float anchorValue = pAnchor[x];
                 const float absoluteDiff = std::abs(anchorValue - supportValue);
                 float weight = supportBaseWeight;
-                double relativeVarianceRatio = 1.0;
-                if (!spectraValid) {
-                    const int ch=spectraCfaChannel(cfaPattern,x,y);
-                    const double a=model.effectiveS[ch]*spectraNormalizedSignal(anchorValue,x,y,whiteLevel,blackLevels)+model.effectiveO[ch];
-                    const double b=model.effectiveS[ch]*spectraNormalizedSignal(supportValue,srcX,srcY,whiteLevel,blackLevels)+model.effectiveO[ch];
-                    if(std::isfinite(a)&&std::isfinite(b)&&a>0&&b>=0) relativeVarianceRatio=b/a;
-                }
                 float localStaticProbability = 1.0f;
 
                 if (spectraValid) {
@@ -1518,22 +1525,6 @@ void mergeAlignedSupport(
                     const double supportVariance = std::max(
                             1.0e-12,
                             physicalS * supportSignal + physicalO
-                    );
-                    const double anchorSignal = spectraNormalizedSignal(
-                            anchorValue,
-                            x,
-                            y,
-                            whiteLevel,
-                            blackLevels
-                    );
-                    const double anchorVariance = std::max(
-                            1.0e-12,
-                            physicalS * anchorSignal + physicalO
-                    );
-                    relativeVarianceRatio = std::clamp(
-                            supportVariance / anchorVariance,
-                            0.25,
-                            4.0
                     );
                     const int black = static_cast<int>(spectraPixelBlack(
                             srcX,
@@ -1565,22 +1556,29 @@ void mergeAlignedSupport(
                     if (absoluteDiff > fallbackMaxDiff) continue;
                 }
 
-                if (weight < 0.01f) continue;
+                if (!(weight >= 0.01f) || !std::isfinite(weight)) continue;
+                ++rows[y].pixels;
+                rows[y].integrated+=weight;
                 pAccum[x] += supportValue * weight;
                 pWeight[x] += weight;
-                // Heteroscedastic independent term q = sum(w_i^2 sigma_i^2) / sum(w_i)^2.
-                pWeightSq[x] += static_cast<float>(weight * weight * relativeVarianceRatio);
-                if (spectraValid) {
-                    // This numerator is divided by the local support-weight sum after fusion.
-                    // Static probability lowers persistent-pattern credit in uncertain motion areas.
-                    if (pCorrelationWeighted != nullptr) {
-                        pCorrelationWeighted[x] += weight * observation.meanTemporalCorrelation *
-                                localStaticProbability;
-                    }
+                if(auto* sample=moments.at(x,y)){
+                    int ch=spectraCfaChannel(cfaPattern,srcX,srcY);
+                    double a=spectraNormalizedSignal(anchorValue,x,y,whiteLevel,blackLevels);
+                    double b=spectraNormalizedSignal(supportValue,srcX,srcY,whiteLevel,blackLevels);
+                    double v=model.effectiveS[ch]*b+model.effectiveO[ch];
+                    float visibility=spectraValid?localStaticProbability:0.f;
+                    float fb=spectraValid?observation.forwardBackwardConsistency:
+                            std::clamp(float(decision.phaseResponse),0.f,1.f);
+                    const float correlationWeighted32=visibility*observation.meanTemporalCorrelation;
+                    sample->add(weight,v,b-a,fb,spectraValid?observation.motionConfidence:0.f,
+                            a<1&&b<1?visibility:0.f,correlationWeighted32);
                 }
             }
         }
     });
+    SupportContribution sum{};
+    for(auto& row:rows){sum.pixels+=row.pixels;sum.integrated+=row.integrated;}
+    return sum;
 }
 
 
@@ -1592,11 +1590,45 @@ void applyGpuRawMultiFrameStats(
         bool fuseSupportFrames
 ) {
     stats.framesDecoded = gpu.framesDecoded;
+    stats.residentGeneration=gpu.residentOutputGeneration;
+    const auto pixels=std::uint64_t(gpu.width)*gpu.height;
+    std::ostringstream trace;
+    trace<<std::setprecision(9)<<";rawBurstBufferCapacityBytes="<<gpu.workingSetBytes
+         <<";rawFusionAccumulationHostMs="<<gpu.accumulationMs<<";rawFusionFinalizeHostMs="<<gpu.finalizeMs;
+    if(gpu.finalizeX){
+        const auto invocations=std::uint64_t(gpu.finalizeX)*gpu.finalizeY*256;
+        trace<<";rawFinalizeDispatchGroupsX="<<gpu.finalizeX<<";rawFinalizeDispatchGroupsY="<<gpu.finalizeY
+             <<";rawFinalizeDispatchGroupsZ=1;rawFinalizeLocalSizeX=16;rawFinalizeLocalSizeY=16"
+             <<";rawFinalizeExpectedOutputWords="<<(pixels+1)/2<<";rawFinalizeWrittenOutputWords="<<gpu.writtenWords
+             <<";rawFinalizeUsefulInvocationCount="<<gpu.writtenWords<<";rawFinalizeTotalInvocationCount="<<invocations
+             <<";rawFinalizeInvocationEfficiency="<<double(gpu.writtenWords)/invocations<<";rawFinalizeDispatchValid=true";
+    }else trace<<";rawFinalizeDispatchValid=skipped";
+    for(size_t i=0;i<gpu.supports.size();++i){
+        const auto& sr=gpu.supports[i];
+        stats.aligned+=sr.alignmentAccepted;
+        stats.observerExecuted|=sr.spectraObservation.attempted;
+        const auto& bins=sr.contributionBins;
+        const auto n=sr.fusionContributedPixels;
+        stats.substantial+=2*n>=pixels;
+        if(n)stats.supportIndices+=std::to_string(i)+",";
+        trace<<";rawSupport"<<i<<"="<<sr.rejectReason<<",aligned:"<<sr.alignmentAccepted
+             <<",ncc:"<<sr.phaseResponse<<",fb:"<<sr.forwardBackwardConsistency
+             <<",observer:"<<sr.spectraObservation.observerConfidence<<",scale:"<<sr.exposureScaleToAnchor;
+        if(!n && sr.rejectReason!="no_weighted_pixel_contribution")continue;
+        double integrated=(double(bins[13])*4294967296.+bins[12])/65536.;
+        trace<<",eligible:"<<pixels-bins[4]<<",pixels:"<<n<<",fraction:"<<double(n)/pixels
+             <<",rejectedInside:"<<pixels-bins[4]-n<<",weightQ16:"<<integrated<<",mean:"<<(n?integrated/n:0)
+             <<",outside:"<<bins[4]<<",hdrAuthority:"<<bins[5]<<",saturation:"<<bins[6]
+             <<",photometric:"<<bins[7]<<",staticOrConfidence:"<<bins[8]<<",noiseGate:"<<bins[9]
+             <<",lowWeight:"<<bins[10]<<",invalid:"<<bins[11]<<",RGgB";
+        for(unsigned j=14;j<34;++j)trace<<(j==18?",tiles4x4:":":")<<bins[j];
+    }
+    stats.execution=trace.str();
     stats.supportAccepted = gpu.supportAccepted;
     stats.supportRejected = gpu.supportRejected;
     bncam::raw_support_telemetry::RejectionBreakdown rejectionBreakdown{};
     for (const auto& support : gpu.supports) {
-        if (support.acceptedForFusion) continue;
+        if (support.acceptedForFusion || support.rejectReason == "observer_only") continue;
         bncam::raw_support_telemetry::record(
                 rejectionBreakdown,
                 bncam::raw_support_telemetry::classifyRejectionReason(support.rejectReason));
@@ -1621,6 +1653,7 @@ void applyGpuRawMultiFrameStats(
     stats.rawUnpackVulkanFrames = gpu.framesDecoded;
     stats.fullFrameCpuUploadBytes += gpu.fullFrameCpuUploadBytes;
     stats.fullFrameGpuReadbackBytes += gpu.fullFrameGpuReadbackBytes;
+    stats.fullReadbacks+=gpu.finalReadbackPerformed;
     stats.alignmentBackend = gpu.alignmentBackend;
     stats.fusionBackend = gpu.fusionBackend;
     stats.cpuAlignment = gpu.cpuAlignment;
@@ -1757,10 +1790,11 @@ void applyGpuRawMultiFrameStats(
             stats.spectraRegressionBins[ch]=static_cast<int>(std::lround(bins[ch]/channelWeight[ch]));
         }
     }
-    if (!fuseSupportFrames && spectraEnabled) {
-        stats.spectraFusionVarianceScale = 1.0;
-        stats.spectraFusionVarianceP10 = stats.spectraFusionVarianceP50 = stats.spectraFusionVarianceP90 = 1.0;
-        stats.spectraEffectiveFrameCount = stats.spectraEffectiveFrameCountP10 = stats.spectraEffectiveFrameCountP50 = stats.spectraEffectiveFrameCountP90 = 1.0;
+    if (!fuseSupportFrames) {
+        bncam::observer::singleImage(stats);
+        stats.singleFrameAnchorPayloadPreserved = true;
+        if (!gpu.supports.empty() && acceptedObservations == 0)
+            stats.observerRejectReason = gpu.supports.front().rejectReason;
     }
 }
 
@@ -1870,7 +1904,7 @@ jobject mergeRawToDngRaw16Internal(
     localStats.spectraModelConfidence = spectraModel.confidence;
     localStats.spectraNoisePressure = spectraModel.noisePressure;
     localStats.spectraTemporalAuthority = spectraModel.temporalAuthority;
-    localStats.spectraObserverOnly = spectraModel.enabled && !fuseSupportFrames;
+    localStats.spectraObserverOnly = spectraModel.enabled && !fuseSupportFrames && hwBuffers.size() > 1u;
 
     auto appendProvenance = [&](const std::string& entry) {
         if (localStats.supportFrameProvenance == "none") {
@@ -1914,6 +1948,14 @@ jobject mergeRawToDngRaw16Internal(
     localStats.mergeAttempted = selected.size() > 1;
 
     AHardwareBuffer *anchor = selected.back();
+    if (!fuseSupportFrames) {
+        localStats.framesUsedForDng = 1;
+        localStats.mergeAttempted = false;
+        if (!spectraModel.enabled && selected.size() > 1u) {
+            localStats.observerRejectReason = "physical_model_unavailable";
+            selected.assign(1, anchor);
+        }
+    }
 
     struct DecodedSourceLayout {
         uint32_t width = 0u;
@@ -1928,6 +1970,7 @@ jobject mergeRawToDngRaw16Internal(
         else if (aggregate != value && aggregate != "MIXED") aggregate = "MIXED";
     };
 
+    static std::atomic<std::uint64_t> nextGeneration{1};
     std::uint64_t singleFrameResidentGeneration = 0u;
     // True single-frame Vulkan success already owns the exact dense RAW16 CPU readback in a
     // std::vector. Retain that vector until JNI publication so we do not copy it into cv::Mat
@@ -1951,14 +1994,12 @@ jobject mergeRawToDngRaw16Internal(
             request.payloadBlack[ch] = static_cast<uint32_t>(inputTransform.payloadBlack[ch]);
         }
         // Keep single-frame generations in a namespace disjoint from Phase-9 multi-frame IDs.
-        request.generationId = 0x8000000000000000ull | (static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                        DngClock::now().time_since_epoch()).count()) & 0x7fffffffffffffffull);
+        request.generationId = 0x8000000000000000ull | nextGeneration.fetch_add(1);
 
-        const auto gpu = bncam::vulkan::VulkanRuntime::instance().executeRawCaptureCanonicalize(request);
-        if (gpu.success && gpu.width == static_cast<uint32_t>(sourceCropWidth) &&
-            gpu.height == static_cast<uint32_t>(sourceCropHeight) &&
-            gpu.outputRaw16.size() == static_cast<size_t>(sourceCropWidth) * static_cast<size_t>(sourceCropHeight)) {
+        auto gpu = bncam::vulkan::VulkanRuntime::instance().executeRawCaptureCanonicalize(request);
+        localStats.dispatchFailures+=gpu.failureReason.find("DISPATCH")!=std::string::npos;
+        if (gpu.success && bncam::vulkan::dispatch::publishable(
+                gpu,sourceCropWidth,sourceCropHeight,request.generationId)) {
             const bool directSingleOwner = selected.size() == 1u && buffer == anchor;
             if (directSingleOwner) {
                 singleFrameGpuVectorOwner =
@@ -1983,6 +2024,7 @@ jobject mergeRawToDngRaw16Internal(
             localStats.rawUnpackVulkanFrames++;
             localStats.fullFrameCpuUploadBytes += gpu.cpuStagingCopyBytes;
             localStats.fullFrameGpuReadbackBytes += gpu.fullFrameGpuReadbackBytes;
+            ++localStats.fullReadbacks;
             localStats.rawUnpackTransferMs += gpu.inputStagingMs;
             localStats.rawUnpackGpuMs += gpu.gpuKernelAndSyncMs;
             localStats.rawUnpackReadbackMs += gpu.readbackMs;
@@ -2072,20 +2114,17 @@ jobject mergeRawToDngRaw16Internal(
             gpuRequest.spectra.confidence = spectraModel.confidence;
             gpuRequest.spectra.noisePressure = spectraModel.noisePressure;
             gpuRequest.spectra.temporalAuthority = spectraModel.temporalAuthority;
-            gpuRequest.generationId = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                            DngClock::now().time_since_epoch()).count());
+            gpuRequest.generationId = nextGeneration.fetch_add(1);
 
             auto gpuMulti = bncam::vulkan::VulkanRuntime::instance().executeRawMultiFrame(gpuRequest);
-            if (gpuMulti.success &&
-                gpuMulti.width == static_cast<uint32_t>(sourceCropWidth) &&
-                gpuMulti.height == static_cast<uint32_t>(sourceCropHeight) &&
-                gpuMulti.outputRaw16.size() == static_cast<size_t>(sourceCropWidth) * static_cast<size_t>(sourceCropHeight)) {
+            localStats.dispatchFailures+=gpuMulti.failureReason.find("DISPATCH")!=std::string::npos;
+            if (gpuMulti.success && gpuMulti.finalReadbackPerformed &&
+                bncam::vulkan::dispatch::publishable(gpuMulti,sourceCropWidth,sourceCropHeight,gpuRequest.generationId)) {
                 applyGpuRawMultiFrameStats(localStats, gpuMulti, spectraModel.enabled, fuseSupportFrames);
                 localStats.rowStrideBytes = gpuMulti.anchorSourceRowStrideBytes;
                 localStats.pixelStrideBytes = gpuMulti.anchorSourcePixelStrideBytes;
                 // Phase 9: publication aliases the moved Vulkan result vector; no second RAW16 payload exists.
-                localStats.peakWorkingSetEstimateBytes = framePixels * 2u; // one native publication owner.
+                localStats.peakWorkingSetEstimateBytes = gpuMulti.workingSetBytes + framePixels * 2u;
                 if (route == "RAW10") {
                     localStats.raw10ExpectedRowStride = packedRaw10RowBytes(anchorDesc.width);
                     localStats.raw10ActualRowStride = gpuMulti.anchorSourceRowStrideBytes;
@@ -2142,11 +2181,21 @@ jobject mergeRawToDngRaw16Internal(
                 localStats.sampledRaw16P95 = finalStats.p95;
                 localStats.sampledRaw16P99 = finalStats.p99;
                 localStats.sampledRaw16Max = finalStats.maxValue;
+                if (!gpuMulti.supportAccepted) {
+                    // Same bounded statistics policy as the one-buffer GPU path.
+                    const auto sample = estimateRaw16FullStatsFromBoundedSample(
+                            finalView, localStats.payloadWhiteLevel, finalStats);
+                    gpuMulti.finalRawMin = sample.minValue;
+                    gpuMulti.finalRawMax = sample.maxValue;
+                    gpuMulti.finalRawSaturatedCount = sample.saturatedCount;
+                    gpuMulti.finalRawSaturatedPct = sample.saturatedPct;
+                }
                 localStats.fullRaw16Min = gpuMulti.finalRawMin;
                 localStats.fullRaw16Max = gpuMulti.finalRawMax;
                 localStats.fullRaw16SaturatedCount = gpuMulti.finalRawSaturatedCount;
                 localStats.fullRaw16SaturatedPct = gpuMulti.finalRawSaturatedPct;
-                localStats.raw16FullStatsSource = "VULKAN_FINALIZE_REDUCTION_EXACT";
+                localStats.raw16FullStatsSource = gpuMulti.supportAccepted ? "VULKAN_FINALIZE_REDUCTION_EXACT"
+                        : "BOUNDED_SAMPLE_SINGLE_GPU_FAST_PATH";
                 localStats.raw16Min = gpuMulti.finalRawMin;
                 localStats.raw16P01 = finalStats.p01;
                 localStats.raw16P50 = finalStats.p50;
@@ -2198,6 +2247,13 @@ jobject mergeRawToDngRaw16Internal(
                 return nullptr;
             }
 
+            if (!fuseSupportFrames) {
+                // Optional evidence cannot require a CPU alignment or fusion allocation.
+                // Recover exactly as a regular single-frame capture.
+                localStats.observerRejectReason = gpuMulti.failureReason == "none"
+                        ? "observer_backend_failed" : gpuMulti.failureReason;
+                selected.assign(1, anchor);
+            } else {
             // Explicit fallback/reference path. A completed/clean Vulkan failure may use the old
             // CPU/OpenCV implementation for this capture, but the fallback is visible and never a
             // normal performance choice.
@@ -2217,6 +2273,7 @@ jobject mergeRawToDngRaw16Internal(
             if (localStats.cpuFallbackReason == "none") localStats.cpuFallbackReason = reason;
             DNG_LOGW("%s RAW multi-frame Vulkan failure -> explicit CPU reference fallback: %s",
                      route.c_str(), reason.c_str());
+            }
         }
 
         // CPU fallback/reference working set. This branch is no longer the normal multi-frame success path.
@@ -2315,21 +2372,13 @@ jobject mergeRawToDngRaw16Internal(
             anchorBayer16.convertTo(anchor32, CV_32F);
             cv::Mat accum32(anchor32.size(), CV_32F);
             cv::Mat weight32(anchor32.size(), CV_32F);
-            cv::Mat weightSq32(anchor32.size(), CV_32F);
             const bool spectraWeightingActive = validSpectraNoiseModel(spectraModel);
-            cv::Mat correlationWeighted32;
-            if (spectraWeightingActive) {
-                correlationWeighted32 = cv::Mat(anchor32.size(), CV_32F);
-            }
+            SampleLattice moments(anchor32.cols,anchor32.rows);
             cv::parallel_for_(cv::Range(0, anchor32.rows), [&](const cv::Range& range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const float* anchorRow = anchor32.ptr<float>(y);
                     float* accumRow = accum32.ptr<float>(y);
                     float* weightRow = weight32.ptr<float>(y);
-                    float* weightSqRow = weightSq32.ptr<float>(y);
-                    float* correlationRow = spectraWeightingActive
-                            ? correlationWeighted32.ptr<float>(y)
-                            : nullptr;
                     for (int x = 0; x < anchor32.cols; ++x) {
                         float anchorWeight = 1.0f;
                         if (spectraWeightingActive) {
@@ -2356,8 +2405,12 @@ jobject mergeRawToDngRaw16Internal(
                         }
                         accumRow[x] = anchorRow[x] * anchorWeight;
                         weightRow[x] = anchorWeight;
-                        weightSqRow[x] = anchorWeight * anchorWeight;
-                        if (correlationRow != nullptr) correlationRow[x] = 0.0f;
+                        if(auto* sample=moments.at(x,y)){
+                            int ch=spectraCfaChannel(cfaPattern,x,y);
+                            double signal=spectraNormalizedSignal(anchorRow[x],x,y,
+                                    localStats.developedWhiteLevel,developedBlack);
+                            sample->start(anchorWeight,spectraModel.effectiveS[ch]*signal+spectraModel.effectiveO[ch]);
+                        }
                     }
                 }
             });
@@ -2390,7 +2443,7 @@ jobject mergeRawToDngRaw16Internal(
 
             double alignmentScale = 1.0;
             stageStart = DngClock::now();
-            cv::Mat anchorAlign = buildAlignmentImage(anchorBayer16, 640, alignmentScale, localStats.whiteLevel);
+            cv::Mat anchorAlign = buildAlignmentImage(anchorBayer16, 640, alignmentScale, localStats.whiteLevel,inputTransform.payloadBlack);
             localStats.alignmentMs += elapsedDngMs(stageStart);
 
             double sumDx = 0.0;
@@ -2416,7 +2469,7 @@ jobject mergeRawToDngRaw16Internal(
 
                 double supportScale = 1.0;
                 stageStart = DngClock::now();
-                cv::Mat supportAlign = buildAlignmentImage(supportBayer16, 640, supportScale, localStats.whiteLevel);
+                cv::Mat supportAlign = buildAlignmentImage(supportBayer16, 640, supportScale, localStats.whiteLevel,inputTransform.payloadBlack);
                 if (std::abs(supportScale - alignmentScale) > 1e-6) {
                     localStats.supportRejected++;
                     appendProvenance("support[" + std::to_string(i) + "]=rejected:alignment_scale_mismatch");
@@ -2439,6 +2492,7 @@ jobject mergeRawToDngRaw16Internal(
                     continue;
                 }
 
+                localStats.aligned++;
                 if (spectraModel.enabled) {
                     stageStart = DngClock::now();
                     const AlignmentDecision reverseDecision = estimateAlignment(
@@ -2530,7 +2584,7 @@ jobject mergeRawToDngRaw16Internal(
                         localStats.supportRejected++;
                     } else {
                         stageStart = DngClock::now();
-                        mergeAlignedSupport(
+                        const auto contribution=mergeAlignedSupport(
                                 anchor32,
                                 supportBayer16,
                                 decision,
@@ -2542,12 +2596,20 @@ jobject mergeRawToDngRaw16Internal(
                                 spectraObservation,
                                 accum32,
                                 weight32,
-                                weightSq32,
-                                correlationWeighted32
+                                moments
                         );
                         localStats.mergeAccumulatorMs += elapsedDngMs(stageStart);
-                        localStats.supportAccepted++;
-                        supportAcceptedForOutput = true;
+                        if(contribution.pixels){
+                            localStats.supportAccepted++;
+                            localStats.substantial+=contribution.pixels*2>=framePixels;
+                            localStats.supportIndices+=std::to_string(i)+",";
+                            supportAcceptedForOutput = true;
+                        }else{
+                            localStats.supportRejected++;
+                            localStats.supportRejectedZeroWeightedContribution++;
+                        }
+                        localStats.execution+=";rawSupport"+std::to_string(i)+"Pixels="+std::to_string(contribution.pixels)+
+                            ";rawSupport"+std::to_string(i)+"IntegratedWeight="+std::to_string(contribution.integrated);
                     }
                 } else if (!spectraObservation.valid) {
                     localStats.supportRejected++;
@@ -2604,7 +2666,7 @@ jobject mergeRawToDngRaw16Internal(
                 }
                 const std::string supportStatus = supportAcceptedForOutput
                         ? "accepted_for_fusion"
-                        : (spectraObservation.valid ? "accepted_observer_only" : "rejected_observer_low_confidence");
+                        : (fuseSupportFrames && (!spectraModel.enabled||spectraObservation.valid) ? "no_weighted_pixel_contribution" : (spectraObservation.valid ? "accepted_observer_only" : "rejected_observer_low_confidence"));
                 appendProvenance(
                         "support[" + std::to_string(i) + "]=" + supportStatus + ":estimatedShift=(" +
                         formatDouble(decision.estimatedShiftX, 2) + "," +
@@ -2760,96 +2822,6 @@ jobject mergeRawToDngRaw16Internal(
                         );
                     }
 
-                    stageStart = DngClock::now();
-                    std::vector<double> localVarianceScales;
-                    std::vector<double> localEffectiveFrames;
-                    localVarianceScales.reserve(static_cast<size_t>(
-                            std::max(1, accum32.rows / 8) * std::max(1, accum32.cols / 8)
-                    ));
-                    localEffectiveFrames.reserve(localVarianceScales.capacity());
-                    uint64_t sampledFusionPixels = 0u;
-                    uint64_t fallbackFusionPixels = 0u;
-                    double varianceScaleSum = 0.0;
-                    for (int y = 0; y < accum32.rows; y += 8) {
-                        const float* anchorRow = anchor32.ptr<float>(y);
-                        const float* weightRow = weight32.ptr<float>(y);
-                        const float* weightSqRow = weightSq32.ptr<float>(y);
-                        const float* correlationRow = correlationWeighted32.ptr<float>(y);
-                        for (int x = 0; x < accum32.cols; x += 8) {
-                            const double totalWeight = std::max(1.0e-6, static_cast<double>(weightRow[x]));
-                            const double independentVarianceScale = std::clamp(
-                                    static_cast<double>(weightSqRow[x]) / (totalWeight * totalWeight),
-                                    0.02,
-                                    1.0
-                            );
-                            const int ch = spectraCfaChannel(cfaPattern, x, y);
-                            const double signal = spectraNormalizedSignal(
-                                    anchorRow[x],
-                                    x,
-                                    y,
-                                    localStats.developedWhiteLevel,
-                                    developedBlack
-                            );
-                            const double variance = std::max(
-                                    1.0e-12,
-                                    spectraModel.effectiveS[ch] * signal + spectraModel.effectiveO[ch]
-                            );
-                            const float inverseVarianceWeight = static_cast<float>(std::clamp(
-                                    spectraReferenceVariance(spectraModel, ch) / variance,
-                                    0.25,
-                                    4.0
-                            ));
-                            const double anchorWeight = 1.0 +
-                                    spectraModel.confidence * spectraModel.temporalAuthority *
-                                    (static_cast<double>(inverseVarianceWeight) - 1.0);
-                            const double supportWeight = std::max(0.0, totalWeight - anchorWeight);
-                            const double localCorrelation = supportWeight > 1.0e-5
-                                    ? std::clamp(
-                                            static_cast<double>(correlationRow[x]) / supportWeight,
-                                            0.0,
-                                            0.95
-                                    )
-                                    : 0.0;
-                            if (supportWeight <= 1.0e-5) fallbackFusionPixels++;
-                            const double localScale = spectra_temporal::correlationAwareVarianceScale(
-                                    independentVarianceScale,
-                                    localCorrelation
-                            );
-                            const double localEffective = spectra_temporal::effectiveFrameCount(localScale);
-                            localStats.fusionGrid.add(x,y,accum32.cols,accum32.rows,localScale);
-                            localVarianceScales.push_back(localScale);
-                            localEffectiveFrames.push_back(localEffective);
-                            varianceScaleSum += localScale;
-                            sampledFusionPixels++;
-                        }
-                    }
-                    localStats.spectraCorrelationAnalysisMs += elapsedDngMs(stageStart);
-                    localStats.spectraFusionVarianceScale = sampledFusionPixels > 0u
-                            ? std::clamp(
-                                    varianceScaleSum / static_cast<double>(sampledFusionPixels),
-                                    0.02,
-                                    1.0
-                            )
-                            : 1.0;
-                    localStats.spectraFusionVarianceP10 =
-                            spectra_temporal::percentile(localVarianceScales, 0.10);
-                    localStats.spectraFusionVarianceP50 =
-                            spectra_temporal::percentile(localVarianceScales, 0.50);
-                    localStats.spectraFusionVarianceP90 =
-                            spectra_temporal::percentile(localVarianceScales, 0.90);
-                    localStats.spectraEffectiveFrameCount =
-                            spectra_temporal::effectiveFrameCount(localStats.spectraFusionVarianceScale);
-                    localStats.spectraEffectiveFrameCountP10 =
-                            spectra_temporal::percentile(localEffectiveFrames, 0.10);
-                    localStats.spectraEffectiveFrameCountP50 =
-                            spectra_temporal::percentile(localEffectiveFrames, 0.50);
-                    localStats.spectraEffectiveFrameCountP90 =
-                            spectra_temporal::percentile(localEffectiveFrames, 0.90);
-                    localStats.spectraLocalFusionFallbackFraction = sampledFusionPixels > 0u
-                            ? static_cast<double>(fallbackFusionPixels) /
-                                    static_cast<double>(sampledFusionPixels)
-                            : 1.0;
-
                     if (spectraAcceptedObservations > 0) {
                         localStats.spectraObserverConfidence = std::clamp(
                                 spectraConfidenceSum / static_cast<double>(spectraAcceptedObservations),
@@ -2875,20 +2847,34 @@ jobject mergeRawToDngRaw16Internal(
                     }
                 }
 
-                // Spectra-Off still has actual fusion weights. Propagate their squared
-                // sum; do not infer residual variance from requested frame count.
-                if (!spectraModel.enabled) {
-                    double scaleSum=0; size_t samples=0;
-                    for(int y=0;y<weight32.rows;y+=8) for(int x=0;x<weight32.cols;x+=8) {
-                        const double w=weight32.at<float>(y,x);
-                        const double scale=std::clamp(double(weightSq32.at<float>(y,x))/(w*w),0.02,1.0);
-                        localStats.fusionGrid.add(x,y,weight32.cols,weight32.rows,scale);
-                        scaleSum+=scale;
-                        ++samples;
-                    }
-                    localStats.spectraFusionVarianceScale=samples?scaleSum/samples:1.0;
-                    localStats.spectraEffectiveFrameCount=1.0/localStats.spectraFusionVarianceScale;
+                // Same sparse estimator and anchor-domain units as the resident backend.
+                stageStart=DngClock::now();
+                std::vector<double> scales,effective;
+                scales.reserve(moments.samples.size());effective.reserve(moments.samples.size());
+                unsigned fallback=0;
+                for(unsigned j=0;j<moments.rows;j++)for(unsigned i=0;i<moments.cols;i++){
+                    int x=bncam::fusionCoord(i,moments.width),y=bncam::fusionCoord(j,moments.height);
+                    auto& sample=moments.samples[j*moments.cols+i];
+                    int ch=spectraCfaChannel(cfaPattern,x,y);
+                    double signal=spectraNormalizedSignal(finalBayer16.at<uint16_t>(y,x),x,y,
+                            localStats.developedWhiteLevel,developedBlack);
+                    sample.outputModel=spectraModel.effectiveS[ch]*signal+spectraModel.effectiveO[ch];
+                    scales.push_back(localStats.fusionGrid.add(x,y,moments.width,moments.height,
+                            cfaPattern,sample,selected.size()-1));
+                    effective.push_back(sample.effective());
+                    const double supportWeight=sample.weight-sample.reference;
+                    if(supportWeight <= 1.0e-5)++fallback;
                 }
+                localStats.spectraFusionVarianceScale=localStats.fusionGrid.scalarScale();
+                localStats.spectraEffectiveFrameCount=std::accumulate(effective.begin(),effective.end(),0.)/effective.size();
+                localStats.spectraFusionVarianceP10=spectra_temporal::percentile(scales,.10);
+                localStats.spectraFusionVarianceP50=spectra_temporal::percentile(scales,.50);
+                localStats.spectraFusionVarianceP90=spectra_temporal::percentile(scales,.90);
+                localStats.spectraEffectiveFrameCountP10=spectra_temporal::percentile(effective,.10);
+                localStats.spectraEffectiveFrameCountP50=spectra_temporal::percentile(effective,.50);
+                localStats.spectraEffectiveFrameCountP90=spectra_temporal::percentile(effective,.90);
+                localStats.spectraLocalFusionFallbackFraction=double(fallback)/scales.size();
+                localStats.spectraCorrelationAnalysisMs+=elapsedDngMs(stageStart);
 
                 localStats.framesMerged = 1 + localStats.supportAccepted;
                 localStats.mergeOutputCreated = true;
@@ -2914,6 +2900,10 @@ jobject mergeRawToDngRaw16Internal(
             localStats.anchorOnly = true;
         }
 
+        if (!fuseSupportFrames) {
+            bncam::observer::singleImage(localStats);
+            localStats.singleFrameAnchorPayloadPreserved = finalBayer16.data == anchorBayer16.data;
+        }
         Raw16SampleStats finalStats = computeRaw16SampleStats(finalBayer16);
         const bool directSingleGpuPublication =
                 selected.size() == 1u && singleFrameGpuVectorOwner != nullptr;
@@ -2952,6 +2942,7 @@ jobject mergeRawToDngRaw16Internal(
         // paths retain the legacy allocation contract below.
         const std::uint64_t residentGenerationForPublication =
                 selected.size() == 1u ? singleFrameResidentGeneration : 0u;
+        localStats.residentGeneration=residentGenerationForPublication;
         if (directSingleGpuPublication && singleFrameGpuVectorOwner != nullptr) {
             auto* vectorOwner = singleFrameGpuVectorOwner.release();
             void* nativePayload = vectorOwner != nullptr && !vectorOwner->empty()
@@ -3155,6 +3146,33 @@ std::string formatDngMergeStats(const DngMergeStats& stats) {
     std::ostringstream oss;
     oss << std::boolalpha << std::fixed << std::setprecision(3)
         << "route=" << stats.route
+        << bncam::vulkan::dispatch::report()
+        << ";vulkanDispatchValidationFailureCount=" << stats.dispatchFailures
+        << ";rawFramesSelected=" << stats.framesUsedForDng
+        << ";rawFramesDecoded=" << stats.framesDecoded << ";rawFramesCanonicalized=" << stats.framesDecoded
+        << ";rawFramesAligned=" << stats.aligned << ";rawFramesObserverAccepted=" << stats.spectraAcceptedFramePairs
+        << ";rawFramesContributing=" << stats.framesMerged << ";rawImageContributingFrameCount=" << stats.framesMerged
+        << ";rawSupportFramesAtLeastHalfArea=" << stats.substantial << ";rawContributingSupportIndices=" << stats.supportIndices
+        << ";rawFramesRejected=" << stats.supportRejected
+        << ";rawFramesRejectedZeroContribution=" << stats.supportRejectedZeroWeightedContribution
+        << ";rawMasterGeneration=" << stats.residentGeneration
+        << ";rawObserverOnly=" << stats.spectraObserverOnly
+        << ";rawObserverExecuted=" << (stats.observerExecuted||stats.spectraTemporalVulkanAttemptedPairs>0||stats.spectraAcceptedFramePairs>0)
+        << ";rawObserverAccepted=" << (stats.spectraAcceptedFramePairs>0)
+        << ";rawObserverImageContributionCount=0;rawObserverPayloadPreserved="
+        << (stats.spectraObserverOnly && stats.singleFrameAnchorPayloadPreserved)
+        << ";rawMeasuredNoiseReductionAvailable=false;rawCanonicalizationHostMs=" << stats.rawUnpackGpuMs
+        << ";rawAlignmentHostMs=" << stats.alignmentMs << ";rawObserverHostMs=" << stats.rawMultiFrameObserverGpuMs
+        << ";rawFusionStatisticsHostMs=" << stats.fusionGrid.statisticsMs
+        << ";rawTimingDomain=host_elapsed_including_fence;rawGpuTimestampMs=unavailable"
+        << ";rawGpuSynchronizationMs=" << stats.rawMultiFrameGpuSynchronizationMs
+        << ";rawGpuReadbackMs=" << stats.rawMultiFrameFinalReadbackMs + stats.rawUnpackReadbackMs
+        << ";rawFullFrameReadbackCount=" << stats.fullReadbacks
+        << ";rawFullFrameReadbackBytes=" << stats.fullFrameGpuReadbackBytes << ";rawCompactReadbackBytes=" << stats.compactGpuReadbackBytes
+        << ";rawPeakWorkingSetEstimateBytes=" << stats.peakWorkingSetEstimateBytes
+        << ";rawMasterBuildNativeMs=" << stats.totalNativeDngMergeMs
+        << stats.execution
+        << (stats.framesMerged==1 ? ";rawEffectiveFrameCountMean=1;rawEffectiveFrameCountP10=1;rawEffectiveFrameCountP50=1;rawEffectiveFrameCountP90=1;rawPhysicalVarianceScale=1;rawPredictedRmsNoiseReduction=1;rawFusionContributionCoverage=0;rawAnchorOnlyCoverage=1" : stats.fusionGrid.spatial())
         << ";framesReceived=" << stats.framesReceived
         << ";framesUsedForDng=" << stats.framesUsedForDng
         << ";framesDecoded=" << stats.framesDecoded
@@ -3312,8 +3330,10 @@ std::string formatDngMergeStats(const DngMergeStats& stats) {
         << ";spectraObserverSamples=" << stats.spectraObserverSamples
         << ";spectraObserverConfidence=" << stats.spectraObserverConfidence
         << ";spectraAverageSupportWeight=" << stats.spectraAverageSupportWeight
+        << ";rawStatisticsEffectiveCfaPattern=" << stats.cfaPattern
+        << stats.fusionGrid.coverage() << stats.fusionGrid.summary()
         << ";fusionGrid16x12=" << stats.fusionGrid.encode()
-        << ";spectraFusionVarianceScale=" << stats.spectraFusionVarianceScale
+        << std::setprecision(9) << ";spectraFusionVarianceScale=" << stats.spectraFusionVarianceScale
         << ";spectraFusionVarianceP10=" << stats.spectraFusionVarianceP10
         << ";spectraFusionVarianceP50=" << stats.spectraFusionVarianceP50
         << ";spectraFusionVarianceP90=" << stats.spectraFusionVarianceP90
@@ -3373,6 +3393,8 @@ std::string formatDngMergeStats(const DngMergeStats& stats) {
         << ";spectraCorrelationAnalysisMs=" << stats.spectraCorrelationAnalysisMs
         << ";spectraObserverPersistence=CAPTURE_LOCAL_NON_PERSISTENT"
         << ";spectraObserverOnly=" << stats.spectraObserverOnly
+        << ";observerRejectReason=" << stats.observerRejectReason
+        << ";singleFrameAnchorPayloadPreserved=" << stats.singleFrameAnchorPayloadPreserved
         << ";spectraObservedVar0=" << stats.spectraObservedVariance[0]
         << ";spectraObservedVar1=" << stats.spectraObservedVariance[1]
         << ";spectraObservedVar2=" << stats.spectraObservedVariance[2]

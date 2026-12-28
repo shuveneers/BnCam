@@ -68,7 +68,7 @@ class PostPhase10HdrPhoneAssistanceContractTest {
         assertTrue(manager.contains("userShutterTimestampNs = 0L"))
 
         val runner = source("src/main/java/com/bncam/core/runners/MultiFrameRunner.kt")
-        assertTrue(runner.contains("Computational HDR was enabled but an exact exposure bracket could not be acquired"))
-        assertTrue(runner.contains("computationalHdrActive = hdrRequestedForShot && hdrBracket != null"))
+        assertTrue(runner.contains("processing is restricted to anchor-only fallback."))
+        assertTrue(runner.contains("computationalHdrActive = hdrEnhancedActive || legacyBracketActive"))
     }
 }

@@ -23,10 +23,11 @@ class Phase13RawNormalizeResidencySourceContractTest {
         assertTrue(cpp.contains("out.fullFrameGpuReadbackBytes = 0u") || header.contains("fullFrameGpuReadbackBytes = 0u"))
         assertFalse(cpp.contains("vkCmdCopyBuffer(command, output_.buffer"))
         assertFalse(cpp.contains("vmaMapMemory"))
-        assertFalse(cpp.contains("memcpy("))
+        val uploads = cpp.lineSequence().filter { it.contains("memcpy(") }.toList()
+        assertTrue(uploads.all { it.contains("coordinates_.mapped, request.knownDefectCoordinates") })
         assertFalse(cpp.contains("cv::Mat"))
         assertFalse(cpp.contains("cv::parallel_for_"))
-        assertTrue(shader.contains("clamp((raw - black) * inverseRange, 0.0, 1.0)"))
+        assertTrue(shader.contains("signedMeasurement(raw, black, inverseRange)"))
     }
 
     @Test

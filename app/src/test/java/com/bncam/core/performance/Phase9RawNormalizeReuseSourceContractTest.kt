@@ -29,10 +29,10 @@ class Phase9RawNormalizeReuseSourceContractTest {
     @Test
     fun `normalize descriptor writes are identity cached without changing shader work`() {
         val cpp = File(appDir, "src/main/cpp/vulkan/VulkanRawJpegNormalizeBackend.cpp").readText()
-        assertTrue(cpp.contains("boundInputBuffer_ != inputInfo.buffer || boundInputRange_ != inputInfo.range"))
-        assertTrue(cpp.contains("boundOutputBuffer_ != outputInfo.buffer || boundOutputRange_ != outputInfo.range"))
+        assertTrue(cpp.contains("binding != 0u && *boundBuffers[binding] == infos[binding].buffer"))
+        assertTrue(cpp.contains("*boundRanges[binding] == infos[binding].range"))
         assertTrue(cpp.contains("out.descriptorBindingsReused"))
-        assertTrue(cpp.contains("vkCmdDispatch(command, (request.width + 15u) / 16u"))
+        assertTrue(cpp.contains("vkCmdDispatch(command, image.x, image.y, 1u)"))
         assertFalse(cpp.contains("request.width / 2u"))
         assertFalse(cpp.contains("request.height / 2u"))
     }

@@ -23,7 +23,7 @@ class RawWarmBufferResolutionContractTest {
         assertTrue(resolver.contains("CaptureRequest.CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG"))
         assertTrue(resolver.contains("CameraDevice.TEMPLATE_STILL_CAPTURE"))
         assertTrue(resolver.contains("CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE"))
-        assertTrue(session.contains("camera.createCaptureRequest(warmTemplate.template)"))
+        assertTrue(session.contains("createPipelineCaptureRequestBuilder(camera, warmTemplate.template)"))
         assertTrue(session.contains("CONTROL_CAPTURE_INTENT, warmTemplate.captureIntent"))
     }
 

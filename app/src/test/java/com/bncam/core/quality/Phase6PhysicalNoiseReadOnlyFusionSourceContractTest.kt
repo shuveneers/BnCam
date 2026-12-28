@@ -46,7 +46,7 @@ class Phase6PhysicalNoiseReadOnlyFusionSourceContractTest {
         assertFalse(shader.contains("P_ADAPT_"))
 
         // JNI keeps the historical arguments only for ABI stability. They are explicitly ignored.
-        assertTrue(nativeBridge.contains("(void)spectraAdaptiveCalibrationEnabled;"))
-        assertTrue(nativeBridge.contains("(void)spectraMode;"))
+        assertFalse(nativeBridge.contains("spectraAdaptiveCalibrationEnabled"))
+        assertFalse(nativeBridge.contains("jint spectraMode,"))
     }
 }

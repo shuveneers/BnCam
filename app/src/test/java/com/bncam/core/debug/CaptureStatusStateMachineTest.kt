@@ -43,8 +43,7 @@ class CaptureStatusStateMachineTest {
         logger.fallbackFinalizeIfStarted(attemptId, "terminal_state_missing")
 
         // Verify status.json file content
-        val shotDir = logger.getShotDir()
-        val statusFile = File(shotDir, "status.json")
+        val statusFile = tempFolder.root.walkTopDown().single { it.name == "status.json" }
         assertTrue(statusFile.exists())
         val content = statusFile.readText()
         assertTrue(content.contains("\"state\": \"FAILED\""))
@@ -73,10 +72,10 @@ class CaptureStatusStateMachineTest {
                 jpegPublished = true
             )
         )
-        val firstStateDir = logger.getShotDir()
+        val firstStateDir = tempFolder.root.walkTopDown().single { it.name == "status.json" }.parentFile
         assertTrue(firstStateDir?.exists() == true)
 
-        logger.startNewShot("TestSensor", "SingleFrame")
+        logger.startNewShot("NextSensor", "SingleFrame")
 
         assertFalse(firstStateDir?.exists() == true)
         assertTrue(logger.getShotDir()?.exists() == true)

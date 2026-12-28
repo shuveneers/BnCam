@@ -1,3 +1,4 @@
+#include "vulkan/shaders/RawStatistics.h"
 #include "Demosaic.h"
 #include "CfaReconstruction.h"
 
@@ -475,8 +476,13 @@ AutoDemosaicSceneMetrics analyzeAutoDemosaicScene(const cv::Mat& mosaic) {
         return center * a > 0.0f && center * b > 0.0f &&
                std::abs(a) >= 0.015f && std::abs(b) >= 0.015f;
     };
-    for (int y = 4; y < mosaic.rows - 4; y += stride) {
-        for (int x = 4; x < mosaic.cols - 4; x += stride) {
+    const unsigned cols=(((mosaic.cols-9)/stride)+1)&~1u;
+    const unsigned rows=(((mosaic.rows-9)/stride)+1)&~1u;
+    for (unsigned j=0;j<rows;++j) {
+        for (unsigned i=0;i<cols;++i) {
+            const unsigned h=bncam::statistics::spatialHash(i/2,j/2);
+            const int x=bncam::statistics::sceneAxis(i,cols,mosaic.cols,h);
+            const int y=bncam::statistics::sceneAxis(j,rows,mosaic.rows,h>>16);
             const float center = mosaic.ptr<float>(y)[x];
             const float signedDx = 0.5f * (mosaic.ptr<float>(y)[x + 2] - mosaic.ptr<float>(y)[x - 2]);
             const float signedDy = 0.5f * (mosaic.ptr<float>(y + 2)[x] - mosaic.ptr<float>(y - 2)[x]);

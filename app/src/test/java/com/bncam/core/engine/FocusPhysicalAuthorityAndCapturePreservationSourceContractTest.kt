@@ -13,7 +13,7 @@ class FocusPhysicalAuthorityAndCapturePreservationSourceContractTest {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         assertTrue(manager.contains("val physicalChars = physicalId?.let"))
         assertTrue(manager.contains("activePhysicalAfRequestBounds = Rect(mapped.requestBounds)"))
-        assertTrue(manager.contains("request.setPhysicalCameraKey(\n                        CaptureRequest.CONTROL_AF_REGIONS"))
+        assertTrue(manager.replace(Regex("\\s+"), " ").contains("request.setPhysicalCameraKey( CaptureRequest.CONTROL_AF_REGIONS"))
         assertTrue(manager.contains("physicalMetadata = if ("))
         assertTrue(manager.contains("val resultForGeometry: CaptureResult = physicalMetadata ?: metadata"))
     }
@@ -32,8 +32,9 @@ class FocusPhysicalAuthorityAndCapturePreservationSourceContractTest {
     @Test
     fun physicalAfStateIsRetiredAcrossPipelineOwnershipChanges() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        assertTrue(manager.contains("clearPhysicalAfRegionState()\n        if (!_focusTrackingActive.value)"))
-        assertTrue(manager.contains("clearPhysicalAfRegionState()\n        transitionFocusOwner(FocusOwner.AUTO, \"pipeline_close\")"))
+        val close = manager.substringAfter("private suspend fun closeCameraOwned(")
+        assertTrue(close.substringBefore("pipeline_close").contains("clearPhysicalAfRegionState()"))
+        assertTrue(manager.contains("builder.setPhysicalCameraKey(CaptureRequest.CONTROL_AF_REGIONS, null, physicalId)"))
         assertTrue(manager.contains("Physical still AF key rejected; logical mapped fallback applied"))
     }
 }

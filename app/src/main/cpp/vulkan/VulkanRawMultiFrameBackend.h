@@ -77,6 +77,7 @@ struct RawMultiFrameSupportResult {
     bool hdrHighlightAuthority = false;
     bool hdrShadowAuthority = false;
     bool hdrTemporalMainAuthority = false;
+    std::array<std::uint32_t,34> contributionBins{};
     std::uint64_t fusionContributedPixels = 0u;
 };
 
@@ -95,6 +96,9 @@ struct RawMultiFrameResult {
     std::uint32_t anchorSourceRowStrideBytes = 0u;
     std::uint32_t anchorSourcePixelStrideBytes = 0u;
     int framesDecoded = 0;
+    std::uint32_t finalizeX=0, finalizeY=0, writtenWords=0;
+    std::uint64_t workingSetBytes=0;
+    float finalizeMs=0, accumulationMs=0;
     int supportAccepted = 0;
     int supportRejected = 0;
     std::uint64_t fullFrameCpuUploadBytes = 0u;
@@ -167,7 +171,7 @@ public:
             VkBuffer& buffer,
             std::uint64_t& bytes,
             std::uint32_t& width,
-            std::uint32_t& height) const noexcept;
+            std::uint32_t& height, std::vector<float>* jpegGrid=nullptr) const noexcept;
 
 private:
     struct PersistentBuffer {
@@ -215,6 +219,7 @@ private:
     PersistentBuffer staging_{};
     PersistentBuffer anchor_{};
     PersistentBuffer support_{};
+    std::vector<float> residentJpegGrid_;
     PersistentBuffer accum_{};
     PersistentBuffer weight_{};
     PersistentBuffer weightSq_{};

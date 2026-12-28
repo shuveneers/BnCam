@@ -27,18 +27,23 @@ struct Result { Pixel pixel; float hf=0, mid=0, structure=0, pressure=0, support
 // added to post-chroma RGB. The CPU uses the same immutable source, including
 // when chroma preserves WB/CCM-domain Y rather than camera-domain Y.
 template<class Read, class Shape>
-Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shape, bool adaptive = true) {
+Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shape, bool adaptive = true, physical::View field = {}) {
     if (!model.valid() || !chroma::finite(postChroma)) return {postChroma};
     const float center=chroma::opponent(read(x,y))[0];
-    const float localShape=shape(x,y);
-    const float v=model.varianceY*localShape*localShape;
+    int phase=(x&1)+2*(y&1);
+    float v=model.varianceY;
+    if(field.maps) {
+        v=field.at(x,y,[](auto& t){return t.luma;})[phase];
+        model.confidence=field.info(x,y)[2];
+        if(!(model.confidence>0))return {postChroma};
+    } else {
+        const float localShape=shape(x,y);
+        v*=localShape*localShape;
+    }
     if (!(v>0) || !std::isfinite(v)) return {postChroma};
     const float pressure=adaptive ? bncam::physical::noisePressure(v,center) : 0.f;
     float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
     float authority[2],applied[2],previous[4],priorSupport[4];
-    // [1,-1/2,-1/2] energy. Use the independent upper estimate for
-    // positive, decaying demosaic correlations when no lag model exists.
-    float noise=1.5f*v;
     const int dx[4]={1,0,1,1}, dy[4]={0,1,1,-1};
     bool adaptiveCoherentLuma=model.adaptiveCoherentLuma;
     for(int dir=0;dir<4;++dir){
@@ -47,6 +52,10 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
     }
     for(int band=0;band<2;++band){
         int radius=band+1;
+        physical::Record prediction{};
+        prediction.fill(1.5f*v);
+        if(field.maps && x>=4 && y>=4 && x<field.width-4 && y<field.height-4)
+            prediction=field.at(x,y,[&](auto& t){return t.residual[phase][band];});
         float axisMean=0.f;
         float delta=0.f,weight=0.f,veto=0.f,flatEvidence=0.f;
         for(int dir=0;dir<4;++dir){
@@ -65,11 +74,12 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
                 else residual=r;
                 power+=r*r;
             }
+            if(!(prediction[dir]>0.f))continue;
             DirectionResult q=lumaDirection(left,right,residual,.2f*power,
-                    noise,previous[dir],priorSupport[dir]);
+                    prediction[dir],previous[dir],priorSupport[dir]);
             // Pool capped energy across directions. One narrow structure
             // cannot promote every other direction to texture.
-            flatEvidence+=.25f*(1.f-lumaRamp((.2f*power/noise-1.f)/1.5f));
+            flatEvidence+=.25f*(1.f-lumaRamp((.2f*power/prediction[dir]-1.f)/1.5f));
             previous[dir]=residual;
             priorSupport[dir]=q.support;
             support+=.125f*q.support;
@@ -81,8 +91,8 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
             // Project the parallel profiles onto the two image axes.
             // Suppress resolved edges in the diagonal prediction.
             float projection=bncam::residual::projectedResponse(
-                    .2f*(residual+2.f*(left+right)),noise,false);
-            q.weight=bncam::residual::directionalWeight(q.weight,.2f*power,noise,q.structure,false);
+                    .2f*(residual+2.f*(left+right)),prediction[dir],field.maps!=nullptr);
+            q.weight=bncam::residual::directionalWeight(q.weight,.2f*power,prediction[dir],q.structure,field.maps!=nullptr);
             if(dir<2)axisMean+=(1.f-lumaRamp((q.structure-.35f)/.55f))*projection;
             else projection=axisMean;
             delta+=q.weight*(residual-.85f*projection);
@@ -91,7 +101,7 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
         // The two predictions share their centre. Spend only the remaining
         // weight on the parent. The two budgets sum to at most one.
         float gain=.25f*bncam::residual::detailBudget(band,v,center,pressure,
-                model.confidence,flatEvidence*flatEvidence,veto,adaptiveCoherentLuma,false);
+                model.confidence,flatEvidence*flatEvidence,veto,adaptiveCoherentLuma,field.maps!=nullptr);
         if(band==1)gain*=1.f-authority[0];
         authority[band]=gain*weight;
         applied[band]=gain*delta;

@@ -65,8 +65,8 @@ class Phase13RawProductionResidencySourceContractTest {
         assertTrue(backend.contains("request.cropTop"))
         assertTrue(shader.contains("pc.cropLeft"))
         assertTrue(shader.contains("pc.cropTop"))
-        assertTrue(shader.contains("pc.cfaOffsetX"))
-        assertTrue(shader.contains("pc.cfaOffsetY"))
+        assertTrue(shader.contains("pc.phaseX"))
+        assertTrue(shader.contains("pc.phaseY"))
         assertFalse(backend.contains("vmaMapMemory"))
         assertFalse(backend.contains("cv::Mat"))
     }

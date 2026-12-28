@@ -35,13 +35,15 @@ data class FrameCandidatePixelMetrics(
     val highClippedFraction: Double,
     val textureScore: Double,
     val analysisTimeMs: Double,
-    val source: String
+    val source: String,
+    internal val raw: com.bncam.core.runners.RawQualityEvidence? = null
 ) {
     val clippingScore: Double
-        get() = (1.0 - (highClippedFraction * 8.0 + lowClippedFraction * 1.5)).coerceIn(0.0, 1.0)
+        get() = raw?.let { it.clipping(it.global) } ?: (1.0 - (highClippedFraction * 8.0 + lowClippedFraction * 1.5)).coerceIn(0.0, 1.0)
 
     val exposureScore: Double
         get() {
+            raw?.let { return it.global.information }
             val midtoneFit = (1.0 - kotlin.math.abs(meanNormalized - 0.28) / 0.50).coerceIn(0.0, 1.0)
             return (midtoneFit * 0.65 + clippingScore * 0.35).coerceIn(0.0, 1.0)
         }
@@ -235,6 +237,10 @@ object ImageUtils {
     @Volatile
     private var rawJpegDebugDumpDirectory: String = ""
 
+    internal val exactRawDirectory: java.io.File?
+        get() = rawJpegDebugDumpDirectory.takeIf { BuildConfig.DEBUG && rawJpegDebugDumpsEnabled && it.isNotBlank() }
+            ?.let { java.io.File(it) }
+
     /** Developer-only intermediate RAW JPEG dumps. Production default is disabled. */
     fun configureRawJpegDebugDumps(enabled: Boolean, directory: String? = null) {
         val requestedDirectory = directory.orEmpty()
@@ -369,7 +375,8 @@ object ImageUtils {
                 nativeWhiteLevel.coerceIn(1, 65535),
                 IntArray(4) { nativeBlackLevels.getOrElse(it) { 0 } }
             )
-            if (values == null || values.size < 7 || values[0] < 0.5f) {
+            if (values == null || values.size < 7 || values[0] != 1f ||
+                (1..5).any { values[it] !in 0f..1f } || !values[6].isFinite() || values[6] < 0f) {
                 FrameCandidatePixelMetrics(false, 0.0, 0.0, 0.0, 0.0, 0.0, values?.getOrNull(6)?.toDouble() ?: 0.0, "native_lock_or_format_failed")
             } else {
                 FrameCandidatePixelMetrics(
@@ -724,6 +731,10 @@ object ImageUtils {
                 rawSensorReadMs = masterTimingStats["rawSensorReadMs"] ?: 0.0f,
                 rawSensorToMasterRaw16Ms = masterTimingStats["rawSensorToMasterRaw16Ms"] ?: 0.0f,
                 blackLevelArray = nativeBlackLevels,
+                // Physical metadata is distinct from the fractional developed JPEG calibration.
+                publicationTimestampNs = captureResult?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
+                publicationLevels = (domainInfo.nativeBlackLevels + domainInfo.payloadBlackLevels +
+                    listOf(domainInfo.nativeWhiteLevel, domainInfo.payloadWhiteLevel)).toIntArray(),
                 whiteLevel = nativeWhiteLevel,
                 sourceRowStrideBytes = domainInfo.sourceRowStrideBytes,
                 sourcePixelStrideBytes = domainInfo.sourcePixelStrideBytes,
@@ -756,8 +767,16 @@ object ImageUtils {
                 refinementSensor = finalCal?.base?.physicalCameraId.orEmpty(),
                 refinementSource = spectraSnapshot?.physicalNoiseEffectiveSource ?: "unknown",
                 refinementTimestamp = captureResult?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
-                fusionGrid = finalCal?.fusionGrid16x12?.takeIf { it.length == 384 }?.let { grid ->
-                    FloatArray(192) { k -> grid.substring(2*k,2*k+2).toInt(16)/255f }
+                fusionGrid = finalCal?.fusionGrid16x12?.let { grid ->
+                    // New payload is four Float32 variance ratios per tile, in
+                    // canonical CFA order. Retain the old byte grid for retries.
+                    when (grid.length) {
+                        6144 -> FloatArray(768) { k ->
+                            Float.fromBits(grid.substring(8*k, 8*k+8).toLong(16).toInt())
+                        }
+                        384 -> FloatArray(192) { k -> grid.substring(2*k, 2*k+2).toInt(16)/255f }
+                        else -> null
+                    }
                 },
                 physicalFusionVarianceScale = finalCal?.physicalFusionVarianceScale?.toFloat() ?: 1f,
                 spectraPostRawSensitivityBoost = capturePostRawSensitivityBoost,
@@ -792,8 +811,8 @@ object ImageUtils {
                 preCorrectionArray = masterFrame.characteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)?.let {
                     intArrayOf(it.left, it.top, it.right, it.bottom)
                 },
-                rawDebugDumpsEnabled = rawJpegDebugDumpsEnabled,
-                rawDebugDumpDirectory = rawJpegDebugDumpDirectory,
+                rawDebugDumpsEnabled = exactRawDirectory != null,
+                rawDebugDumpDirectory = exactRawDirectory?.let { java.io.File(it, masterFrame.nativeRaw16Buffer.masterId).path }.orEmpty(),
                 phoneAssistanceSensorsEnabled = masterFrame.phoneAssistanceSensorsEnabled,
                 auxSensorValid = masterFrame.colorSensorReading.isValid,
                 auxCctKelvin = masterFrame.colorSensorReading.cctKelvin,
@@ -833,9 +852,11 @@ object ImageUtils {
                     masterFingerprint
                 )
             ) {
+                masterFrame.nativeRaw16Buffer.rejectMutation()
                 Log.e(TAG, "FATAL RAW contract violation: JPEG processing mutated the native Master RAW16 payload")
                 return@withDirectBuffer null
             }
+            masterFrame.nativeRaw16Buffer.recordIntegrityPass()
             Log.d(TAG, "Native Master RAW16 integrity PASS after JPEG processing crc32=${masterFingerprint.crc32}")
         }
             jpegBytes
@@ -985,7 +1006,8 @@ object ImageUtils {
         exposureScaleToAnchor: FloatArray = FloatArray(buffers.size) { 1f },
         computationalHdr: Boolean = false,
         developedWhiteLevel: Int = payloadWhiteLevel,
-        developedBlackLevels: IntArray = payloadBlackLevels
+        developedBlackLevels: IntArray = payloadBlackLevels,
+        captureSpatialMap: Boolean = false
     ): NativeRaw16Buffer? {
         val physicalTemporalNoise = finalCalibration.toPhysicalTemporalNoisePayload()
         return createNativeRaw16Buffer(
@@ -998,8 +1020,9 @@ object ImageUtils {
             developedWhiteLevel = developedWhiteLevel,
             developedBlackLevels = developedBlackLevels,
             maxFramesCap = maxFramesCap,
-            frameExposureScales = exposureScaleToAnchor
-        ) { selected, selectedExposureScales, cfa, whiteLevel, blackLevels, developedWhite, developedBlack, crop ->
+            frameExposureScales = exposureScaleToAnchor,
+            captureSpatialMap = captureSpatialMap
+        ) { selected, selectedExposureScales, cfa, whiteLevel, blackLevels, developedWhite, developedBlack, crop, snapshot ->
         mergeNativeRaw10DirectRaw16(
             lensId = lensId,
             buffers = selected,
@@ -1015,7 +1038,8 @@ object ImageUtils {
             physicalNoiseSo = physicalTemporalNoise.toInterleavedSoOrEmpty(),
             fuseSupportFrames = fuseSupportFrames,
             exposureScaleToAnchor = selectedExposureScales,
-            computationalHdr = computationalHdr
+            computationalHdr = computationalHdr,
+            snapshot = snapshot
             )
         }
     }
@@ -1034,7 +1058,8 @@ object ImageUtils {
         exposureScaleToAnchor: FloatArray = FloatArray(buffers.size) { 1f },
         computationalHdr: Boolean = false,
         developedWhiteLevel: Int = payloadWhiteLevel,
-        developedBlackLevels: IntArray = payloadBlackLevels
+        developedBlackLevels: IntArray = payloadBlackLevels,
+        captureSpatialMap: Boolean = false
     ): NativeRaw16Buffer? {
         val physicalTemporalNoise = finalCalibration.toPhysicalTemporalNoisePayload()
         return createNativeRaw16Buffer(
@@ -1047,8 +1072,9 @@ object ImageUtils {
             developedWhiteLevel = developedWhiteLevel,
             developedBlackLevels = developedBlackLevels,
             maxFramesCap = maxFramesCap,
-            frameExposureScales = exposureScaleToAnchor
-        ) { selected, selectedExposureScales, cfa, whiteLevel, blackLevels, developedWhite, developedBlack, crop ->
+            frameExposureScales = exposureScaleToAnchor,
+            captureSpatialMap = captureSpatialMap
+        ) { selected, selectedExposureScales, cfa, whiteLevel, blackLevels, developedWhite, developedBlack, crop, snapshot ->
         mergeNativeRawSensorDirectRaw16(
             lensId = lensId,
             buffers = selected,
@@ -1064,7 +1090,8 @@ object ImageUtils {
             physicalNoiseSo = physicalTemporalNoise.toInterleavedSoOrEmpty(),
             fuseSupportFrames = fuseSupportFrames,
             exposureScaleToAnchor = selectedExposureScales,
-            computationalHdr = computationalHdr
+            computationalHdr = computationalHdr,
+            snapshot = snapshot
             )
         }
     }
@@ -1080,7 +1107,8 @@ object ImageUtils {
         developedBlackLevels: IntArray,
         maxFramesCap: Int,
         frameExposureScales: FloatArray,
-        nativeMerge: (Array<HardwareBuffer>, FloatArray, Int, Int, IntArray, Int, IntArray, IntArray) -> ByteBuffer?
+        captureSpatialMap: Boolean,
+        nativeMerge: (Array<HardwareBuffer>, FloatArray, Int, Int, IntArray, Int, IntArray, IntArray, Array<String?>) -> ByteBuffer?
     ): NativeRaw16Buffer? {
         val selectedCount = minOf(buffers.size, maxFramesCap.coerceAtLeast(1))
         val selected = buffers.takeLast(selectedCount).toTypedArray()
@@ -1107,11 +1135,15 @@ object ImageUtils {
         Log.i(TAG, "RAW_VISIBLE_PAYLOAD_CONSUMED route=$route format=$sourceFormat " +
             "buffer=${anchor.width}x${anchor.height} crop=$cropLeft,$cropTop,${cropWidth}x$cropHeight")
         val baseCfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+            ?: -1
         val phaseX = spatial.cfaOffsetX and 1
         val phaseY = spatial.cfaOffsetY and 1
         val phaseMask = phaseX or (phaseY shl 1)
-        val localCfa = baseCfa xor phaseMask
+        val validCfa = baseCfa in 0..3
+        val localCfa = if (validCfa) baseCfa xor phaseMask else -1
+        if (!validCfa) Log.w(TAG, "rawStatisticsFallbackReason=unsupported_cfa anchor_only sensor=$baseCfa")
+        Log.d(TAG, "rawStatisticsCfaPattern=$baseCfa rawStatisticsEffectiveCfaPattern=$localCfa " +
+            "rawStatisticsCfaOffsetX=$phaseX rawStatisticsCfaOffsetY=$phaseY")
         val whiteLevel = payloadWhiteLevel.coerceIn(1, 65535)
         val baseBlackLevels = payloadBlackLevels.takeIf { it.size >= 4 } ?: intArrayOf(0, 0, 0, 0)
         val localBlackLevels = if (phaseMask == 0) {
@@ -1137,9 +1169,12 @@ object ImageUtils {
             }
         }
         return invokeNativeSafely(route) {
+            val snapshot = arrayOfNulls<String>(if (captureSpatialMap || exactRawDirectory != null) 2 else 1)
             val directBuffer = nativeMerge(
-                selected, selectedExposureScales, localCfa, whiteLevel, localBlackLevels,
-                developedWhite, localDevelopedBlack, crop
+                if (validCfa) selected else arrayOf(anchor),
+                if (validCfa) selectedExposureScales else floatArrayOf(1f),
+                localCfa, whiteLevel, localBlackLevels,
+                developedWhite, localDevelopedBlack, crop, snapshot
             )
                 ?: return@invokeNativeSafely null
             val byteCount = directBuffer.capacity()
@@ -1154,7 +1189,10 @@ object ImageUtils {
                 width = cropWidth,
                 height = cropHeight,
                 sourceCropLeft = cropLeft,
-                sourceCropTop = cropTop
+                sourceCropTop = cropTop,
+                mergeSnapshot = snapshot[0] ?: "statsUnavailable=true",
+                spatialMap = snapshot.getOrNull(1)?.substringAfter(";rawSpatialMap16x12=", ""),
+                selectedInputs = if (validCfa) selected.size else 1
             )
         }
     }
@@ -1320,6 +1358,21 @@ object ImageUtils {
     ): ByteArray?
 
     @Suppress("unused")
+    private external fun measureRawCandidateNative(
+        plane: java.nio.ByteBuffer, layout: IntArray, calibration: FloatArray
+    ): FloatArray?
+    private external fun compareRawCandidatesNative(first: FloatArray, second: FloatArray): FloatArray?
+
+    internal fun measureRaw(plane: java.nio.ByteBuffer, layout: IntArray, calibration: FloatArray): FloatArray? =
+        if (nativeEngineAvailable && plane.isDirect) try {
+            measureRawCandidateNative(plane, layout, calibration)
+        } catch (_: UnsatisfiedLinkError) { null } else null
+
+    internal fun compareRaw(first: FloatArray, second: FloatArray): FloatArray? =
+        if (nativeEngineAvailable) try {
+            compareRawCandidatesNative(first, second)
+        } catch (_: UnsatisfiedLinkError) { null } else null
+
     private external fun analyzeFrameCandidateNative(
         buffer: HardwareBuffer,
         sourceFormat: Int,
@@ -1345,7 +1398,8 @@ object ImageUtils {
         physicalNoiseSo: DoubleArray,
         fuseSupportFrames: Boolean,
         exposureScaleToAnchor: FloatArray,
-        computationalHdr: Boolean
+        computationalHdr: Boolean,
+        snapshot: Array<String?>
     ): ByteBuffer?
 
     @Suppress("unused")
@@ -1364,7 +1418,8 @@ object ImageUtils {
         physicalNoiseSo: DoubleArray,
         fuseSupportFrames: Boolean,
         exposureScaleToAnchor: FloatArray,
-        computationalHdr: Boolean
+        computationalHdr: Boolean,
+        snapshot: Array<String?>
     ): ByteBuffer?
 
     @Suppress("unused")
@@ -1495,6 +1550,8 @@ object ImageUtils {
         rawSensorReadMs: Float,
         rawSensorToMasterRaw16Ms: Float,
         blackLevelArray: FloatArray,
+        publicationTimestampNs: Long,
+        publicationLevels: IntArray,
         whiteLevel: Int,
         sourceRowStrideBytes: Int,
         sourcePixelStrideBytes: Int,

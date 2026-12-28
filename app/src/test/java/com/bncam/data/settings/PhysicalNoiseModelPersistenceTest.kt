@@ -124,14 +124,15 @@ class PhysicalNoiseModelPersistenceTest {
             systemModel = system,
             systemModelOrigin = "OEM_CALIBRATED",
             manualModel = manual,
-            selectedPresetId = "my-preset"
+            selectedPresetId = "user:my-preset"
         ).sanitized()
 
         assertEquals(system, settings.systemModel)
         assertEquals(manual, settings.manualModel)
-        assertEquals("my-preset", settings.selectedPresetId)
+        assertEquals("user:my-preset", settings.selectedPresetId)
         assertEquals(1.34, settings.dynamicIsoCoefficient, 1.0e-12)
         assertTrue(settings.dynamicIsoEnabled)
         assertTrue(settings.selectedSourceConfigured)
+        assertNull(settings.copy(selectedPresetId = "my-preset").sanitized().selectedPresetId)
     }
 }

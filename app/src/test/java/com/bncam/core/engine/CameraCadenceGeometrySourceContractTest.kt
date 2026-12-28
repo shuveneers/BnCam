@@ -4,6 +4,7 @@ import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Assert.assertEquals
 
 /** Regression contracts for the source-cadence recovery path. */
 class CameraCadenceGeometrySourceContractTest {
@@ -42,12 +43,16 @@ class CameraCadenceGeometrySourceContractTest {
     }
 
     @Test
-    fun `geometry policy contains no cadence or fps ranking input`() {
-        val source = geometrySource().lowercase()
-        assertFalse(source.contains("fps"))
-        assertFalse(source.contains("cadence"))
-        assertFalse(source.contains("frameduration"))
-        assertFalse(source.contains("minframeduration"))
+    fun fullSensorSizesTakePriorityOverFasterScaledModes() {
+        val active = CameraStreamGeometryPolicy.Extent(4000, 3000)
+        val pixel = CameraStreamGeometryPolicy.Extent(4032, 3024)
+        val fastScaled = CameraStreamGeometryPolicy.RawMode(CameraStreamGeometryPolicy.Extent(2000, 1500), 8_000_000)
+        val exact = CameraStreamGeometryPolicy.RawMode(active, 33_333_333)
+        val large = CameraStreamGeometryPolicy.RawMode(pixel, 66_666_666)
+        val modes = listOf(fastScaled, exact, large)
+        assertEquals(exact, CameraStreamGeometryPolicy.selectRaw(modes, active, pixel, preferFps = true))
+        assertEquals(large, CameraStreamGeometryPolicy.selectRaw(modes, active, pixel, preferFps = false))
+        assertEquals(fastScaled, CameraStreamGeometryPolicy.selectRaw(listOf(fastScaled), active, pixel, true))
     }
 
     @Test
@@ -72,6 +77,6 @@ class CameraCadenceGeometrySourceContractTest {
     fun `warm raw producer keeps preview and image reader as existing targets`() {
         val source = managerSource()
         assertTrue(source.contains("previewSurface?.let { requestBuilder.addTarget(it) }"))
-        assertTrue(source.contains("imageReader?.surface?.let { requestBuilder.addTarget(it) }"))
+        assertTrue(source.contains("sessionCanonicalReader?.surface?.let { requestBuilder.addTarget(it) }"))
     }
 }

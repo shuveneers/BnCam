@@ -222,7 +222,7 @@ enum class CameraEngineState {
     BUFFER_WARMING, BUFFER_READY, CAPTURE_READY, CAPTURING, ERROR
 }
 
-private fun physicalCaptureResultOrNull(
+internal fun physicalCaptureResultOrNull(
     result: TotalCaptureResult,
     physicalCameraId: String?
 ): CaptureResult? {
@@ -927,6 +927,7 @@ class BnCameraManager(private val context: Context) {
     private val bufferAnalysisScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val warmBufferWatchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionTransitionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val rawGyro = com.bncam.core.runners.RawGyro(context.applicationContext)
     private val phoneAssistanceSensorHelper = com.bncam.core.sensors.ColorSensorHelper(context.applicationContext)
     init {
         bufferAnalysisScope.launch {
@@ -940,6 +941,7 @@ class BnCameraManager(private val context: Context) {
         }
         sessionTransitionScope.launch {
             SettingsRepository(context.applicationContext).phoneAssistanceSensorsFlow.collectLatest { enabled ->
+                rawGyro.enable(enabled)
                 if (enabled) phoneAssistanceSensorHelper.startListening()
                 else phoneAssistanceSensorHelper.stopListening()
                 com.bncam.core.debug.DiagnosticsAggregator.record(
@@ -2634,8 +2636,11 @@ class BnCameraManager(private val context: Context) {
         val now = android.os.SystemClock.elapsedRealtimeNanos()
         if (now-previewRatioLogNs > 1_000_000_000L) {
             previewRatioLogNs = now
-            Log.i("BNCAM_AE_METERING","previewTimestamp=$timestampNs revision=${snapshot?.meteringRevision} " +
-                "previewCompensationEv=${kotlin.math.log2(ratio)} realizedNs=$ns realizedIso=$iso")
+            val summary = "previewTimestamp=$timestampNs revision=${snapshot?.meteringRevision} " +
+                "previewCompensationEv=${kotlin.math.log2(ratio)} realizedNs=$ns realizedIso=$iso " +
+                "postRawBoost=${physicalResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)}"
+            previewExposure = summary
+            Log.i("BNCAM_AE_METERING",summary)
         }
         rawPreviewRenderer.recordRawFrameMetadata(
             generation = generation,
@@ -3667,17 +3672,8 @@ class BnCameraManager(private val context: Context) {
         candidate: FrameRingBuffer.LeasedCandidate,
         userShutterTimestampNs: Long
     ): Double? {
-        val frame = candidate.frame
         if (userShutterTimestampNs <= 0L) return null
-        return if (frame.sensorTimestampComparableToElapsedRealtime) {
-            (userShutterTimestampNs - NearZslEligibilityPolicy.calculateFullExposureEndNs(frame)) / 1_000_000.0
-        } else {
-            val completedElapsedNs = frame.pairCompleteElapsedNs.takeIf { it > 0L }
-                ?: maxOf(frame.imageArrivalElapsedNs, frame.metadataArrivalElapsedNs)
-            if (completedElapsedNs > 0L) {
-                (userShutterTimestampNs - completedElapsedNs) / 1_000_000.0
-            } else null
-        }
+        return NearZslEligibilityPolicy.ageMs(candidate.frame, userShutterTimestampNs)
     }
 
     private fun zslCaptureCandidateEvidence(
@@ -3685,20 +3681,20 @@ class BnCameraManager(private val context: Context) {
         physicalAgeMs: Double
     ): ZslCaptureCandidateEvidence {
         val frame = candidate.frame
-        val afState = frame.afState
+        val afState = frame.sensorMetadataSnapshot?.afState ?: frame.afState
         val afTransitioning =
             afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN ||
                 afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
         val afExplicitlyUnfocused =
             afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED ||
                 afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-        val lensMoving = frame.lensState == CaptureResult.LENS_STATE_MOVING
-        val aeState = try {
+        val lensMoving = (frame.sensorMetadataSnapshot?.lensState ?: frame.lensState) == CaptureResult.LENS_STATE_MOVING
+        val aeState = frame.sensorMetadataSnapshot?.aeState ?: try {
             frame.metadata?.get(CaptureResult.CONTROL_AE_STATE)
         } catch (_: Throwable) {
             null
         }
-        val awbState = try {
+        val awbState = frame.sensorMetadataSnapshot?.awbState ?: try {
             frame.metadata?.get(CaptureResult.CONTROL_AWB_STATE)
         } catch (_: Throwable) {
             null
@@ -3711,7 +3707,8 @@ class BnCameraManager(private val context: Context) {
             lensMoving = lensMoving,
             aeTransitioning =
                 aeState == CaptureResult.CONTROL_AE_STATE_SEARCHING ||
-                    aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE,
+                    aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE ||
+                    !ringBuffer.realizesSelectionTarget(frame),
             awbTransitioning =
                 awbState == CaptureResult.CONTROL_AWB_STATE_SEARCHING
         )
@@ -3727,62 +3724,61 @@ class BnCameraManager(private val context: Context) {
         if (pipelineGeneration != expectedGeneration || ringBuffer.currentGeneration() != expectedGeneration) {
             return null
         }
-        // This is the shutter-time atomic ownership operation. Lease every currently eligible pair
-        // for the few microseconds needed to choose one capture candidate, then immediately release
-        // all non-winners. The capture-candidate role is intentionally independent from viewfinder
-        // publication and live metering freshness: only the exact warm frame's own state is allowed
-        // to demote a transitional candidate. Candidate quality never blocks the shutter.
-        val leased = ringBuffer.queryAndLeaseCandidates(
-            userShutterTimestampNs = userShutterTimestampNs,
-            maxCount = ringBuffer.currentCapacity().coerceAtLeast(1),
-            shutterTimestampDomain = "ELAPSED_REALTIME",
-            expectedFormat = expectedFormat
-        )
+        // Protect a safe fallback before settings/readiness work. Compare pixels only after
+        // resolving the capture authority. A dedicated request never enters the warm pool.
+        val leased = if (expectedFormat == ImageFormat.RAW10 || expectedFormat == ImageFormat.RAW_SENSOR)
+            ringBuffer.leaseWarmWindow(userShutterTimestampNs, expectedGeneration, expectedFormat,
+                com.bncam.core.runners.RawShutterSelection.LIMIT)
+        else ringBuffer.queryAndLeaseCandidates(userShutterTimestampNs, ringBuffer.currentCapacity(),
+            expectedFormat = expectedFormat)
         if (leased.isEmpty()) return null
 
-        val eligible = leased
-            .asSequence()
-            .filter { candidate ->
-                candidate.frame.generationId == expectedGeneration &&
-                    candidate.frame.format == expectedFormat
-            }
-            .mapNotNull { candidate ->
-                val ageMs = nearZslPhysicalAgeAtShutterMs(candidate, userShutterTimestampNs)
-                    ?: return@mapNotNull null
-                val ageAccepted = if (genuineOnly) {
-                    NearZslAnchorAdmissionPolicy.isGenuinePreShutterAge(ageMs)
-                } else {
-                    NearZslAnchorAdmissionPolicy.isUsableDegradedPreShutterAge(ageMs, maximumAgeMs)
+        var keep: FrameRingBuffer.LeasedCandidate? = null
+        try {
+            val eligible = leased
+                .asSequence()
+                .filter { candidate ->
+                    candidate.frame.generationId == expectedGeneration &&
+                        candidate.frame.format == expectedFormat
                 }
-                if (!ageAccepted) {
-                    return@mapNotNull null
+                .mapNotNull { candidate ->
+                    val ageMs = nearZslPhysicalAgeAtShutterMs(candidate, userShutterTimestampNs)
+                        ?: return@mapNotNull null
+                    val ageAccepted = if (genuineOnly) {
+                        NearZslAnchorAdmissionPolicy.isGenuinePreShutterAge(ageMs)
+                    } else {
+                        NearZslAnchorAdmissionPolicy.isUsableDegradedPreShutterAge(ageMs, maximumAgeMs)
+                    }
+                    if (!ageAccepted) {
+                        return@mapNotNull null
+                    }
+                    candidate to zslCaptureCandidateEvidence(candidate, ageMs)
                 }
-                candidate to zslCaptureCandidateEvidence(candidate, ageMs)
+                .toList()
+            val selectedEvidence =
+                ZslCaptureCandidateRolePolicy.selectBest(eligible.map { (_, evidence) -> evidence })
+            val chosen = selectedEvidence?.let { selected ->
+                eligible.firstOrNull { (_, evidence) ->
+                    evidence.frameVersion == selected.frameVersion
+                }?.first
             }
-            .toList()
-        val selectedEvidence =
-            ZslCaptureCandidateRolePolicy.selectBest(eligible.map { (_, evidence) -> evidence })
-        val chosen = selectedEvidence?.let { selected ->
-            eligible.firstOrNull { (_, evidence) ->
-                evidence.frameVersion == selected.frameVersion
-            }?.first
-        }
 
-        if (selectedEvidence != null) {
-            traceCaptureRuntime(
-                "CAPTURE_CANDIDATE_ROLE_SELECTED " +
-                    "frameVersion=${selectedEvidence.frameVersion} " +
-                    "physicalAgeMs=${selectedEvidence.physicalAgeMs} " +
-                    "state=${selectedEvidence.state.name} " +
-                    "reason=${selectedEvidence.reason()} " +
-                    "genuineOnly=$genuineOnly"
-            )
-        }
+            if (selectedEvidence != null) {
+                traceCaptureRuntime(
+                    "CAPTURE_CANDIDATE_ROLE_SELECTED " +
+                        "frameVersion=${selectedEvidence.frameVersion} " +
+                        "physicalAgeMs=${selectedEvidence.physicalAgeMs} " +
+                        "state=${selectedEvidence.state.name} " +
+                        "reason=${selectedEvidence.reason()} " +
+                        "genuineOnly=$genuineOnly"
+                )
+            }
 
-        leased.forEach { candidate ->
-            if (candidate !== chosen) candidate.lease.release()
+            keep = chosen
+            return chosen
+        } finally {
+            leased.forEach { if (it !== keep) it.lease.release() }
         }
-        return chosen
     }
 
     private fun leaseFreshPreShutterAnchor(
@@ -3808,62 +3804,10 @@ class BnCameraManager(private val context: Context) {
         if (pipelineGeneration != expectedGeneration || ringBuffer.currentGeneration() != expectedGeneration) {
             return null
         }
-        val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
-        val leased = ringBuffer.queryAndLeaseCandidates(
-            userShutterTimestampNs = 0L,
-            maxCount = ringBuffer.currentCapacity().coerceAtLeast(1),
-            shutterTimestampDomain = "ELAPSED_REALTIME",
-            expectedFormat = expectedFormat
+        return ringBuffer.leaseFirstValidRepeating(
+            userShutterTimestampNs, android.os.SystemClock.elapsedRealtimeNanos(),
+            expectedGeneration, expectedFormat, maximumTransportAgeMs, maximumDegradedPreShutterAgeMs
         )
-        if (leased.isEmpty()) return null
-
-        val chosen = leased
-            .asSequence()
-            .mapNotNull { candidate ->
-                val frame = candidate.frame
-                if (frame.generationId != expectedGeneration || frame.format != expectedFormat) {
-                    return@mapNotNull null
-                }
-                // The cold/reliability fallback is still sourced exclusively from the existing
-                // Camera2 repeating producer. A one-shot/burst result is never allowed to masquerade
-                // as the warm-buffer continuation frame.
-                if (frame.requestProvenance?.snapshot?.submissionType != CameraRequestSubmissionType.REPEATING) {
-                    return@mapNotNull null
-                }
-                val completionNs = frame.pairCompleteElapsedNs.takeIf { it > 0L }
-                    ?: maxOf(frame.imageArrivalElapsedNs, frame.metadataArrivalElapsedNs)
-                if (frame.sensorTimestampComparableToElapsedRealtime) {
-                    val physicalAgeMs =
-                        nearZslPhysicalAgeAtShutterMs(candidate, userShutterTimestampNs)
-                    if (!NearZslAnchorAdmissionPolicy.isAdmissibleFirstValidPhysicalAge(
-                            physicalAgeAtUserShutterMs = physicalAgeMs,
-                            maximumDegradedPreShutterAgeMs = maximumDegradedPreShutterAgeMs
-                        )
-                    ) {
-                        return@mapNotNull null
-                    }
-                }
-                if (completionNs <= 0L || !NearZslAnchorAdmissionPolicy.isFreshFirstValidCompletion(
-                        pairCompleteElapsedNs = completionNs,
-                        userShutterTimestampNs = userShutterTimestampNs,
-                        nowElapsedNs = nowNs,
-                        maximumTransportAgeMs = maximumTransportAgeMs
-                    )
-                ) {
-                    return@mapNotNull null
-                }
-                candidate to completionNs
-            }
-            // First valid means first completed pair after the accepted shutter, not whichever
-            // frame happened to be newest when this coroutine resumed. This keeps cold-start
-            // latency deterministic and prevents a short scheduling stall from skipping ahead.
-            .minByOrNull { (_, completionNs) -> completionNs }
-            ?.first
-
-        leased.forEach { candidate ->
-            if (candidate !== chosen) candidate.lease.release()
-        }
-        return chosen
     }
 
     private fun effectiveShutterForRepeatingAnchor(
@@ -3941,10 +3885,12 @@ class BnCameraManager(private val context: Context) {
         // shutter entry. If it yielded no anchor, exposure matching becomes a quality preference:
         // relax it *before* waiting for late image/metadata pairing so a genuine pre-shutter pair
         // cannot be overwritten while admission waits for a selector target that no longer exists.
-        relaxSelectionExposureConstraintForGuaranteedAnchor(
-            attemptId = attemptId,
-            reason = if (coldStartAtUserShutter) "COLD_START_FIRST_VALID_FRAME" else "NO_IMMEDIATE_GENUINE_PRE_SHUTTER_FRAME"
-        )
+        if (requestedManualIso == null && requestedManualExposureNs == null) {
+            relaxSelectionExposureConstraintForGuaranteedAnchor(
+                attemptId = attemptId,
+                reason = if (coldStartAtUserShutter) "COLD_START_FIRST_VALID_FRAME" else "NO_IMMEDIATE_GENUINE_PRE_SHUTTER_FRAME"
+            )
+        }
 
         fun elapsedMs(): Double =
             (android.os.SystemClock.elapsedRealtimeNanos() - startNs).coerceAtLeast(0L) / 1_000_000.0
@@ -3976,6 +3922,9 @@ class BnCameraManager(private val context: Context) {
             ) {
                 return null
             }
+            // Nothing is in transport. Do not lose an available degraded anchor waiting
+            // for a pre-shutter pair that cannot arrive on a cold producer.
+            if (rawShutterTicket?.pendingPairsAtShutter == 0) break
             kotlinx.coroutines.withTimeoutOrNull(25L) { ringBuffer.awaitEventAfter(eventSequence) }
             eventSequence = ringBuffer.currentEventSequence()
         }
@@ -4062,6 +4011,8 @@ class BnCameraManager(private val context: Context) {
      */
     private val bnAutoEngine = com.bncam.core.capture.BnAutoExposureEngine()
     @Volatile private var shutterDecisionSummary: String? = null
+    @Volatile private var selectedRawExposure: String? = null
+    @Volatile private var previewExposure: String? = null
     @Volatile private var bnAutoDecision: com.bncam.core.capture.BnAutoExposureDecision? = null
     @Volatile private var bnAutoLimits: com.bncam.core.capture.BnAutoSensorLimits? = null
     @Volatile private var bnAutoControlKey: String? = null
@@ -4115,6 +4066,9 @@ class BnCameraManager(private val context: Context) {
         stillEvidence = null
         bnAutoLastObservationElapsedNs = 0L
         bnAutoRealizationSummary = "unobserved"
+        previewExposure = null
+        selectedRawExposure = null
+        shutterDecisionSummary = null
         activeProfileExposurePlan = null
         activeProfileExposurePlanGeneration = -1
         clearProfileExposureAeBaseline()
@@ -4639,7 +4593,7 @@ class BnCameraManager(private val context: Context) {
             candidateModel = com.bncam.data.settings.PhysicalNoiseModelRuntimeRegistry.exposureModel(identity.selectedLensId)) ?: return
         if (metering !== intent || generation != pipelineGeneration || _focusOwnership.value.aeLocked) return
         if (!bn) {
-            adaptPriority(observation.spatial, exposure, iso, "RAW", age)
+            adaptPriority(observation.spatial, exposure, iso, "RAW", age, observation)
             return
         }
         if (limits == null) return
@@ -4662,13 +4616,13 @@ class BnCameraManager(private val context: Context) {
             bnAutoMains.illuminationOnly(key, observation.timestampNs))
             observation.copy(confirmedRowModulation = true) else observation
         val next = bnAutoEngine.observe(key, limits, measuredObservation, flickerConstraint,
-            activeProfileExposurePreferences.captureEvBias + currentEvOffset,
+            evBias = currentEvOffset, profileEv = activeProfileExposurePreferences.captureEvBias,
             committedDecision = previous, continuousTransitions = true,
             observedFramePeriodNs = bnAutoControlPacing.measuredFramePeriodNs(key) ?: limits.minStreamFrameDurationNs)
         if (generation != pipelineGeneration || key != bnAutoControlKey || !bnAutoEnabled()) return
         if (intent !== metering || _focusOwnership.value.aeLocked) return
-        spatialDiagnostics = "source=RAW ageNs=$age " + if (observation.spatial == null) "fallback=global_raw" else
-            next.reason.substringAfter("SPATIAL_METERING").substringBefore(";targetProduct")
+        spatialDiagnostics = "source=RAW ageNs=$age fallback=" +
+            next.reason.substringAfter("fallback=").substringBefore(";trajectoryProduct")
         val observedAt = if (sensorClockComparable) image.timestamp else rawReceivedNs
         lastMeteredFrameNs = observedAt
         stillEvidence = StillEvidence(key, observedAt, next.targetExposureNs, observation.focusChanging)
@@ -5144,7 +5098,8 @@ class BnCameraManager(private val context: Context) {
     }
 
     /** Only matched, physically realized priority frames can advance the free axis. */
-    private fun adaptPriority(reading: SpatialReading?, ns: Long, iso: Int, source: String, age: Long) {
+    private fun adaptPriority(reading: SpatialReading?, ns: Long, iso: Int, source: String, age: Long,
+        raw: com.bncam.core.capture.BnAutoObservation? = null) {
         if (reading == null) {
             spatialDiagnostics = "source=$source fallback=invalid_hold"
             return
@@ -5175,10 +5130,17 @@ class BnCameraManager(private val context: Context) {
                 }
             }
         }
-        val context = actual*baseline/reading.context*bias
-        val goal = context*Math.pow(2.0, reading.totalEv - .35*reading.nearClip)
-        spatialDiagnostics = "source=$source ageNs=$age " +
-            reading.summary(kotlin.math.log2(context),kotlin.math.log2(actual))
+        // Preserve the explicit profile baseline. Only the free axis of partial
+        // manual RAW uses the natural curve. YUV remains a processed proxy.
+        val adaptive = if (partial && raw != null)
+            SpatialMetering.adaptiveEv(reading.context/actual,reading.bodyConfidence) else 0.0
+        val subject = actual*baseline/reading.context*Math.pow(2.0,reading.baselineEv+adaptive)
+        val protection = if (raw != null) SpatialMetering.highlightEv(raw,reading,subject/actual)
+            else -.35*reading.nearClip
+        val goal = subject*Math.pow(2.0,protection+reading.correctionEv)*bias
+        spatialDiagnostics = "source=$source ageNs=$age adaptiveEv=$adaptive highlightEv=$protection " +
+            "userEv=$currentEvOffset profileEv=${if (partial) 0f else activeProfileExposurePreferences.captureEvBias} " +
+            reading.summary(kotlin.math.log2(goal)-reading.totalEv,kotlin.math.log2(actual))
         if (abs(kotlin.math.log2(goal/previous)) < .065) return
         val next = com.bncam.core.capture.BnAutoExposureTrajectory.nextProduct(previous, actual, goal,
             elapsed, 120_000_000L, .85, false, intent.target != null)
@@ -11648,6 +11610,9 @@ class BnCameraManager(private val context: Context) {
                                 }
                             }
                             ringBuffer.recordSessionConfigured(sessionGeneration)
+                            rawGyro.session(backgroundHandler.takeIf {
+                                activeZslFormat == ImageFormat.RAW_SENSOR || activeZslFormat == ImageFormat.RAW10
+                            })
                             startWarmBufferWatchdog(sessionGeneration)
                             recordRawPreviewValidationEnvironment(reason, sessionGeneration)
                             synchronized(pipelineLock) {
@@ -12310,6 +12275,7 @@ class BnCameraManager(private val context: Context) {
         onSafeToRelease: (() -> Unit)? = null,
         retainBackgroundThread: Boolean = false
     ): Boolean {
+        rawGyro.session(null)
         pipelineTransitionState = PipelineTransitionState.CLOSING
         abortViewfinderRebuildVisualTransition("CAMERA_CLOSING:$reason")
         stopWarmBufferWatchdog()
@@ -12504,6 +12470,7 @@ class BnCameraManager(private val context: Context) {
         if (!managerShutdownFinalized.compareAndSet(false, true)) return
 
         owningLifecycle?.lifecycle?.removeObserver(managerLifecycleObserver)
+        rawGyro.session(null)
         phoneAssistanceSensorHelper.stopListening()
         tapFocusTimeoutJob?.cancel()
         pointLockJob?.cancel()
@@ -13038,19 +13005,12 @@ class BnCameraManager(private val context: Context) {
             val effectiveAeEv = if (needsProfileExposureStatistics() ||
                 (bnAutoEnabled() && activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO))
                 0f else currentEvOffset + profileCaptureEv
-            if (evRange != null && evStep != null) {
-                val stepEv = evStep.toFloat()
-                val steps = if (stepEv.isFinite() && stepEv > 0f) {
-                    (effectiveAeEv / stepEv).roundToInt()
-                } else {
-                    Log.w(tag, "Invalid Camera2 AE compensation step=$stepEv; applying neutral compensation")
-                    0
-                }
-                builder.set(
-                    CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                    steps.coerceIn(evRange.lower, evRange.upper)
-                )
-            }
+            val index = if (evRange != null && evStep != null &&
+                CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION in chars.availableCaptureRequestKeys.orEmpty()
+            ) CameraExposurePolicy.compensationIndex(effectiveAeEv,evStep.toFloat(),evRange.lower,evRange.upper)
+            else null
+            // Logical EV is inherited by the physical request. Never offset it a second time.
+            if (index != null) builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,index)
 
             lastMeteringPlanSummary =
                 "mode=${resolvedMode.settingValue};source=$source;touchOverride=$touchOverrideApplied;" +
@@ -13059,7 +13019,8 @@ class BnCameraManager(private val context: Context) {
                     "logicalBounds=$logicalBounds;physicalBounds=$physicalBounds;crop=$cropRegion;" +
                     "logicalRequested=$lastRequestedLogicalAeRegionsSummary;" +
                     "physicalRequested=$lastRequestedPhysicalAeRegionsSummary;" +
-                    "userEv=$currentEvOffset;profileCaptureEv=$profileCaptureEv;effectiveAeEv=$effectiveAeEv;hiddenAutoEv=disabled"
+                    "userEv=$currentEvOffset;profileCaptureEv=$profileCaptureEv;effectiveAeEv=$effectiveAeEv;" +
+                    "aeStep=$evStep;aeRange=$evRange;aeIndex=$index;hiddenAutoEv=disabled"
             traceAfWriter(builder, "applyMeteringPolicy", "AE_REGIONS_STANDARD_METERING_WRITE")
             Log.d(tag, "Camera2 metering plan $lastMeteringPlanSummary")
         }
@@ -13796,7 +13757,8 @@ class BnCameraManager(private val context: Context) {
                     bnAutoControlKey == key && activePhysicalExposureOwner == PhysicalSensorExposureOwner.BN_AUTO) {
                     bnAutoEngine.retarget(key,intent,android.os.SystemClock.elapsedRealtimeNanos()-lastMeteredFrameNs,
                         bnAutoControlPacing.measuredFramePeriodNs(key) ?: streamMin,previous,limits,
-                        resolveDefaultRawFlickerConstraint(),activeProfileExposureTotalEv()) ?: previous
+                        resolveDefaultRawFlickerConstraint(),currentEvOffset,
+                        activeProfileExposurePreferences.captureEvBias) ?: previous
                 } else previous
                 bnAutoLimits = limits
                 bnAutoControlKey = key
@@ -16927,7 +16889,8 @@ class BnCameraManager(private val context: Context) {
         recipe: com.bncam.core.capture.CaptureRecipe,
         livePreferredFrameSource: String,
         focusCaptureContextAtShutter: FocusCaptureContext,
-        flashControlPlan: FlashCameraControlPlan?
+        flashControlPlan: FlashCameraControlPlan?,
+        onExactFrame: (FrameRingBuffer.LeasedCandidate) -> Unit
     ): DedicatedFlashCaptureResult? {
         val shutterTimestampNs: Long
         var shutterTimestampDomain = "UNSET"
@@ -17295,7 +17258,9 @@ class BnCameraManager(private val context: Context) {
             )
         }
         if (exactFlashFrameLease != null) {
-            try {
+            val exact = exactFlashFrameLease.pair
+            onExactFrame(FrameRingBuffer.LeasedCandidate(exact, exactFlashFrameLease, exact.frameVersion, exact.timestamp))
+            run {
                 val flashMetadata = exactFlashFrameLease.pair.metadata
                 if (flashMetadata != null) vendorDebugCaptureResult = flashMetadata
                 val firedState = flashMetadata?.get(CaptureResult.FLASH_STATE)
@@ -17310,8 +17275,6 @@ class BnCameraManager(private val context: Context) {
                 if (currentFlashMode == "On" && firedState != null && !flashFired) {
                     Log.w(tag, "Flash mode On requested, but exact still result reports FLASH_STATE=$firedState")
                 }
-            } finally {
-                exactFlashFrameLease.release()
             }
         }
 
@@ -17589,6 +17552,8 @@ class BnCameraManager(private val context: Context) {
             val rawSingle = effectiveCaptureStrategy == CaptureStrategy.SINGLE_FRAME_ZSL &&
                 !computationalHdrRouteEnabled && !dedicatedFlashStill &&
                 (frameOrigin == FrameOrigin.RAW10 || frameOrigin == FrameOrigin.RAW_SENSOR)
+            val normalRawMulti = effectiveCaptureStrategy == CaptureStrategy.MULTI_FRAME_ZSL &&
+                !computationalHdrRouteEnabled && !dedicatedFlashStill && frameOrigin != FrameOrigin.YUV
             val shutterDecision = bnAutoDecision?.takeIf { rawSingle && bnAutoEnabled() &&
                 (it.meteringRevision == metering.generation || _focusOwnership.value.aeLocked) }
             shutterDecisionSummary = shutterDecision?.summary()
@@ -17646,7 +17611,9 @@ class BnCameraManager(private val context: Context) {
                 }
             ) {
                 preleasedNormalMultiAnchor = preleasedProvisionalNearZslAnchor
-                    ?: ringBuffer.queryAndLeaseCandidates(
+                    ?: if (normalRawMulti) leaseFreshPreShutterAnchor(
+                        userShutterTimestampNs, pipelineGeneration, activeZslFormat
+                    ) else ringBuffer.queryAndLeaseCandidates(
                         userShutterTimestampNs = userShutterTimestampNs,
                         maxCount = 1,
                         shutterTimestampDomain = "ELAPSED_REALTIME",
@@ -17867,7 +17834,7 @@ class BnCameraManager(private val context: Context) {
                     pinnedAnchorReadinessReason.startsWith("READINESS_") ||
                     pinnedAnchorReadinessReason.startsWith("LEASABLE_WARM_BUFFER_NOT_READY") ||
                     pinnedAnchorReadinessReason.startsWith("WARM_BUFFER_STREAM_STALE"))
-            val pipelineReady = if (rawSingle) {
+            val pipelineReady = if (rawSingle || normalRawMulti) {
                 val reason = pipelineReadinessReason(
                     activeProfile.id, livePreferredFrameSource, activeLens.id,
                     warmBufferRequirement, requireWarmBuffer = false
@@ -17963,8 +17930,8 @@ class BnCameraManager(private val context: Context) {
                 }
             }
 
-            if (rawSingle && bnAutoLongTarget == null) {
-                check(pipelineGeneration == singleProducerGeneration) { "RAW single producer changed" }
+            if ((rawSingle || normalRawMulti) && bnAutoLongTarget == null) {
+                check(pipelineGeneration == singleProducerGeneration) { "RAW producer changed" }
                 val identityAtShutter = synchronized(pipelineLock) { activePipelineIdentity }
                     ?: throw IllegalStateException("RAW producer identity disappeared before shutter admission")
                 rawShutterTicket = RawShutterTicket(
@@ -17998,7 +17965,8 @@ class BnCameraManager(private val context: Context) {
                     rawShutterSoundPlayedAtAcceptance = true
                 }
 
-                if (preleasedSingleAnchor == null) {
+                val immediate = if (normalRawMulti) preleasedNormalMultiAnchor else preleasedSingleAnchor
+                if (immediate == null) {
                     val reservation = awaitSingleNearZslAnchor(
                         attemptId = attemptId,
                         userShutterTimestampNs = userShutterTimestampNs,
@@ -18008,7 +17976,7 @@ class BnCameraManager(private val context: Context) {
                         rawShutterTicket = rawShutterTicket
                     )
                     if (reservation == null) {
-                        finishReason = "raw_single_producer_delivery_timeout"
+                        finishReason = "raw_producer_delivery_timeout"
                         _captureContractError.value = "RAW capture frame was unavailable."
                         traceCaptureRuntime(
                             "RAW_SHUTTER_FAILURE attemptId=$attemptId reason=$finishReason " +
@@ -18019,7 +17987,8 @@ class BnCameraManager(private val context: Context) {
                         finishCaptureAttempt(attemptId, null, finishReason)
                         return@withContext null
                     }
-                    preleasedSingleAnchor = reservation.candidate
+                    if (normalRawMulti) preleasedNormalMultiAnchor = reservation.candidate
+                    else preleasedSingleAnchor = reservation.candidate
                     singleAnchorTemporalClass = reservation.temporalClass
                     singleAnchorEffectiveShutterTimestampNs = reservation.effectiveShutterTimestampNs
                     singleAnchorEffectiveShutterTimestampDomain = reservation.effectiveShutterTimestampDomain
@@ -18031,14 +18000,16 @@ class BnCameraManager(private val context: Context) {
                     )
                 } else {
                     singleAnchorTemporalClass = "GENUINE_PRE_SHUTTER_IMMEDIATE"
+                    val source = if (normalRawMulti) "RAW_MULTI_SOURCE=NEAR_ZSL_PRE_SHUTTER"
+                        else "RAW_SINGLE_SOURCE=NEAR_ZSL_PRE_SHUTTER"
                     traceCaptureRuntime(
-                        "RAW_SINGLE_SOURCE=NEAR_ZSL_PRE_SHUTTER generation=$singleProducerGeneration " +
-                            "format=${formatName(activeZslFormat)} imageTimestamp=${preleasedSingleAnchor?.timestampNs} " +
+                        "$source generation=$singleProducerGeneration " +
+                            "format=${formatName(activeZslFormat)} imageTimestamp=${immediate.timestampNs} " +
                             "artificialWarmBufferWaitMs=0"
                     )
                 }
 
-                preleasedSingleAnchor?.let { selected ->
+                (if (normalRawMulti) preleasedNormalMultiAnchor else preleasedSingleAnchor)?.let { selected ->
                     val frame = selected.frame
                     val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
                     val pairCompleteNs = frame.pairCompleteElapsedNs.takeIf { it > 0L }
@@ -18131,6 +18102,28 @@ class BnCameraManager(private val context: Context) {
                 }
             }
 
+            var rawDecision: com.bncam.core.runners.RawShutterDecision? = null
+            val admission = if (normalRawMulti) preleasedNormalMultiAnchor else preleasedSingleAnchor
+            if (admission != null && com.bncam.core.runners.RawShutterSelection.canCompare(
+                    warm = rawSingle || normalRawMulti,
+                    repeating = admission.frame.requestProvenance?.snapshot?.submissionType ==
+                        com.bncam.core.capture.CameraRequestSubmissionType.REPEATING,
+                    exact = manualExposureActive || dedicatedFlashStill || bnAutoLongTarget != null || computationalHdrRouteEnabled,
+                    degraded = !singleAnchorTemporalClass.startsWith("GENUINE_PRE_SHUTTER")
+                )) {
+                val (winner, decision) = com.bncam.core.runners.RawShutterSelection.choose(
+                    ringBuffer, admission, userShutterTimestampNs, recipe.executionSettings.selection,
+                    focusCaptureContextAtShutter, recipe.executionSettings.debug.shotLoggingEnabled,
+                    ::zslCaptureCandidateEvidence,
+                    motionContext = rawGyro.snapshot(admission.frame.rawGeometry?.sensor?.let {
+                        cameraCharacteristicsCache[it]?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
+                    })
+                )
+                if (normalRawMulti) preleasedNormalMultiAnchor = winner else preleasedSingleAnchor = winner
+                rawDecision = decision
+                check(winner.frame.generationId == pipelineGeneration && ringBuffer.stillCurrent(winner))
+            }
+
             // Explicit-touch autofocus is completed during the live tap transaction. Do not run a
             // second image-space/manual-lens autofocus solver at shutter time: capture must preserve
             // the focus state that the photographer already verified in the viewfinder.
@@ -18162,7 +18155,8 @@ class BnCameraManager(private val context: Context) {
                     recipe = recipe,
                     livePreferredFrameSource = livePreferredFrameSource,
                     focusCaptureContextAtShutter = focusCaptureContextAtShutter,
-                    flashControlPlan = flashControlPlan
+                    flashControlPlan = flashControlPlan,
+                    onExactFrame = { preleasedSingleAnchor = it }
                 )
                 if (flashCaptureResult == null) {
                     finishReason = "dedicated_flash_capture_failed_before_runner"
@@ -18202,7 +18196,7 @@ class BnCameraManager(private val context: Context) {
                     shutterTimestampNs = userShutterTimestampNs
                     shutterTimestampDomain = "ELAPSED_REALTIME"
                     currentSubmittedControlRequestEpochAtShutter =
-                        currentSubmittedControlRequestEpoch()
+                        preleasedNormalMultiAnchor?.frame?.controlRequestEpoch ?: currentSubmittedControlRequestEpoch()
                 }
                 traceCaptureRuntime(
                     "SHUTTER_TEMPORAL_AUTHORITY attemptId=$attemptId userShutterNs=$userShutterTimestampNs " +
@@ -18276,6 +18270,12 @@ class BnCameraManager(private val context: Context) {
                     ?: preleasedSingleAnchor?.lease?.pair?.sensorMetadataSnapshot
                     ?: preleasedNormalMultiAnchor?.lease?.pair?.sensorMetadataSnapshot
             }
+            selectedRawExposure = diagnosticsSensorMetadata?.let {
+                val time = it.exposureTimeNs
+                val iso = it.sensitivityIso
+                val product = if (time != null && iso != null) time.toDouble()*iso else null
+                "source=$singleAnchorTemporalClass;ns=$time;iso=$iso;product=$product"
+            }
             val unifiedRuntimeDiagnostics = buildUnifiedRuntimeDiagnosticsSnapshot(
                 capturePlan = capturePlan,
                 capabilities = capabilities,
@@ -18286,6 +18286,7 @@ class BnCameraManager(private val context: Context) {
 
             val singleRunnerExposurePolicySummary =
                 lastExposurePlanSummary +
+                    ";selectedRawExposure=$selectedRawExposure" +
                     ";nearZslPhysicalUserShutterTimestampNs=$userShutterTimestampNs" +
                     ";nearZslRunnerEligibilityTimestampNs=$singleRunnerEligibilityTimestampNs" +
                     ";nearZslAnchorTemporalClass=$singleAnchorTemporalClass" +
@@ -18348,7 +18349,10 @@ class BnCameraManager(private val context: Context) {
                                 stableAutoWhiteBalance = stableAutoWhiteBalanceAtShutter,
                                 focusCaptureContext = focusCaptureContextAtShutter,
                                 portraitCaptureContext = portraitCaptureContextAtShutter,
-                                reservedAnchor = preleasedSingleAnchor?.lease?.takeIf { rawSingle }
+                                reservedAnchor = preleasedSingleAnchor?.lease?.takeIf { rawSingle || dedicatedFlashStill },
+                                rawDecision = rawDecision,
+                                manualAuthority = manualExposureActive,
+                                physicalShutterNs = userShutterTimestampNs
                             )
                         }
 
@@ -18376,6 +18380,11 @@ class BnCameraManager(private val context: Context) {
                                 stableAutoWhiteBalance = stableAutoWhiteBalanceAtShutter,
                                 hdrBracket = hdrBracket,
                                 preleasedShutterAnchor = preleasedNormalMultiAnchor,
+                                firstValidRepeatingBoundaryNs = singleAnchorEffectiveShutterTimestampNs.takeIf {
+                                    normalRawMulti && singleAnchorTemporalClass == "FIRST_VALID_RAW_REPEATING_FRAME"
+                                },
+                                rawDecision = rawDecision,
+                                manualAuthority = manualExposureActive,
                                 captureStageListener = captureAttempts.listenerFor(attemptId),
                                 onRawProcessingFeedback = { feedback ->
                                     asyncRenderHealthOwner.get()?.let { owner ->
@@ -18394,6 +18403,7 @@ class BnCameraManager(private val context: Context) {
                             )
                             // MultiFrameRunner now owns/releases the pinned anchor on every return
                             // path, including async submission and explicit rejection.
+                            preleasedNormalMultiAnchor?.lease?.release()
                             preleasedNormalMultiAnchor = null
                             multiSubmission
                         }
@@ -18657,6 +18667,14 @@ class BnCameraManager(private val context: Context) {
             "measuredAeMode" to result?.get(CaptureResult.CONTROL_AE_MODE),
             "measuredAeState" to result?.get(CaptureResult.CONTROL_AE_STATE),
             "measuredAeRegions" to result?.get(CaptureResult.CONTROL_AE_REGIONS)?.map { it.toString() },
+            "exposureOwner" to activePhysicalExposureOwner.name,
+            "previewExposure" to previewExposure,
+            "selectedRawExposure" to selectedRawExposure,
+            "requestedAeCompensation" to result?.request?.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION),
+            "logicalAeCompensation" to result?.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
+            "physicalAeCompensation" to identity?.physicalCameraId?.let { id ->
+                (result as? TotalCaptureResult)?.let { physicalCaptureResultOrNull(it,id) }?.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
+            },
             "bnAutoDecision" to shutterDecisionSummary,
             "bnAutoLivePreview" to bnAutoDecision?.summary(),
             "bnAutoRealization" to bnAutoRealizationSummary,

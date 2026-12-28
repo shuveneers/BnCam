@@ -170,7 +170,9 @@ class CaptureReliabilitySourceContractTest {
 
         assertTrue(capture.contains("val pinnedAnchorCanOwnAdmission"))
         assertTrue(capture.contains("READY_PINNED_ANCHOR"))
-        assertTrue(capture.contains("MULTI_PINNED_ANCHOR_ADMISSION"))
+        assertTrue(capture.contains("PINNED_SHUTTER_ANCHOR_ADMISSION"))
+        assertTrue(capture.substringAfter("else if (pinnedAnchorCanOwnAdmission)").substringBefore("waitForPipelineReadyForCapture(")
+            .contains("pipelineCaptureGateWaitMs = 0L"))
         assertTrue(capture.contains("350L"))
     }
 

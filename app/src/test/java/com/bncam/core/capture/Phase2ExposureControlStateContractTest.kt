@@ -16,9 +16,10 @@ class Phase2ExposureControlStateContractTest {
     fun `live exposure statistics are histogram diagnostics and do not drive Camera2 AE`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val publish = manager.substringAfter("private fun publishLiveExposureStatistics")
-            .substringBefore("private data class PreviewNv21")
+            .substringBefore("private class PreviewNv21")
         val exposureStats = source("src/main/java/com/bncam/core/capture/ExposureStatistics.kt")
 
+        assertTrue(publish.contains("latestExposureStatistics = statistics"))
         assertTrue(publish.contains("Standard AE metering is fully Camera2-region driven"))
         assertFalse(publish.contains("CONTROL_AE_EXPOSURE_COMPENSATION"))
         assertFalse(publish.contains("CameraAutoExposurePolicy"))
@@ -31,8 +32,14 @@ class Phase2ExposureControlStateContractTest {
         val metering = manager.substringAfter("fun applyMeteringPolicy")
             .substringBefore("private fun Rect.clampedInside")
 
-        assertTrue(metering.contains("stepEv.isFinite() && stepEv > 0f"))
-        assertTrue(metering.contains("(currentEvOffset / stepEv).roundToInt()"))
+        // Check the two explicit offsets at the call site and the actual index
+        // behavior, including negative half steps which roundToInt alone gets wrong.
+        assertTrue(metering.contains("currentEvOffset + profileCaptureEv"))
+        assertTrue(metering.contains("CameraExposurePolicy.compensationIndex(effectiveAeEv"))
+        assertTrue(metering.contains("builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,index)"))
+        assertTrue(CameraExposurePolicy.compensationIndex(.25f,.5f,-3,3) == 1)
+        assertTrue(CameraExposurePolicy.compensationIndex(-.25f,.5f,-3,3) == -1)
+        assertTrue(CameraExposurePolicy.compensationIndex(1f,0f,-3,3) == null)
         assertTrue(metering.contains("hiddenAutoEv=disabled"))
         assertFalse(metering.contains("liveMeteringAutoEv"))
     }

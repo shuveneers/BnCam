@@ -20,7 +20,11 @@ class SpectraMilestone8HIRawFinalizeVulkanSourceContractTest {
         assertTrue(cmake.contains("VulkanSpectraRawFinalizeBackend.cpp"))
         assertTrue(cmake.contains("spectra_raw_finalize.comp"))
         assertTrue(cmake.contains("getSpectraRawFinalizeSpirv"))
-        assertTrue(shader.contains("float defectCorrectedAt"))
+        val normalize = File(app, "src/main/cpp/vulkan/shaders/raw_jpeg_normalize.comp").readText()
+        assertTrue(normalize.contains("correctSite("))
+        assertFalse(shader.contains("defectCorrectedAt("))
+        assertFalse(shader.contains("correctSite("))
+        assertTrue(shader.contains("sceneClamp(value * gain)"))
         assertTrue(shader.contains("void sampleGreen()"))
         assertTrue(shader.contains("void sampleAutoScene()"))
         assertTrue(shader.contains("float lensGainAt"))
@@ -34,21 +38,15 @@ class SpectraMilestone8HIRawFinalizeVulkanSourceContractTest {
     }
 
     @Test
-    fun `runtime keeps pass3 raw finalize and demosaic opaque resident generations`() {
-        val app = appDir()
-        val runtime = File(app, "src/main/cpp/vulkan/VulkanRuntime.cpp").readText()
-        val header = File(app, "src/main/cpp/vulkan/VulkanRuntime.h").readText()
-
-        assertTrue(header.contains("executeSpectraRawFinalizeFromPass3"))
-        assertTrue(header.contains("executeSpectraResidentDemosaicFromRawFinalize"))
-        val finalizeBlock = runtime.substringAfter("VulkanRuntime::executeSpectraRawFinalizeFromPass3")
-            .substringBefore("VulkanRuntime::executeSpectraResidentDemosaicFromRawFinalize")
-        assertTrue(finalizeBlock.contains("spectraResidentChromaBackend_.resolveResidentOutput"))
-        assertTrue(finalizeBlock.contains("spectraRawFinalizeBackend_.executeFromResident"))
-        val demosaicBlock = runtime.substringAfter("VulkanRuntime::executeSpectraResidentDemosaicFromRawFinalize")
-            .substringBefore("VulkanRuntime::executeSpectraResidentDemosaic")
-        assertTrue(demosaicBlock.contains("spectraRawFinalizeBackend_.resolveResidentOutput"))
-        assertTrue(demosaicBlock.contains("spectraResidentDemosaicBackend_.executeFromResidentMosaic"))
+    fun finalizerConsumesOpaqueNormalizationGeneration() {
+        val runtime = File(appDir(), "src/main/cpp/vulkan/VulkanRuntime.cpp").readText()
+        val start = runtime.indexOf("VulkanRuntime::executeSpectraRawFinalizeFromRawNormalize(")
+        assertTrue(start >= 0)
+        val finalize = runtime.substring(start).substringAfter("VulkanRuntime::").substringBefore("VulkanRuntime::")
+        assertTrue(finalize.contains("rawJpegNormalizeBackend_.resolveResidentOutput"))
+        assertTrue(finalize.contains("spectraRawFinalizeBackend_.executeFromResident"))
+        assertFalse(finalize.contains("vkMapMemory"))
+        assertTrue(runtime.contains("VulkanRuntime::executeSpectraResidentDemosaicFromRawFinalize("))
     }
 
     @Test
@@ -64,7 +62,7 @@ class SpectraMilestone8HIRawFinalizeVulkanSourceContractTest {
         assertTrue(block.contains("runCpuRawFinalize();"))
         assertTrue(block.indexOf("executeSpectraRawFinalize") < block.lastIndexOf("runCpuRawFinalize();"))
         assertTrue(core.contains("executeSpectraResidentDemosaicFromRawFinalize"))
-        assertTrue(core.contains("M8H_I_GPU_PRIMARY_TEMPORAL_PASS1_PASS2_PASS3_COMPACT_PLANNER_RAW_FINALIZE_DEMOSAIC_AWB_CCM_POST_DEMOSAIC"))
+        assertTrue(core.contains("executeSpectraRawFinalizeFromRawNormalize"))
         assertTrue(core.contains("rawFinalizeAutoSceneMetricsReady="))
     }
 

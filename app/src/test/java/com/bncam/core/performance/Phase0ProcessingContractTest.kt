@@ -18,7 +18,7 @@ class Phase0ProcessingContractTest {
             appDir,
             "src/main/java/com/bncam/core/runners/MultiFrameRunner.kt"
         ).readText()
-        val renderCalls = Regex("""ImageUtils\.renderJpegFromMasterFrameSafe\(""")
+        val renderCalls = Regex("""ImageUtils\.renderJpegFromMasterFrameWithUltraHdrSafe\(""")
             .findAll(source)
             .count()
 
@@ -27,9 +27,9 @@ class Phase0ProcessingContractTest {
         assertTrue(source.contains("val jpegBytesToUse = finalJpegBytesForPublication"))
 
         val publicationSection = source.substringAfter(
-            "CaptureProcessingQueue.submit(context, reservation)"
+            "val finalJpegBytesForPublication = finalJpegBytes"
         )
-        assertFalse(publicationSection.contains("ImageUtils.renderJpegFromMasterFrameSafe("))
+        assertFalse(publicationSection.contains("ImageUtils.renderJpegFromMasterFrameWithUltraHdrSafe("))
     }
 
     @Test
@@ -63,7 +63,7 @@ class Phase0ProcessingContractTest {
             appDir,
             "src/main/java/com/bncam/core/engine/ImageUtils.kt"
         ).readText()
-        assertTrue(imageUtils.contains("BuildConfig.DEBUG && rawJpegDebugDumpsEnabled"))
+        assertTrue(imageUtils.contains("BuildConfig.DEBUG && (rawJpegDebugDumpsEnabled || physicalLumaAbDirectory != null)"))
         assertFalse(imageUtils.contains("if (BuildConfig.DEBUG) RawMasterIntegrity.fingerprint"))
     }
 

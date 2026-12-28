@@ -41,6 +41,7 @@ static bncam::photo::Plan readPhotoPlan(JNIEnv* env,jfloatArray values){
 #include "ProfileEdgeZipperTransport.h"
 #include "ProfileColorManagement.h"
 #include "IspCore.h"
+#include "RawSignedStats.h"
 #include "RawCfaLevelMapping.h"
 #include "RawDigitalZoomCrop.h"
 #include "ultrahdr/UltraHdrJpegPackager.h"
@@ -73,10 +74,11 @@ std::string nativeFmtMs(float value) {
     return oss.str();
 }
 
-std::mutex gDngStatsMutex;
-std::string gLastDngMergeStats = "not recorded";
+// Both RAW builders retrieve the result synchronously on the JNI caller
+// thread. A concurrent capture must never replace this product's noise grid.
+thread_local std::string gLastDngMergeStats = "not recorded";
 std::mutex gMasterIspStatsMutex;
-std::string gLastMasterIspStats = "not recorded";
+thread_local std::string gLastMasterIspStats = "not recorded";
 std::mutex gYuvStatsMutex;
 std::string gLastYuvStats = "not recorded";
 thread_local UltraHdrGainmapArtifact gThreadLocalYuvUltraHdrArtifact{};
@@ -343,7 +345,7 @@ bool copyYuv420PlanesToNv21(
 
     if (nv21Interleaved) {
         if (vPlane.rowStride == width) {
-            // DE HEILIGE GRAAL: Eén gigantische memcpy voor alle chroma tegelijk! (0.5 ms)
+            // DE HEILIGE GRAAL: EÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â©n gigantische memcpy voor alle chroma tegelijk! (0.5 ms)
             std::memcpy(outNv21.data() + uvOffset, srcV, static_cast<size_t>(width) * chromaHeight);
         } else {
             for (uint32_t row = 0; row < chromaHeight; ++row) {
@@ -1943,6 +1945,47 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
 }
 
 
+#include "RawCandidateQuality.h"
+
+// Borrow the Image plane only for this call. Its position and limit were
+// frozen by the owning lease. No second hardware-buffer lock or RAW copy.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_bncam_core_engine_ImageUtils_measureRawCandidateNative(
+        JNIEnv* env, jobject, jobject plane, jintArray layout, jfloatArray calibration) {
+    using namespace bncam::candidate;
+    if (!plane || !layout || !calibration || env->GetArrayLength(layout)!=LayoutSize ||
+        env->GetArrayLength(calibration)!=CalibrationSize) return nullptr;
+    auto* bytes=static_cast<const unsigned char*>(env->GetDirectBufferAddress(plane));
+    const jlong length=env->GetDirectBufferCapacity(plane);
+    jint l[LayoutSize]; jfloat c[CalibrationSize], data[Size];
+    env->GetIntArrayRegion(layout,0,LayoutSize,l);
+    env->GetFloatArrayRegion(calibration,0,CalibrationSize,c);
+    if(env->ExceptionCheck() || !analyze(bytes,length,l,c,data)) return nullptr;
+    auto result=env->NewFloatArray(Size);
+    if(result)env->SetFloatArrayRegion(result,0,Size,data);
+    return result;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_bncam_core_engine_ImageUtils_compareRawCandidatesNative(
+        JNIEnv* env, jobject, jfloatArray first, jfloatArray second) {
+    using namespace bncam::candidate;
+    if(!first || !second || env->GetArrayLength(first)!=Size || env->GetArrayLength(second)!=Size) return nullptr;
+    auto* a=env->GetFloatArrayElements(first,nullptr);
+    if(!a)return nullptr;
+    auto* b=env->GetFloatArrayElements(second,nullptr);
+    jfloat values[8]={};
+    if(b) {
+        motion(a,b,values);
+        env->ReleaseFloatArrayElements(second,b,JNI_ABORT);
+    }
+    env->ReleaseFloatArrayElements(first,a,JNI_ABORT);
+    if(!b)return nullptr;
+    auto result=env->NewFloatArray(8);
+    if(result)env->SetFloatArrayRegion(result,0,8,values);
+    return result;
+}
+
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_bncam_core_engine_ImageUtils_analyzeFrameCandidateNative(
@@ -1994,6 +2037,8 @@ Java_com_bncam_core_engine_ImageUtils_analyzeFrameCandidateNative(
         pixelStride = static_cast<uint32_t>(planes.planes[0].pixelStride);
         locked = true;
     } else {
+        // A successful lock with no usable plane still owns a lock.
+        if (lockStatus == 0) AHardwareBuffer_unlock(buffer, nullptr);
         void *base = nullptr;
         lockStatus = AHardwareBuffer_lock(
                 buffer,
@@ -2018,6 +2063,7 @@ Java_com_bncam_core_engine_ImageUtils_analyzeFrameCandidateNative(
     }
 
     if (!locked || data == nullptr || rowStride == 0) {
+        if (lockStatus == 0) AHardwareBuffer_unlock(buffer, nullptr);
         AHardwareBuffer_release(buffer);
         return finish();
     }
@@ -2809,10 +2855,17 @@ Java_com_bncam_core_engine_ImageUtils_mergeNativeRaw10DirectRaw16(
         jdoubleArray physicalNoiseSoArray,
         jboolean fuseSupportFrames,
         jfloatArray exposureScaleToAnchorArray,
-        jboolean computationalHdr
+        jboolean computationalHdr,
+        jobjectArray snapshot
 ) {
+    gLastDngMergeStats.clear();
     std::vector<AHardwareBuffer*> hwBuffers = extractHardwareBuffers(env, buffersArray);
-    if (hwBuffers.empty()) return nullptr;
+    // A compacted array can silently promote the observer if the last (anchor)
+    // handle failed to import, or shift HDR exposure indices. Reject it as a unit.
+    if (hwBuffers.empty() || hwBuffers.size() != static_cast<size_t>(env->GetArrayLength(buffersArray))) {
+        releaseHardwareBuffers(hwBuffers);
+        return nullptr;
+    }
     const std::vector<int32_t> blackLevels = extractBlackLevelVector(env, blackLevelArray);
     const std::vector<int32_t> developedBlackLevels = extractBlackLevelVector(env, developedBlackLevelArray);
     if (sourceCropArray == nullptr || env->GetArrayLength(sourceCropArray) < 4) {
@@ -2853,9 +2906,17 @@ Java_com_bncam_core_engine_ImageUtils_mergeNativeRaw10DirectRaw16(
             &stats
     );
 
-    {
-        std::lock_guard<std::mutex> lock(gDngStatsMutex);
-        gLastDngMergeStats = formatDngMergeStats(stats);
+    gLastDngMergeStats = formatDngMergeStats(stats);
+    if(snapshot && result && !env->ExceptionCheck()){
+        const auto count=env->GetArrayLength(snapshot);
+        auto put=[&](int i,const std::string& value){
+            jstring s=env->NewStringUTF(value.c_str());
+            if(s){env->SetObjectArrayElement(snapshot,i,s);env->DeleteLocalRef(s);}
+        };
+        if(count>0)put(0,gLastDngMergeStats);
+        if(count>1&&!env->ExceptionCheck())put(1,stats.fusionGrid.spatial(true));
+        // Diagnostic allocation failure must not discard an already-owned image.
+        if(env->ExceptionCheck())env->ExceptionClear();
     }
 
     releaseHardwareBuffers(hwBuffers);
@@ -2881,10 +2942,17 @@ Java_com_bncam_core_engine_ImageUtils_mergeNativeRawSensorDirectRaw16(
         jdoubleArray physicalNoiseSoArray,
         jboolean fuseSupportFrames,
         jfloatArray exposureScaleToAnchorArray,
-        jboolean computationalHdr
+        jboolean computationalHdr,
+        jobjectArray snapshot
 ) {
+    gLastDngMergeStats.clear();
     std::vector<AHardwareBuffer*> hwBuffers = extractHardwareBuffers(env, buffersArray);
-    if (hwBuffers.empty()) return nullptr;
+    // A compacted array can silently promote the observer if the last (anchor)
+    // handle failed to import, or shift HDR exposure indices. Reject it as a unit.
+    if (hwBuffers.empty() || hwBuffers.size() != static_cast<size_t>(env->GetArrayLength(buffersArray))) {
+        releaseHardwareBuffers(hwBuffers);
+        return nullptr;
+    }
     const std::vector<int32_t> blackLevels = extractBlackLevelVector(env, blackLevelArray);
     const std::vector<int32_t> developedBlackLevels = extractBlackLevelVector(env, developedBlackLevelArray);
     if (sourceCropArray == nullptr || env->GetArrayLength(sourceCropArray) < 4) {
@@ -2925,9 +2993,17 @@ Java_com_bncam_core_engine_ImageUtils_mergeNativeRawSensorDirectRaw16(
             &stats
     );
 
-    {
-        std::lock_guard<std::mutex> lock(gDngStatsMutex);
-        gLastDngMergeStats = formatDngMergeStats(stats);
+    gLastDngMergeStats = formatDngMergeStats(stats);
+    if(snapshot && result && !env->ExceptionCheck()){
+        const auto count=env->GetArrayLength(snapshot);
+        auto put=[&](int i,const std::string& value){
+            jstring s=env->NewStringUTF(value.c_str());
+            if(s){env->SetObjectArrayElement(snapshot,i,s);env->DeleteLocalRef(s);}
+        };
+        if(count>0)put(0,gLastDngMergeStats);
+        if(count>1&&!env->ExceptionCheck())put(1,stats.fusionGrid.spatial(true));
+        // Diagnostic allocation failure must not discard an already-owned image.
+        if(env->ExceptionCheck())env->ExceptionClear();
     }
 
     releaseHardwareBuffers(hwBuffers);
@@ -2969,7 +3045,6 @@ Java_com_bncam_core_engine_ImageUtils_getLastYuvStatsNative(JNIEnv *env, jobject
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_bncam_core_engine_ImageUtils_getLastDngMergeStatsNative(JNIEnv *env, jobject /* thiz */) {
-    std::lock_guard<std::mutex> lock(gDngStatsMutex);
     return env->NewStringUTF(gLastDngMergeStats.c_str());
 }
 
@@ -3178,6 +3253,8 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jfloat rawSensorReadMs,
         jfloat rawSensorToMasterRaw16Ms,
         jfloatArray blackLevelArray,
+        jlong publicationTimestampNs,
+        jintArray publicationLevels,
         jint whiteLevel,
         jint sourceRowStrideBytes,
         jint sourcePixelStrideBytes,
@@ -3479,12 +3556,16 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             resolveSpectraProcessingMode(spectraRequested, meta.calibration);
     meta.calibration.spectraMode = meta.calibration.spectraProcessingMode;
     meta.calibration.signalModelConfidence = physicalNoiseReady ? 1.0f : 0.0f;
-    if(fusionGrid && env->GetArrayLength(fusionGrid)==192) {
-        meta.calibration.fusionGrid.resize(192);
-        env->GetFloatArrayRegion(fusionGrid,0,192,meta.calibration.fusionGrid.data());
+    const int gridSize=fusionGrid?env->GetArrayLength(fusionGrid):0;
+    if(gridSize==192||gridSize==768) {
+        auto& grid=meta.calibration.fusionGrid;
+        grid.resize(gridSize);
+        env->GetFloatArrayRegion(fusionGrid,0,gridSize,grid.data());
+        if(!std::all_of(grid.begin(),grid.end(),[](float v){return std::isfinite(v)&&v>=0;}))
+            grid.clear();
     }
     meta.calibration.physicalFusionVarianceScale = std::isfinite(physicalFusionVarianceScale) &&
-        physicalFusionVarianceScale > 0.f && physicalFusionVarianceScale <= 1.f ? physicalFusionVarianceScale : 1.f;
+        physicalFusionVarianceScale >= 0.f ? physicalFusionVarianceScale : 1.f;
     meta.calibration.postRawSensitivityBoost =
             std::clamp(static_cast<int>(spectraPostRawSensitivityBoost), 1, 1600);
     if (spectraRequested && !physicalNoiseReady) {
@@ -3522,24 +3603,18 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
                     canonicalBlackLevels[static_cast<size_t>(i)];
         }
         meta.calibration.hasBlackLevel = true;
-        for (int i = 0; i < 4; ++i) {
-            const float payloadBlack = mosaicBlackLevels[static_cast<size_t>(i)];
-            rawDomainInfo.payloadBlackLevels[static_cast<size_t>(i)] = payloadBlack;
-            rawDomainInfo.effectiveBlackLevelPatternInMasterUnits[static_cast<size_t>(i)] = payloadBlack;
-            if (isRaw10 == JNI_TRUE && rawDomainInfo.payloadWhiteLevel > 0) {
-                rawDomainInfo.nativeBlackLevels[static_cast<size_t>(i)] = std::clamp(
-                        payloadBlack * static_cast<float>(rawDomainInfo.nativeWhiteLevel) /
-                                static_cast<float>(rawDomainInfo.payloadWhiteLevel),
-                        0.0f,
-                        static_cast<float>(std::max(1, rawDomainInfo.nativeWhiteLevel) - 1)
-                );
-            } else {
-                rawDomainInfo.nativeBlackLevels[static_cast<size_t>(i)] = std::clamp(
-                        payloadBlack,
-                        0.0f,
-                        static_cast<float>(std::max(1, rawDomainInfo.nativeWhiteLevel) - 1)
-                );
+        rawDomainInfo.effectiveBlackLevelPatternInMasterUnits = mosaicBlackLevels;
+        // Do not infer native levels from manual/developed levels. The
+        // physical patterns already use positional order at sensor origin.
+        if (publicationLevels && env->GetArrayLength(publicationLevels) == 10) {
+            jint levels[10];
+            env->GetIntArrayRegion(publicationLevels, 0, 10, levels);
+            for (int i=0;i<4;i++) {
+                rawDomainInfo.nativeBlackLevels[i] = levels[i];
+                rawDomainInfo.payloadBlackLevels[i] = levels[4+i];
             }
+            rawDomainInfo.nativeWhiteLevel = levels[8];
+            rawDomainInfo.payloadWhiteLevel = levels[9];
         }
     }
 
@@ -3597,11 +3672,15 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
     std::string failureReason = "none";
     std::string masterIspDebug;
     bool rawResidentEntryUsed = false;
+    bool residentJpegVariant = false;
     bool rawResidentCpuFallbackUsed = false;
     std::string rawResidentCpuFallbackReason = "none";
     std::uint64_t rawProducerResidentGeneration = 0u;
     std::uint64_t rawNormalizeResidentGeneration = 0u;
     std::string rawNormalizeBackend = "NOT_ATTEMPTED";
+    std::string signedEvidence;
+    std::uint64_t protectedSites=0;
+    std::uint32_t originalAtWhite=0, mappedAtWhite=0;
     std::uint64_t rawKnownDefectMapPointCount = 0u;
     std::uint64_t rawKnownDefectCorrectedPixelCount = 0u;
     std::uint64_t rawResidualDefectCorrectedPixelCount = 0u;
@@ -3805,13 +3884,42 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
                 rawDomainInfo.cfaOffsetX,
                 rawDomainInfo.cfaOffsetY
         );
-        // Baseline reset intentionally has no intermediate dump stages.
+        // Exact diagnostics are independent of the legacy intermediate image writers.
+#ifndef NDEBUG
+        if(meta.rawJpegDebugDumpsEnabled){
+            meta.exactMasterDirectory=meta.rawJpegDebugDumpDirectory;
+            meta.exactCropX=jpegCropLeftInResidentRaw;
+            meta.exactCropY=jpegCropTopInResidentRaw;
+        }
+#endif
         rawDomainInfo.debugDumpsEnabled = false;
         rawDomainInfo.debugDumpDirectory.clear();
         meta.rawJpegDebugDumpsEnabled = false;
         meta.rawJpegDebugDumpDirectory.clear();
 
         stageStart = NativeClock::now();
+        auto& known = rawDomainInfo.knownDefects;
+        for (std::size_t i = 0; i + 1 < knownHotPixelMasterXy.size(); i += 2) {
+            const int x = knownHotPixelMasterXy[i] - jpegCropLeftInResidentRaw;
+            const int y = knownHotPixelMasterXy[i+1] - jpegCropTopInResidentRaw;
+            if (x >= 0 && y >= 0 && x < rawDomainInfo.width && y < rawDomainInfo.height)
+                known.push_back(static_cast<uint32_t>(y)*rawDomainInfo.width+x);
+        }
+        std::sort(known.begin(),known.end());
+        known.erase(std::unique(known.begin(),known.end()),known.end());
+        bool physicalNoise = meta.calibration.physicalNoiseModelAvailable();
+        for (int ch=0; physicalNoise && ch<4; ++ch) {
+            float s=meta.calibration.effectiveS[ch], o=meta.calibration.effectiveO[ch];
+            physicalNoise=std::isfinite(s) && std::isfinite(o) && s>=0 && o>=0;
+            rawDomainInfo.defectShot[ch]=s;
+            rawDomainInfo.defectRead[ch]=o;
+        }
+        if (!physicalNoise) {
+            rawDomainInfo.defectShot.fill(0);
+            rawDomainInfo.defectRead.fill(0);
+        }
+        signedEvidence = rawSignedStats(bayer16Isp.ptr<uint16_t>(0),rawDomainInfo,
+                jpegCropLeftInResidentRaw,jpegCropTopInResidentRaw);
         if (rawProducerResidentGeneration != 0u) {
             bncam::vulkan::RawJpegNormalizeRequest normalizeRequest{};
             normalizeRequest.inputWidth = static_cast<std::uint32_t>(width);
@@ -3823,29 +3931,17 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             normalizeRequest.cfaOffsetX = static_cast<std::uint32_t>(std::max(0, rawDomainInfo.cfaOffsetX));
             normalizeRequest.cfaOffsetY = static_cast<std::uint32_t>(std::max(0, rawDomainInfo.cfaOffsetY));
             normalizeRequest.whiteLevel = rawDomainInfo.effectiveWhiteLevelInMasterUnits;
+            normalizeRequest.payloadWhite = rawDomainInfo.payloadWhiteLevel;
             normalizeRequest.blackLevels = rawDomainInfo.effectiveBlackLevelPatternInMasterUnits;
-            normalizeRequest.sensorCfaPattern = static_cast<std::uint32_t>(
-                    std::clamp(rawDomainInfo.sensorCfaPattern, 0, 3));
-            normalizeRequest.noiseModelValid = meta.calibration.physicalNoiseModelAvailable();
-            for (int ch = 0; ch < 4; ++ch) {
-                normalizeRequest.effectiveS[static_cast<std::size_t>(ch)] =
-                        static_cast<float>(std::max(0.0, meta.calibration.effectiveS[ch]));
-                normalizeRequest.effectiveO[static_cast<std::size_t>(ch)] =
-                        static_cast<float>(std::max(0.0, meta.calibration.effectiveO[ch]));
-            }
-
-            // Master coordinates from Kotlin must follow any additional visible JPEG crop.
+            normalizeRequest.sensorCfaPattern = static_cast<std::uint32_t>(rawDomainInfo.sensorCfaPattern);
+            normalizeRequest.noiseModelValid = physicalNoise;
+            normalizeRequest.effectiveS = rawDomainInfo.defectShot;
+            normalizeRequest.effectiveO = rawDomainInfo.defectRead;
             std::vector<std::int32_t> normalizedHotPixelXy;
-            normalizedHotPixelXy.reserve(knownHotPixelMasterXy.size());
-            for (std::size_t i = 0; i + 1u < knownHotPixelMasterXy.size(); i += 2u) {
-                const int x = static_cast<int>(knownHotPixelMasterXy[i]) - jpegCropLeftInResidentRaw;
-                const int y = static_cast<int>(knownHotPixelMasterXy[i + 1u]) - jpegCropTopInResidentRaw;
-                if (x >= 0 && y >= 0 &&
-                    x < static_cast<int>(normalizeRequest.width) &&
-                    y < static_cast<int>(normalizeRequest.height)) {
-                    normalizedHotPixelXy.push_back(static_cast<std::int32_t>(x));
-                    normalizedHotPixelXy.push_back(static_cast<std::int32_t>(y));
-                }
+            normalizedHotPixelXy.reserve(2*known.size());
+            for (auto id : known) {
+                normalizedHotPixelXy.push_back(id % rawDomainInfo.width);
+                normalizedHotPixelXy.push_back(id / rawDomainInfo.width);
             }
             normalizeRequest.knownDefectCoordinates =
                     normalizedHotPixelXy.empty() ? nullptr : normalizedHotPixelXy.data();
@@ -3858,6 +3954,9 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
                     .executeRawJpegNormalizeFromResidentRaw(
                             normalizeRequest, rawProducerResidentGeneration);
             rawNormalizeBackend = normalized.backend;
+            protectedSites = normalized.protectedSites;
+            originalAtWhite = normalized.originalAtWhite;
+            mappedAtWhite = normalized.mappedSaturated;
             rawKnownDefectMapPointCount = normalized.knownDefectMapPointCount;
             rawKnownDefectCorrectedPixelCount = normalized.knownDefectCorrectedPixelCount;
             rawResidualDefectCorrectedPixelCount = normalized.residualDefectCorrectedPixelCount;
@@ -3878,6 +3977,8 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
                     rawResidentCpuFallbackReason = "COMPACT_RAW16_SAMPLE_VIEW_INVALID";
                 } else {
                     ResidentRawRenderInput residentRender{};
+                    residentJpegVariant=!normalized.jpegFusionGrid.empty();
+                    residentRender.jpegFusionGrid=normalized.jpegFusionGrid;
                     residentRender.sampleView = std::move(sampleView);
                     residentRender.rawNormalizeGeneration = rawNormalizeResidentGeneration;
                     LinearFloatRaw residentDescriptor{};
@@ -3907,6 +4008,14 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             stageStart = NativeClock::now();
             LinearFloatRaw workingRaw = normalizeRawForJpeg(
                     bayer16Isp.ptr<uint16_t>(0), rawDomainInfo);
+            protectedSites = workingRaw.diagnostics.protectedSites;
+            originalAtWhite = workingRaw.diagnostics.originalAtWhite;
+            mappedAtWhite = workingRaw.diagnostics.mappedAtWhite;
+            rawKnownDefectMapPointCount = known.size();
+            rawKnownDefectCorrectedPixelCount = workingRaw.diagnostics.knownCorrected;
+            rawKnownDefectBorderSkipCount = workingRaw.diagnostics.skippedKnown;
+            rawResidualDefectCorrectedPixelCount = workingRaw.diagnostics.inferredHot;
+            rawNoiseAdaptiveDefectDetectionEnabled = physicalNoise;
             rawPreprocessOuterMs = nativeElapsedMs(stageStart);
             stageStart = NativeClock::now();
             jpegData = IspCore::renderRawBaselineJpeg(
@@ -4057,7 +4166,19 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         setMasterStats(compactFailure.str());
     } else {
         std::ostringstream ownershipStats;
-        ownershipStats << masterIspDebug
+        const auto corrected = rawKnownDefectCorrectedPixelCount+rawResidualDefectCorrectedPixelCount;
+        ownershipStats << masterIspDebug << signedEvidence
+                       << ";rawPublicationTimestampNs=" << publicationTimestampNs
+                       << ";rawNormalizationWithDefectsElapsedMs=" << nativeFmtMs(rawPreprocessOuterMs)
+                       << ";rawDefectCorrectionDomain=signed_immutable_neighbours"
+                       << ";rawDefectFirstPassCount=" << corrected
+                       << ";rawDefectSecondPassCount=0;rawDefectOverlapCount=0"
+                       << ";rawDefectCorrectedUniqueCount=" << corrected
+                       << ";rawStatisticalHotPixelCount=" << rawResidualDefectCorrectedPixelCount
+                       << ";rawStatisticalColdPixelCount=0;rawDefectPreservedDetailCount=" << protectedSites
+                       << ";rawOriginalAtPayloadWhite=" << originalAtWhite
+                       << ";rawMappedCorrectedAtPayloadWhite=" << mappedAtWhite
+                       << ";rawAdditionalGpuMemoryBytes=0;rawAdditionalReadbackBytes=0"
                        << ";metadataResolveOuterMs=" << nativeFmtMs(metadataResolveMs)
                        << ";rawPreprocessOuterMs=" << nativeFmtMs(rawPreprocessOuterMs)
                        << ";rawJpegRenderCallOuterMs=" << nativeFmtMs(rawJpegRenderCallOuterMs)
@@ -4068,6 +4189,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
                        << ";raw16PreIspCloneEliminated=true"
                        << ";raw16DirectBufferAccessMs=" << nativeFmtMs(jniArrayLockMs)
                        << ";raw16DirectBufferCapacity=" << len
+                       << ";rawJpegInputVariant=" << (rawResidentEntryUsed && residentJpegVariant ? "RESIDENT_JPEG_DISAGREEMENT_GATE" : "CANONICAL_MASTER")
                        << ";rawResidentEntryUsed=" << (rawResidentEntryUsed ? "true" : "false")
                        << ";rawProducerResidentGeneration=" << rawProducerResidentGeneration
                        << ";rawNormalizeResidentGeneration=" << rawNormalizeResidentGeneration

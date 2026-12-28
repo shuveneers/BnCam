@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "RawStatistics.h"
 
 // SPECTRA 2 Milestone 8H-I
 // Resident JPEG-only Bayer finalization. The expensive full-frame correction path remains on
@@ -128,73 +130,6 @@ float sourceAt(int x, int y) {
     return sourceMosaic[linearIndex(x, y)];
 }
 
-void sort8(inout float v[8]) {
-    for (int i = 1; i < 8; ++i) {
-        float key = v[i];
-        int j = i - 1;
-        while (j >= 0 && v[j] > key) {
-            v[j + 1] = v[j];
-            --j;
-        }
-        v[j + 1] = key;
-    }
-}
-
-float defectCorrectedAt(int x, int y, float center, out bool corrected) {
-    corrected = false;
-    if (x < 2 || y < 2 || x >= int(pc.frameWidth) - 2 || y >= int(pc.frameHeight) - 2) {
-        return center;
-    }
-    float n0 = sourceAt(x - 2, y);
-    float n1 = sourceAt(x + 2, y);
-    float n2 = sourceAt(x, y - 2);
-    float n3 = sourceAt(x, y + 2);
-    float neighbourMin = min(min(n0, n1), min(n2, n3));
-    float neighbourMax = max(max(n0, n1), max(n2, n3));
-    int noiseChannel = noiseChannel4(pc.effectiveCfaPattern, x, y);
-    float localSignal = 0.5 * (neighbourMin + neighbourMax);
-    float noiseFloor = 5.0 * predictedNoiseSigma(localSignal, noiseChannel);
-    float preThreshold = max(max(pc.baseDefectThreshold,
-                                 3.0 * max(0.006, neighbourMax - neighbourMin)),
-                             noiseFloor);
-
-    // P0 defect policy: hot-pixel admission is based on positive same-CFA outlier
-    // significance, not on an absolute scene brightness. The former center > 0.20
-    // gate made physically impossible single-pixel excursions survive in dark RAW.
-    // Real spatial structure remains protected by the four-site range term here
-    // and the robust eight-site median/spread confirmation below.
-    bool preHot = center > neighbourMax + preThreshold;
-    bool preCold = center < 0.04 && neighbourMin > 0.10 && neighbourMin - center > preThreshold;
-    if (!preHot && !preCold) return center;
-
-    float neighbours[8];
-    neighbours[0] = n0; neighbours[1] = n1; neighbours[2] = n2; neighbours[3] = n3;
-    neighbours[4] = sourceAt(x - 2, y - 2);
-    neighbours[5] = sourceAt(x + 2, y - 2);
-    neighbours[6] = sourceAt(x - 2, y + 2);
-    neighbours[7] = sourceAt(x + 2, y + 2);
-    sort8(neighbours);
-    float median = 0.5 * (neighbours[3] + neighbours[4]);
-    float spread = max(0.006, neighbours[6] - neighbours[1]);
-    float finalNoiseFloor = 6.0 * predictedNoiseSigma(median, noiseChannel);
-    float threshold = max(max(pc.baseDefectThreshold, spread * 4.0), finalNoiseFloor);
-
-    // A hot sample must still clear the robust local median by the larger of:
-    // the format safety floor, 4x robust same-CFA spread, or 6 sigma from S/O.
-    // Multiple elevated same-CFA neighbours widen `spread`, preserving supported
-    // point/edge structure instead of treating every bright local maximum as a defect.
-    bool hot = center > median + threshold;
-    bool cold = center < 0.04 && median > 0.10 && median - center > threshold;
-    if (hot || cold) {
-        corrected = true;
-        return median;
-    }
-    return center;
-}
-
-// RAW zero-denoise baseline: physical S/O remains available for diagnostics,
-// exposure confidence and covariance propagation, but it has no Bayer-pixel smoothing authority.
-
 float safeLensGain(float value) {
     // Camera2 MINIMUM_GAIN_FACTOR = 1; preserve every valid metadata gain.
     return finite1(value) && value >= 1.0 ? value : 1.0;
@@ -233,11 +168,11 @@ void sampleGreen() {
     float v1 = 0.0, v2 = 0.0;
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
-            int ch = cfaChannel4(pc.effectiveCfaPattern, x + dx, y + dy);
+            int ch = cfaChannel4(pc.sensorCfaPattern, x + dx + pc.cfaOffsetX, y + dy + pc.cfaOffsetY);
             float value = sourceAt(x + dx, y + dy);
             if (!finite1(value)) continue;
-            if (ch == 1) { g1 = sceneClamp(value * greenCalibrationScale(1)); v1 = 1.0; }
-            else if (ch == 2) { g2 = sceneClamp(value * greenCalibrationScale(2)); v2 = 1.0; }
+            if (ch == 1) { g1 = value * greenCalibrationScale(1); v1 = 1.0; }
+            else if (ch == 2) { g2 = value * greenCalibrationScale(2); v2 = 1.0; }
         }
     }
     greenSamples[sampleIndex] = vec4(g1, g2, v1, v2);
@@ -259,9 +194,11 @@ void sampleAutoScene() {
     if (gid.x >= pc.sampleColumns || gid.y >= pc.sampleRows) return;
     uint sampleIndex = gid.y * pc.sampleColumns + gid.x;
     greenSamples[sampleIndex] = vec4(0.0);
-    int x = 4 + int(gid.x * pc.xStep);
-    int y = 4 + int(gid.y * pc.yStep);
-    if (x >= int(pc.frameWidth) - 4 || y >= int(pc.frameHeight) - 4) return;
+    uvec2 size = uvec2(pc.sampleColumns,pc.sampleRows) & ~1u;
+    if(any(greaterThanEqual(gid,size))) return;
+    uint seed=spatialHash(gid.x/2u,gid.y/2u);
+    int x=int(sceneAxis(gid.x,size.x,pc.frameWidth,seed));
+    int y=int(sceneAxis(gid.y,size.y,pc.frameHeight,seed>>16u));
     float center = outputAt(x, y);
     float signedDx = 0.5 * (outputAt(x + 2, y) - outputAt(x - 2, y));
     float signedDy = 0.5 * (outputAt(x, y + 2) - outputAt(x, y - 2));
@@ -702,19 +639,17 @@ void finalizePixel() {
         // Later AWB+CCM consumes this map; no tone/exposure stage may recreate it.
         writeSourceClipConfidenceCell(x, y);
 
-        bool defectCorrected = false;
-        float value = defectCorrectedAt(x, y, original, defectCorrected);
-        if (defectCorrected) localCounts.y = 1u;
-
-        int effectiveChannel = cfaChannel4(pc.effectiveCfaPattern, x, y);
-        if (effectiveChannel == 1) value = sceneClamp(value * greenCalibrationScale(1) * pc.greenEvenScale);
-        else if (effectiveChannel == 2) value = sceneClamp(value * greenCalibrationScale(2) * pc.greenOddScale);
-
+        // Both resident and CPU-uploaded inputs already have a single
+        // defect owner. Preserve signed measurements through linear gains.
+        float value = original;
         int sensorChannel = cfaChannel4(
             pc.sensorCfaPattern, x + pc.cfaOffsetX, y + pc.cfaOffsetY);
+        if (sensorChannel == 1) value = value * greenCalibrationScale(1) * pc.greenEvenScale;
+        else if (sensorChannel == 2) value = value * greenCalibrationScale(2) * pc.greenOddScale;
         float gain = lensGainAt(sensorChannel, x, y);
         if (gain > 1.001) localCounts.z = 1u;
         localMaxGainBits = floatBitsToUint(gain);
+        // Non-negative, headroom-preserving input for neural/Auto/demosaic.
         value = sceneClamp(value * gain);
         if (value > 1.0) localCounts.w = 1u;
         outputMosaic[index] = value;

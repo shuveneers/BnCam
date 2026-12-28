@@ -14,7 +14,7 @@ class OpticalStabilizationSessionContractTest {
     fun hiddenPhysicalCanUseOpenedLogicalStandardOisWithoutPhysicalOverrideKey() {
         val policy = source("src/main/java/com/bncam/core/engine/OisRoutePolicy.kt")
 
-        assertTrue(policy.contains("if (openedCameraSupportsStandardOis)"))
+        assertTrue(policy.contains("if (selectedLensSupportsOis && openedCameraSupportsStandardOis)"))
         assertTrue(policy.contains("return Route.HIDDEN_STANDARD"))
     }
 

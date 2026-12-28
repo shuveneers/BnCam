@@ -1,9 +1,11 @@
 #include "PhotoOutput.h"
 #include "ResidualTransfer.h"
 #include "PhysicalChromaDenoise.h"
+#include <memory>
 #include <functional>
 #include <opencv2/core.hpp>
 #include "vulkan/shaders/ResidualChroma.glsl"
+#include "PhysicalResidualNoise.h"
 #include "vulkan/shaders/RawBaselineColor.glsl"
 #include "PhysicalLumaDenoise.h"
 #include "CaptureNoiseRefinement.h"
@@ -18,7 +20,6 @@
 #include "IspCore.h"
 #include "LensShadingMetadata.h"
 #include "RawCfaLevelMapping.h"
-#include "RawDefectCorrectionPolicy.h"
 #include "RawSceneBlackAuthorityPolicy.h"
 #include "RawSpatialNoiseCalibrationPolicy.h"
 #include "RawGreenSplitPolicy.h"
@@ -407,171 +408,62 @@ inline size_t flatIndex2d(int row, int columns, int column) {
             static_cast<size_t>(column);
 }
 
-struct SpatialNoiseMap {
+struct RawNoiseSummary {
     int rawWidth = 0;
     int rawHeight = 0;
     int gridWidth = 0;
     int gridHeight = 0;
-    // The downstream Vulkan kernels consume this field as a local/mean sigma ratio.
-    // Before final physical provenance is available it may temporarily contain absolute
-    // RAW sigma. Phase 3 replaces it with a dimensionless post-LSC physical shape so an
-    // upstream RAW-domain sigma can never masquerade as an absolute post-tone sigma.
-    std::vector<float> tileSigma;
+    // Compact RAW sensor statistics for reporting only.
     float minSigma = 0.0f;
     float meanSigma = 0.0f;
     float maxSigma = 0.0f;
-    bool relativePhysicalShape = false;
-    bool lensShadingSquaredIncluded = false;
     std::string authority = "UNSET";
 };
 
-SpatialNoiseMap g_spatialNoiseMap;
-
-bool installPhysicalSpatialNoiseShape(
-        const SpectraProvenanceField& field,
-        int rawWidth,
-        int rawHeight
-) {
-    if (field.gridCols <= 0 || field.gridRows <= 0 ||
-        field.tiles.size() != static_cast<std::size_t>(field.gridCols) *
-                static_cast<std::size_t>(field.gridRows)) {
-        return false;
-    }
-
-    // The provenance field is sampled before lens shading is applied to the RAW pixels, but
-    // predictedVisibleVarianceByChannel already contains SensorNoiseProfile S/O followed by
-    // the exact mapped per-channel LensShadingMap gain squared. This is therefore the right
-    // place to build spatial noise authority without rescanning or reading back the full RAW.
-    std::array<double, 4> weightedVisibleVariance{0.0, 0.0, 0.0, 0.0};
-    std::array<double, 4> varianceWeight{0.0, 0.0, 0.0, 0.0};
-    std::size_t validTileCount = 0u;
-    for (const auto& tile : field.tiles) {
-        if (!tile.valid || tile.sampleCount == 0u) continue;
-        const double weight = static_cast<double>(tile.sampleCount);
-        bool complete = true;
-        for (int channel = 0; channel < 4; ++channel) {
-            const double variance = static_cast<double>(
-                    tile.predictedVisibleVarianceByChannel[static_cast<std::size_t>(channel)]);
-            if (!(variance > 0.0) || !std::isfinite(variance)) {
-                complete = false;
-                break;
-            }
+// Flat residual statistics on the existing sparse sampling lattice. These
+// are observations, never a correction gain or a substitute for calibration.
+struct SpatialEvidence {
+    struct Pair {
+        double product=0,power=0,cluster=0;
+        unsigned n=0;
+        void add(double a,double b){
+            product+=2*a*b;power+=a*a+b*b;cluster+=std::abs(a*b);++n;
         }
-        if (!complete) continue;
-        for (int channel = 0; channel < 4; ++channel) {
-            const double variance = static_cast<double>(
-                    tile.predictedVisibleVarianceByChannel[static_cast<std::size_t>(channel)]);
-            weightedVisibleVariance[static_cast<std::size_t>(channel)] += variance * weight;
-            varianceWeight[static_cast<std::size_t>(channel)] += weight;
-        }
-        ++validTileCount;
-    }
-    if (validTileCount == 0u) return false;
-
-    std::array<double, 4> meanVisibleVariance{0.0, 0.0, 0.0, 0.0};
-    for (int channel = 0; channel < 4; ++channel) {
-        const std::size_t index = static_cast<std::size_t>(channel);
-        if (!(varianceWeight[index] > 0.0)) return false;
-        meanVisibleVariance[index] = weightedVisibleVariance[index] / varianceWeight[index];
-        if (!(meanVisibleVariance[index] > 0.0) || !std::isfinite(meanVisibleVariance[index])) {
-            return false;
-        }
-    }
-
-    const auto projectedVariances = [](const std::array<double, 4>& cfaVariance) {
-        const double red = std::max(0.0, cfaVariance[0]);
-        const double green = 0.5 * (std::max(0.0, cfaVariance[1]) +
-                                    std::max(0.0, cfaVariance[2]));
-        const double blue = std::max(0.0, cfaVariance[3]);
-        // These projections are used only to collapse a local four-channel spatial *shape*
-        // into the existing scalar Vulkan ratio. Absolute Y/R-G/B-G covariance is propagated
-        // separately through demosaic -> AWB -> CCM -> tone and remains the downstream owner.
-        return std::array<double, 3>{
-                0.2126 * 0.2126 * red + 0.7152 * 0.7152 * green +
-                        0.0722 * 0.0722 * blue,
-                red + green,
-                blue + green
-        };
+        double correlation()const{return power>0?product/power:0;}
     };
-    const std::array<double, 3> meanProjected = projectedVariances(meanVisibleVariance);
-    if (!(meanProjected[0] > 0.0) || !(meanProjected[1] > 0.0) ||
-        !(meanProjected[2] > 0.0)) {
-        return false;
-    }
-
-    SpatialNoiseMap physicalShape{};
-    physicalShape.rawWidth = rawWidth;
-    physicalShape.rawHeight = rawHeight;
-    physicalShape.gridWidth = field.gridCols;
-    physicalShape.gridHeight = field.gridRows;
-    physicalShape.tileSigma.assign(field.tiles.size(), 1.0f);
-    physicalShape.relativePhysicalShape = true;
-    physicalShape.lensShadingSquaredIncluded = true;
-    physicalShape.authority =
-            "CAMERA2_SENSOR_NOISE_PROFILE_PLUS_PER_CHANNEL_LENS_SHADING_GAIN_SQUARED";
-
-    double sigmaShapeSum = 0.0;
-    std::size_t sigmaShapeCount = 0u;
-    for (std::size_t tileIndex = 0u; tileIndex < field.tiles.size(); ++tileIndex) {
-        const auto& tile = field.tiles[tileIndex];
-        if (!tile.valid || tile.sampleCount == 0u) continue;
-        std::array<double, 4> localVariance{};
-        bool complete = true;
-        for (int channel = 0; channel < 4; ++channel) {
-            const double variance = static_cast<double>(
-                    tile.predictedVisibleVarianceByChannel[static_cast<std::size_t>(channel)]);
-            if (!(variance > 0.0) || !std::isfinite(variance)) {
-                complete = false;
-                break;
-            }
-            localVariance[static_cast<std::size_t>(channel)] = variance;
+    struct Tile {
+        Pair horizontal,vertical,diagonal;
+        bncam::physical::Cov hp{};
+        double energy=0,predicted=0,confidence=0;
+        unsigned count=0;
+    };
+    std::array<Tile,192> tiles{};
+    int stride=0;
+    unsigned valid=0;
+    double row=0,column=0,diagonal=0,clustering=0,consistency=0;
+    void finish(const bncam::physical::DemosaicMap& field){
+        for(int i=0;i<192;i++){
+            auto& t=tiles[i];
+            const auto& d=field.tiles[((i/16*2+1)*field.rows/24)*field.cols+(i%16*2+1)*field.cols/32];
+            t.predicted=bncam::physical::project(d.rgb,bncam::physical::Y,bncam::physical::Y);
+            if(t.count<16||!t.horizontal.n||!t.vertical.n||!(t.predicted>0))continue;
+            double v=t.energy/(1.25*t.count);
+            // Five-point iid energy is only a residual consistency proxy.
+            t.confidence=std::min(v,t.predicted)/std::max(v,t.predicted);
+            consistency+=t.confidence;
+            row+=t.horizontal.correlation();column+=t.vertical.correlation();
+            diagonal+=t.diagonal.correlation();
+            double power=t.horizontal.power+t.vertical.power;
+            if(power>0)clustering+=2*(t.horizontal.cluster+t.vertical.cluster)/power;
+            ++valid;
         }
-        if (!complete) continue;
-
-        const std::array<double, 3> localProjected = projectedVariances(localVariance);
-        // The post-demosaic resident contract currently has one spatial ratio. Use the largest
-        // physically predicted Y/R-G/B-G variance ratio so channel-dependent shading can never
-        // make one opponent axis quieter on paper than the sensor model predicts. Structure and
-        // colour-edge gates still decide whether that available authority may touch the pixel.
-        const double varianceRatio = std::clamp(std::max({
-                localProjected[0] / meanProjected[0],
-                localProjected[1] / meanProjected[1],
-                localProjected[2] / meanProjected[2]
-        }), 0.0625, 16.0);
-        const float sigmaShape = static_cast<float>(std::sqrt(varianceRatio));
-        physicalShape.tileSigma[tileIndex] = sigmaShape;
-        sigmaShapeSum += static_cast<double>(sigmaShape);
-        ++sigmaShapeCount;
+        if(valid){row/=valid;column/=valid;diagonal/=valid;clustering/=valid;consistency/=valid;}
     }
-    if (sigmaShapeCount == 0u) return false;
-
-    // Normalize to mean 1.0. The Vulkan pass multiplies this relative field by the absolute
-    // covariance propagated in the pass's own domain, eliminating the old RAW/post-tone unit mix.
-    const float shapeMean = static_cast<float>(sigmaShapeSum /
-            static_cast<double>(sigmaShapeCount));
-    if (!(shapeMean > 1.0e-6f) || !std::isfinite(shapeMean)) return false;
-    float minShape = std::numeric_limits<float>::infinity();
-    float maxShape = 0.0f;
-    for (std::size_t tileIndex = 0u; tileIndex < physicalShape.tileSigma.size(); ++tileIndex) {
-        const auto& tile = field.tiles[tileIndex];
-        float normalizedShape = tile.valid && tile.sampleCount > 0u
-                ? physicalShape.tileSigma[tileIndex] / shapeMean
-                : 1.0f;
-        normalizedShape = std::clamp(normalizedShape, 0.25f, 4.0f);
-        physicalShape.tileSigma[tileIndex] = normalizedShape;
-        minShape = std::min(minShape, normalizedShape);
-        maxShape = std::max(maxShape, normalizedShape);
-    }
-    physicalShape.meanSigma = 1.0f;
-    physicalShape.minSigma = std::isfinite(minShape) ? minShape : 1.0f;
-    physicalShape.maxSigma = std::max(1.0f, maxShape);
-    g_spatialNoiseMap = std::move(physicalShape);
-    return true;
-}
+};
 
 void sampleNoiseModelFromProductionRaw(
         const LinearFloatRaw& raw,
-        const IspFrameMetadata& meta
+        const IspFrameMetadata& meta, RawNoiseSummary& rawStatsMap
 ) {
     auto& stats = g_threadLocalIspStats;
     stats.sensorNoiseVarianceSamples = 0;
@@ -584,7 +476,7 @@ void sampleNoiseModelFromProductionRaw(
     stats.noiseModelApplied = false;
     stats.noiseModelReason = "not_evaluated";
 
-    g_spatialNoiseMap = SpatialNoiseMap();
+    rawStatsMap = RawNoiseSummary();
 
     if (!meta.calibration.physicalNoiseModelAvailable()) {
         stats.noiseModelReason = "missing_or_invalid_effective_so";
@@ -602,12 +494,11 @@ void sampleNoiseModelFromProductionRaw(
     const int gridW = std::clamp(static_cast<int>(std::round(std::sqrt(targetTileCount * aspect))), 8, 128);
     const int gridH = std::clamp(static_cast<int>(std::round(targetTileCount / static_cast<float>(gridW))), 8, 128);
 
-    g_spatialNoiseMap.rawWidth = rawW;
-    g_spatialNoiseMap.rawHeight = rawH;
-    g_spatialNoiseMap.gridWidth = gridW;
-    g_spatialNoiseMap.gridHeight = gridH;
-    g_spatialNoiseMap.tileSigma.assign(static_cast<size_t>(gridW) * static_cast<size_t>(gridH), 0.0f);
-    g_spatialNoiseMap.authority = "CAMERA2_SENSOR_NOISE_PROFILE_RAW_DOMAIN_TEMPORARY";
+    rawStatsMap.rawWidth = rawW;
+    rawStatsMap.rawHeight = rawH;
+    rawStatsMap.gridWidth = gridW;
+    rawStatsMap.gridHeight = gridH;
+    rawStatsMap.authority = "SENSOR_SO_RAW_CPU";
 
     const int pattern = cfaPatternOrDefault(raw.info.effectiveCfaPattern);
     const float tileW = static_cast<float>(rawW) / static_cast<float>(gridW);
@@ -654,8 +545,6 @@ void sampleNoiseModelFromProductionRaw(
             }
 
             const double meanTileVar = tileCount > 0 ? (tileVarSum / tileCount) : 0.0;
-            const float tileSigmaVal = static_cast<float>(std::sqrt(std::max(0.0, meanTileVar)));
-            g_spatialNoiseMap.tileSigma[flatIndex2d(gy, gridW, gx)] = tileSigmaVal;
 
             if (tileCount > 0) {
                 totalVarianceSum += meanTileVar;
@@ -680,9 +569,9 @@ void sampleNoiseModelFromProductionRaw(
     }
 
     const float meanVar = static_cast<float>(totalVarianceSum / validTiles);
-    g_spatialNoiseMap.meanSigma = std::sqrt(std::max(0.0f, meanVar));
-    g_spatialNoiseMap.minSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMin)));
-    g_spatialNoiseMap.maxSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMax)));
+    rawStatsMap.meanSigma = std::sqrt(std::max(0.0f, meanVar));
+    rawStatsMap.minSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMin)));
+    rawStatsMap.maxSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMax)));
 
     stats.meanNormalizedNoiseSignal = xSum / static_cast<double>(validSamples);
     stats.minNormalizedNoiseSignal = std::isfinite(xMin) ? xMin : 0.0;
@@ -697,7 +586,7 @@ void sampleNoiseModelFromProductionRaw(
 bool sampleNoiseModelFromResidentRaw(
         const RawNormalizedSampleView& raw,
         const IspFrameMetadata& meta,
-        std::uint64_t rawNormalizeGeneration,
+        std::uint64_t rawNormalizeGeneration, RawNoiseSummary& rawStatsMap,
         std::string* failureReason = nullptr
 ) {
     auto& stats = g_threadLocalIspStats;
@@ -710,7 +599,7 @@ bool sampleNoiseModelFromResidentRaw(
     stats.maxNormalizedNoiseSignal = 0.0;
     stats.noiseModelApplied = false;
     stats.noiseModelReason = "not_evaluated";
-    g_spatialNoiseMap = SpatialNoiseMap();
+    rawStatsMap = RawNoiseSummary();
 
     auto fail = [&](const std::string& reason) {
         stats.noiseModelReason = reason;
@@ -757,12 +646,11 @@ bool sampleNoiseModelFromResidentRaw(
                 : "resident_noise_map_compact_reduction_failed:" + gpu.failureReason);
     }
 
-    g_spatialNoiseMap.rawWidth = rawW;
-    g_spatialNoiseMap.rawHeight = rawH;
-    g_spatialNoiseMap.gridWidth = gridW;
-    g_spatialNoiseMap.gridHeight = gridH;
-    g_spatialNoiseMap.tileSigma.assign(expectedTiles, 0.0f);
-    g_spatialNoiseMap.authority = "CAMERA2_SENSOR_NOISE_PROFILE_RAW_DOMAIN_TEMPORARY_GPU_COMPACT";
+    rawStatsMap.rawWidth = rawW;
+    rawStatsMap.rawHeight = rawH;
+    rawStatsMap.gridWidth = gridW;
+    rawStatsMap.gridHeight = gridH;
+    rawStatsMap.authority = "SENSOR_SO_RAW_GPU_COMPACT";
 
     double totalVarianceSum = 0.0;
     double xSum = 0.0;
@@ -806,8 +694,6 @@ bool sampleNoiseModelFromResidentRaw(
         }
 
         const double meanTileVar = tileCount > 0u ? tileVarSum / static_cast<double>(tileCount) : 0.0;
-        g_spatialNoiseMap.tileSigma[tileIndex] = static_cast<float>(
-                std::sqrt(std::max(0.0, meanTileVar)));
         if (tileCount > 0u) {
             totalVarianceSum += meanTileVar;
             xSum += tileSignalSum;
@@ -835,9 +721,9 @@ bool sampleNoiseModelFromResidentRaw(
     }
 
     const float meanVar = static_cast<float>(totalVarianceSum / static_cast<double>(validTiles));
-    g_spatialNoiseMap.meanSigma = std::sqrt(std::max(0.0f, meanVar));
-    g_spatialNoiseMap.minSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMin)));
-    g_spatialNoiseMap.maxSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMax)));
+    rawStatsMap.meanSigma = std::sqrt(std::max(0.0f, meanVar));
+    rawStatsMap.minSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMin)));
+    rawStatsMap.maxSigma = std::sqrt(std::max(0.0f, static_cast<float>(varianceMax)));
 
     stats.meanNormalizedNoiseSignal = xSum / static_cast<double>(validSamples);
     stats.minNormalizedNoiseSignal = std::isfinite(xMin) ? xMin : 0.0;
@@ -1126,6 +1012,7 @@ struct LinearResidualCandidate {
     double centerY = 0.0;
     double centerRg = 0.0;
     double centerBg = 0.0;
+    int sx=0,sy=0;
 };
 
 struct LinearResidualTileAccumulator {
@@ -1154,7 +1041,7 @@ double percentileSorted(const std::vector<double>& sorted, double fraction) {
 bncam::spectra2::ResidualObservation finalizeLinearResidualCandidates(
         const std::vector<LinearResidualCandidate>& candidates,
         const std::string& stage,
-        const char* method
+        const char* method, SpatialEvidence* spatial=nullptr, int cols=0
 ) {
     bncam::spectra2::ResidualObservation observation{};
     observation.stage = stage;
@@ -1183,6 +1070,7 @@ bncam::spectra2::ResidualObservation finalizeLinearResidualCandidates(
     double sumRg2 = 0.0;
     double sumBg2 = 0.0;
     double sumRgBg = 0.0;
+    std::vector<const LinearResidualCandidate*> ring(spatial?2*cols:0,nullptr);
     for (const LinearResidualCandidate& candidate : candidates) {
         if (candidate.structure > observation.structureThreshold) continue;
         sumY2 += candidate.hpY * candidate.hpY;
@@ -1191,6 +1079,23 @@ bncam::spectra2::ResidualObservation finalizeLinearResidualCandidates(
         sumRgBg += candidate.hpRg * candidate.hpBg;
         const size_t tileIndex = static_cast<size_t>(std::clamp(
                 candidate.tileIndex, 0, tileColumns * tileRows - 1));
+        if(spatial && cols>0){
+            auto& t=spatial->tiles[tileIndex];
+            t.energy+=candidate.hpY*candidate.hpY;++t.count;
+            double g=candidate.hpY-.2126*candidate.hpRg-.0722*candidate.hpBg;
+            double rgb[]={g+candidate.hpRg,g,g+candidate.hpBg};
+            for(int i=0;i<3;i++)for(int j=0;j<3;j++)t.hp.at(i,j)+=rgb[i]*rgb[j];
+            auto pair=[&](int x,int y,SpatialEvidence::Pair& p){
+                if(x<0||y<0)return;
+                auto q=ring[(y&1)*cols+x];
+                if(q&&q->sy==y&&q->tileIndex==candidate.tileIndex)
+                    p.add(candidate.hpY,q->hpY);
+            };
+            pair(candidate.sx-1,candidate.sy,t.horizontal);
+            pair(candidate.sx,candidate.sy-1,t.vertical);
+            pair(candidate.sx-1,candidate.sy-1,t.diagonal);
+            ring[(candidate.sy&1)*cols+candidate.sx]=&candidate;
+        }
         LinearResidualTileAccumulator& tile = tiles[tileIndex];
         tile.sumY2 += candidate.hpY * candidate.hpY;
         tile.sumRg2 += candidate.hpRg * candidate.hpRg;
@@ -1425,7 +1330,7 @@ std::vector<bncam::awb::LinearOpponentSample> phase7AwbSamplesFromCpuFailureRgb(
 
 bncam::spectra2::ResidualObservation measureLinearResidualGpuCandidates(
         const std::vector<float>& packed,
-        const std::string& stage
+        const std::string& stage, SpatialEvidence* spatial=nullptr,int cols=0
 ) {
     std::vector<LinearResidualCandidate> candidates;
     candidates.reserve(packed.size() / 8u);
@@ -1439,21 +1344,23 @@ bncam::spectra2::ResidualObservation measureLinearResidualGpuCandidates(
         const double hpRg = static_cast<double>(packed[base + 1u]);
         const double hpBg = static_cast<double>(packed[base + 2u]);
         const double structure = static_cast<double>(packed[base + 3u]);
-        const int tileIndex = static_cast<int>(std::lround(packed[base + 4u]));
+        if(!std::isfinite(packed[base+4u])||packed[base+4u]<0||packed[base+4u]>=192)continue;
+        const int tileIndex = int(packed[base+4u]);
         const double centerRg = static_cast<double>(packed[base + 6u]);
         const double centerBg = static_cast<double>(packed[base + 7u]);
         if (!std::isfinite(hpY) || !std::isfinite(hpRg) || !std::isfinite(hpBg) ||
             !std::isfinite(structure) || !std::isfinite(centerY) ||
             !std::isfinite(centerRg) || !std::isfinite(centerBg)) continue;
-        candidates.push_back({hpY, hpRg, hpBg, structure, tileIndex, centerY, centerRg, centerBg});
+        candidates.push_back({hpY, hpRg, hpBg, structure, tileIndex, centerY, centerRg, centerBg,
+                cols?int(base/8)%cols:0,cols?int(base/8)/cols:0});
     }
     return finalizeLinearResidualCandidates(
-            std::move(candidates), stage, "FLAT_REGION_CROSS_5_LINEAR_RGB_GPU_COMPACT_TILE_MEDIAN");
+            std::move(candidates), stage, "FLAT_REGION_CROSS_5_LINEAR_RGB_GPU_COMPACT_TILE_MEDIAN",spatial,cols);
 }
 
 bncam::spectra2::ResidualObservation measureLinearResidualFlatRegions(
         const cv::Mat& rgb32f,
-        const std::string& stage
+        const std::string& stage,SpatialEvidence* spatial=nullptr
 ) {
     bncam::spectra2::ResidualObservation observation{};
     observation.stage = stage;
@@ -1547,13 +1454,15 @@ bncam::spectra2::ResidualObservation measureLinearResidualFlatRegions(
             const int tileY = std::clamp(y * tileRows / rgb32f.rows, 0, tileRows - 1);
             candidates.push_back({
                     hpY, hpRg, hpBg, structure, tileY * tileColumns + tileX,
-                    center[0], center[1], center[2]
+                    center[0], center[1], center[2],(x-2)/stride,(y-2)/stride
             });
         }
     }
 
+    if(spatial)spatial->stride=stride;
     return finalizeLinearResidualCandidates(
-            std::move(candidates), stage, "FLAT_REGION_CROSS_5_LINEAR_RGB_TILE_MEDIAN");
+            std::move(candidates), stage, "FLAT_REGION_CROSS_5_LINEAR_RGB_TILE_MEDIAN",
+            spatial,(rgb32f.cols+stride-1)/stride);
 }
 
 
@@ -2007,10 +1916,10 @@ std::string computeRawShadowDiagnostics(
          << ";meanNearBlackAfterG1=" << meanAfter[1]
          << ";meanNearBlackAfterG2=" << meanAfter[2]
          << ";meanNearBlackAfterB=" << meanAfter[3]
-         << ";clippedZeroPctR=" << clippedZeroPct[0]
-         << ";clippedZeroPctG1=" << clippedZeroPct[1]
-         << ";clippedZeroPctG2=" << clippedZeroPct[2]
-         << ";clippedZeroPctB=" << clippedZeroPct[3]
+         << ";nonPositiveMeasurementPctR=" << clippedZeroPct[0]
+         << ";nonPositiveMeasurementPctG1=" << clippedZeroPct[1]
+         << ";nonPositiveMeasurementPctG2=" << clippedZeroPct[2]
+         << ";nonPositiveMeasurementPctB=" << clippedZeroPct[3]
          << ";g1MinusG2Mean=" << g1g2Mean
          << ";g1MinusG2Var=" << g1g2Var
          << ";rMinusGMean=" << rgMean
@@ -2136,112 +2045,6 @@ void smoothSparseCfaProfile(std::vector<float>& profile, int stride) {
     }
 }
 
-DefectCorrectionDebug applyDefectCorrectionToJpegRaw(LinearFloatRaw& raw, const IspFrameMetadata& meta) {
-    DefectCorrectionDebug debug{};
-    const auto start = IspClock::now();
-    if (raw.mosaic.empty() || raw.mosaic.type() != CV_32FC1 || raw.mosaic.cols < 6 || raw.mosaic.rows < 6) {
-        debug.reason = "invalid_or_too_small_mosaic";
-        debug.elapsedMs = elapsedMs(start);
-        return debug;
-    }
-
-    const float baseThreshold = meta.isRaw10 ? 0.070f : 0.050f;
-    const bool noiseModelValid = meta.calibration.physicalNoiseModelAvailable() &&
-            meta.calibration.signalModelConfidence > 0.0f;
-
-    const auto preScanStart = IspClock::now();
-    std::mutex candidateMutex;
-    std::vector<std::pair<int, int>> defectCandidates;
-
-    cv::parallel_for_(cv::Range(2, raw.mosaic.rows - 2), [&](const cv::Range& range) {
-        std::vector<std::pair<int, int>> localCandidates;
-        for (int y = range.start; y < range.end; ++y) {
-            const float* row = raw.mosaic.ptr<float>(y);
-            const float* rowAbove = raw.mosaic.ptr<float>(y - 2);
-            const float* rowBelow = raw.mosaic.ptr<float>(y + 2);
-            for (int x = 2; x < raw.mosaic.cols - 2; ++x) {
-                const float n0 = row[x - 2];
-                const float n1 = row[x + 2];
-                const float n2 = rowAbove[x];
-                const float n3 = rowBelow[x];
-                const float neighborMin = std::min({n0, n1, n2, n3});
-                const float neighborMax = std::max({n0, n1, n2, n3});
-                const int noiseChannel = cfaCanonicalNoiseChannel(raw.info.effectiveCfaPattern, x, y);
-                const float localSignal = 0.5f * (neighborMin + neighborMax);
-                const float threshold = bncam::raw_defect::preScanThreshold(
-                        baseThreshold,
-                        neighborMin,
-                        neighborMax,
-                        localSignal,
-                        static_cast<float>(meta.calibration.effectiveS[noiseChannel]),
-                        static_cast<float>(meta.calibration.effectiveO[noiseChannel]),
-                        noiseModelValid);
-                const float center = row[x];
-                const bool hot = center > 0.20f && center > neighborMax + threshold;
-                const bool cold = center < 0.04f && neighborMin > 0.10f &&
-                        neighborMin - center > threshold;
-                if (hot || cold) {
-                    localCandidates.emplace_back(x, y);
-                }
-            }
-        }
-        if (!localCandidates.empty()) {
-            std::lock_guard<std::mutex> lock(candidateMutex);
-            defectCandidates.insert(defectCandidates.end(), localCandidates.begin(), localCandidates.end());
-        }
-    });
-    debug.preScanMs = elapsedMs(preScanStart);
-
-    if (defectCandidates.empty()) {
-        debug.expensivePassSkipped = true;
-        debug.reason = "cheap_prescan_found_no_isolated_outliers";
-        debug.elapsedMs = elapsedMs(start);
-        return debug;
-    }
-
-    const auto fullPassStart = IspClock::now();
-    int correctedCount = 0;
-    std::array<float, 8> neighbors{};
-
-    for (const auto& coord : defectCandidates) {
-        const int x = coord.first;
-        const int y = coord.second;
-        neighbors[0] = sampleMosaicClamped(raw.mosaic, x - 2, y);
-        neighbors[1] = sampleMosaicClamped(raw.mosaic, x + 2, y);
-        neighbors[2] = sampleMosaicClamped(raw.mosaic, x, y - 2);
-        neighbors[3] = sampleMosaicClamped(raw.mosaic, x, y + 2);
-        neighbors[4] = sampleMosaicClamped(raw.mosaic, x - 2, y - 2);
-        neighbors[5] = sampleMosaicClamped(raw.mosaic, x + 2, y - 2);
-        neighbors[6] = sampleMosaicClamped(raw.mosaic, x - 2, y + 2);
-        neighbors[7] = sampleMosaicClamped(raw.mosaic, x + 2, y + 2);
-        std::sort(neighbors.begin(), neighbors.end());
-        const float median = 0.5f * (neighbors[3] + neighbors[4]);
-        const float spread = std::max(0.006f, neighbors[6] - neighbors[1]);
-        const int noiseChannel = cfaCanonicalNoiseChannel(raw.info.effectiveCfaPattern, x, y);
-        const float threshold = bncam::raw_defect::finalThreshold(
-                baseThreshold,
-                spread,
-                median,
-                static_cast<float>(meta.calibration.effectiveS[noiseChannel]),
-                static_cast<float>(meta.calibration.effectiveO[noiseChannel]),
-                noiseModelValid);
-        const float center = raw.mosaic.ptr<float>(y)[x];
-        const bool hot = center > 0.20f && center > median + threshold;
-        const bool cold = center < 0.04f && median > 0.10f && median - center > threshold;
-        if (hot || cold) {
-            raw.mosaic.ptr<float>(y)[x] = median;
-            ++correctedCount;
-        }
-    }
-
-    debug.correctedPixels = correctedCount;
-    debug.applied = debug.correctedPixels > 0;
-    debug.fullPassMs = elapsedMs(fullPassStart);
-    debug.reason = debug.applied ? "noise_aware_same_cfa_outlier_replaced_by_neighbor_median" : "no_isolated_outliers_detected";
-    debug.elapsedMs = elapsedMs(start);
-    return debug;
-}
-
 GreenSplitDebug applyGreenSplitCorrectionToJpegRaw(
         LinearFloatRaw& raw,
         float greenCalibrationRatio,
@@ -2257,7 +2060,10 @@ GreenSplitDebug applyGreenSplitCorrectionToJpegRaw(
 
     std::vector<float> greenEven;
     std::vector<float> greenOdd;
-    const int pattern = cfaPatternOrDefault(raw.info.effectiveCfaPattern);
+    // Camera2 green gains are indexed by physical row, even after odd crops.
+    const auto physicalChannel = [&](int x,int y) {
+        return cfaColorChannel(raw.info.sensorCfaPattern,x+raw.info.cfaOffsetX,y+raw.info.cfaOffsetY);
+    };
     const float safeGreenRatio = preserveExactPair ? greenCalibrationRatio : std::clamp(
             std::isfinite(greenCalibrationRatio) ? greenCalibrationRatio : 1.0f, 0.50f, 2.0f);
     const float greenEvenPriorScale = (2.0f * safeGreenRatio) / (safeGreenRatio + 1.0f);
@@ -2275,19 +2081,19 @@ GreenSplitDebug applyGreenSplitCorrectionToJpegRaw(
         const float* row0 = raw.mosaic.ptr<float>(y);
         const float* row1 = raw.mosaic.ptr<float>(y + 1);
         for (int x = 0; x < raw.mosaic.cols - 1; x += xStep) {
-            const int c00 = cfaColorChannel(pattern, x, y);
+            const int c00 = physicalChannel(x, y);
             if (c00 == 1) greenEven.push_back(row0[x] * greenEvenPriorScale);
             else if (c00 == 2) greenOdd.push_back(row0[x] * greenOddPriorScale);
 
-            const int c01 = cfaColorChannel(pattern, x + 1, y);
+            const int c01 = physicalChannel(x + 1, y);
             if (c01 == 1) greenEven.push_back(row0[x + 1] * greenEvenPriorScale);
             else if (c01 == 2) greenOdd.push_back(row0[x + 1] * greenOddPriorScale);
 
-            const int c10 = cfaColorChannel(pattern, x, y + 1);
+            const int c10 = physicalChannel(x, y + 1);
             if (c10 == 1) greenEven.push_back(row1[x] * greenEvenPriorScale);
             else if (c10 == 2) greenOdd.push_back(row1[x] * greenOddPriorScale);
 
-            const int c11 = cfaColorChannel(pattern, x + 1, y + 1);
+            const int c11 = physicalChannel(x + 1, y + 1);
             if (c11 == 1) greenEven.push_back(row1[x + 1] * greenEvenPriorScale);
             else if (c11 == 2) greenOdd.push_back(row1[x + 1] * greenOddPriorScale);
         }
@@ -2311,9 +2117,9 @@ GreenSplitDebug applyGreenSplitCorrectionToJpegRaw(
         for (int y = range.start; y < range.end; ++y) {
             float* row = raw.mosaic.ptr<float>(y);
             for (int x = 0; x < raw.mosaic.cols; ++x) {
-                const int channel = cfaColorChannel(pattern, x, y);
-                if (channel == 1) row[x] = clampSceneLinear(row[x] * debug.greenEvenScale);
-                if (channel == 2) row[x] = clampSceneLinear(row[x] * debug.greenOddScale);
+                const int channel = physicalChannel(x, y);
+                if (channel == 1) row[x] *= debug.greenEvenScale;
+                if (channel == 2) row[x] *= debug.greenOddScale;
             }
         }
     });
@@ -2784,10 +2590,10 @@ std::string computeRawShadowDiagnosticsCompact(
          << ";meanNearBlackAfterG1=" << meanAfter[1]
          << ";meanNearBlackAfterG2=" << meanAfter[2]
          << ";meanNearBlackAfterB=" << meanAfter[3]
-         << ";clippedZeroPctR=" << clippedZeroPct[0]
-         << ";clippedZeroPctG1=" << clippedZeroPct[1]
-         << ";clippedZeroPctG2=" << clippedZeroPct[2]
-         << ";clippedZeroPctB=" << clippedZeroPct[3]
+         << ";nonPositiveMeasurementPctR=" << clippedZeroPct[0]
+         << ";nonPositiveMeasurementPctG1=" << clippedZeroPct[1]
+         << ";nonPositiveMeasurementPctG2=" << clippedZeroPct[2]
+         << ";nonPositiveMeasurementPctB=" << clippedZeroPct[3]
          << ";g1MinusG2Mean=" << g1g2Mean
          << ";g1MinusG2Var=" << g1g2Var
          << ";rMinusGMean=" << rgMean
@@ -3010,9 +2816,7 @@ SpectraProvenanceField IspCore::buildSpectraProvenanceField(
                             signalCount[ch]++;
                             const double sValue = meta.calibration.effectiveS[ch];
                             const double oValue = meta.calibration.effectiveO[ch];
-                            const double predicted = isVstValid(sValue, oValue)
-                                    ? bncam::raw_noise::sensorVariance(signal, sValue, oValue)
-                                    : 0.0;
+                            const double predicted = bncam::raw_noise::sensorVariance(signal, sValue, oValue);
                             const float gain = lensShadingGainAt(meta, cfaColorChannel(raw.info.sensorCfaPattern, xx+raw.info.cfaOffsetX, yy+raw.info.cfaOffsetY), xx, yy, width, height);
                             predictedSumByChannel[ch] += predicted;
                             visiblePredictedSumByChannel[ch] +=
@@ -3345,9 +3149,7 @@ SpectraProvenanceField IspCore::buildSpectraProvenanceFieldCompact(
                             signalCount[ch]++;
                             const double sValue = meta.calibration.effectiveS[ch];
                             const double oValue = meta.calibration.effectiveO[ch];
-                            const double predicted = isVstValid(sValue, oValue)
-                                    ? bncam::raw_noise::sensorVariance(signal, sValue, oValue)
-                                    : 0.0;
+                            const double predicted = bncam::raw_noise::sensorVariance(signal, sValue, oValue);
                             const float gain = lensShadingLookup.gain(cfaColorChannel(raw.info.sensorCfaPattern, xx+raw.info.cfaOffsetX, yy+raw.info.cfaOffsetY), xx, yy);
                             predictedSumByChannel[ch] += predicted;
                             visiblePredictedSumByChannel[ch] +=
@@ -4817,19 +4619,20 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         return true;
     };
 
+    RawNoiseSummary rawStatsMap;
     if (residentEntry) {
         std::string noiseFailure;
         if (!sampleNoiseModelFromResidentRaw(
                     residentInput->sampleView, workingMeta,
-                    residentInput->rawNormalizeGeneration, &noiseFailure)) {
+                    residentInput->rawNormalizeGeneration, rawStatsMap, &noiseFailure)) {
             if (!ensureCpuWorkingRaw("RESIDENT_NOISE_MAP_GPU_REDUCTION_FAILED")) {
                 if (debugOut != nullptr) *debugOut = "RAW_BASELINE_RENDER: resident noise-map planning failed and CPU failsafe unavailable";
                 return jpegData;
             }
-            sampleNoiseModelFromProductionRaw(workingRaw, workingMeta);
+            sampleNoiseModelFromProductionRaw(workingRaw, workingMeta, rawStatsMap);
         }
     } else {
-        sampleNoiseModelFromProductionRaw(workingRaw, workingMeta);
+        sampleNoiseModelFromProductionRaw(workingRaw, workingMeta, rawStatsMap);
     }
     const std::string shadowDiagnostics = residentEntry && !residentCpuFallbackUsed
             ? computeRawShadowDiagnosticsCompact(residentInput->sampleView, workingMeta, uiConfig)
@@ -4944,7 +4747,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     for (int ch = 0; ch < 4; ++ch) {
         const double sValue = workingMeta.calibration.effectiveS[ch];
         const double oValue = workingMeta.calibration.effectiveO[ch];
-        if (!isVstValid(sValue, oValue) || signalCount[ch] == 0) continue;
+        if (!workingMeta.calibration.physicalNoiseModelAvailable() || signalCount[ch] == 0) continue;
         const double meanSignal = signalSum[ch] / static_cast<double>(signalCount[ch]);
         predictedChannelVariance[static_cast<size_t>(ch)] =
                 std::max(0.0, sValue * meanSignal + oValue);
@@ -5190,13 +4993,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 
     budgetState.finalRemainingEnergy = budgetState.initialResidualEnergy;
     const auto finalProvenanceStart = IspClock::now();
-    const SpectraProvenanceField finalProvenance = captureProvenance;
-    const bool physicalSpatialNoiseShapeInstalled = installPhysicalSpatialNoiseShape(
-            finalProvenance, rawWidth, rawHeight);
-    if (physicalSpatialNoiseShapeInstalled && g_threadLocalIspStats.noiseModelApplied) {
-        g_threadLocalIspStats.noiseModelReason =
-                "sensor_so_plus_lens_shading_g2_relative_shape_absolute_covariance_propagated_by_domain";
-    }
+    const auto& finalProvenance = captureProvenance;
     const float finalProvenanceMs = elapsedMs(finalProvenanceStart);
     auto remainingDownstreamAuthority = [](float before, float after, float target) -> float {
         if (!(before > 0.0f) || !(target > 0.0f) || !std::isfinite(after)) return 1.0f;
@@ -5321,25 +5118,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     }
 
     SpectraResidualNoiseState residualNoiseState{};
-    // Build a physical RGB covariance seed from the capture-local S/O model, then calibrate its
-    // channel energy with the measured pre-demosaic reduction. The measured provenance proxies
-    // remain exported separately as budgets; they are not mislabelled as RGB covariance.
-    const double lumaResidualScale = budgetState.initialResidualEnergy > 1.0e-12f
-            ? std::clamp(
-                    static_cast<double>(budgetState.finalRemainingEnergy) /
-                            static_cast<double>(budgetState.initialResidualEnergy),
-                    0.05,
-                    2.0
-            )
-            : 1.0;
-    const double chromaResidualScale = budgetState.initialChromaResidualEnergy > 1.0e-12f
-            ? std::clamp(
-                    static_cast<double>(budgetState.pass2ChromaResidualEnergy) /
-                            static_cast<double>(budgetState.initialChromaResidualEnergy),
-                    0.05,
-                    2.0
-            )
-            : lumaResidualScale;
+    // Retired RAW pass budgets are diagnostics only.
     const std::array<double, 4> finalVisibleVarianceByChannel =
             meanPredictedVisibleVarianceByChannel(finalProvenance);
     const bool finalVisibleVarianceReady = hasThreeColourVariances(
@@ -5352,6 +5131,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             levelsInfo.sensorCfaPattern,levelsInfo.cfaOffsetX,levelsInfo.cfaOffsetY);
     const auto rawVariance=meanPredictedRawVarianceByChannel(finalProvenance);
     auto quantizationFloor=[&](int ch) -> double {
+        if(workingMeta.calibration.effectiveS[ch]==0&&workingMeta.calibration.effectiveO[ch]==0)return 0.;
         if(!levelPack.valid() || !preDemosaicPhysicalNoiseModelAvailable)return 0.;
         auto offset=levelPack.sourceOffsets[ch];
         int slot=(((int(offset.y)+levelsInfo.cfaOffsetY)&1)<<1)|((int(offset.x)+levelsInfo.cfaOffsetX)&1);
@@ -5393,9 +5173,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             residualSeedConfidence.status,
             residualSeedConfidence.confidence,
             bncam::spectra2::diagonalCovariance(
-                    (residualSeedRedVariance+quantizationFloor(0)) * chromaResidualScale,
-                    (residualSeedGreenVariance+.5*(quantizationFloor(1)+quantizationFloor(2))) * lumaResidualScale,
-                    (residualSeedBlueVariance+quantizationFloor(3)) * chromaResidualScale
+                    (residualSeedRedVariance+quantizationFloor(0)),
+                    (residualSeedGreenVariance+.5*(quantizationFloor(1)+quantizationFloor(2))),
+                    (residualSeedBlueVariance+quantizationFloor(3))
             )
     );
     residualNoiseState.varianceY = static_cast<float>(residualNoiseState.preDemosaic.varianceY);
@@ -5455,6 +5235,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     bncam::vulkan::neural::SpectraNeuralProductionTrace neuralProductionTrace{};
     // Phase 9 debug-only truth flags. They describe the actual one-way authority chain and
     // never participate in the processing decision.
+    bool neuralOutputUsed = false;
     bool neuralConditioningValid = false;
     bool physicalNoiseUsedForNeuralConditioning = false;
     if (meta.calibration.spectraProcessingMode == 0) {
@@ -5567,6 +5348,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 
     const auto runCpuRawFinalize = [&]() {
         if (jpegRawCpuFinalized) return;
+        neuralOutputUsed = false;
         if (jpegRaw.mosaic.empty() && !ensureCpuWorkingRaw("CPU_RAW_FINALIZE_EXPLICIT_FAILSAFE")) return;
         ensureDefaultRawSourceConfidence();
         std::atomic<uint64_t> fullRaw16SaturatedCount{0};
@@ -5584,7 +5366,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 ? 100.0 * static_cast<double>(fullRaw16SaturatedCount.load(std::memory_order_relaxed)) /
                         static_cast<double>(jpegRaw.mosaic.total())
                 : 0.0;
-        defectDebug = applyDefectCorrectionToJpegRaw(jpegRaw, meta);
+        defectDebug.reason="already_corrected_from_immutable_raw16_at_normalization";
         const float greenWbEven = colorWbGain(meta.calibration.effectiveWbGains[1]);
         const float greenWbOdd = colorWbGain(meta.calibration.effectiveWbGains[2]);
         const float greenCalibrationRatio = preserveExactCamera2Pair ? greenWbEven / greenWbOdd :
@@ -5595,6 +5377,12 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 !meta.calibration.awbManualGreenSplitAuthority && !preserveExactCamera2Pair,
                 preserveExactCamera2Pair);
         lensDebug = applyLensShadingToJpegRaw(jpegRaw, meta);
+        // The LSC loop converts to the bounded radiance domain. With no
+        // map, perform the same conversion before Auto and demosaic.
+        if (!lensDebug.applied) {
+            cv::max(jpegRaw.mosaic,0.0,jpegRaw.mosaic);
+            cv::min(jpegRaw.mosaic,4.0,jpegRaw.mosaic);
+        }
         // Automatic software exposure is intentionally neutral. Local FLLF tone mapping owns
         // automatic brightness/DR placement after calibrated scene-linear colour.
         jpegRawCpuFinalized = true;
@@ -5852,6 +5640,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         if (vulkanRawFinalize.success && vulkanRawFinalize.residentOutputGeneration != 0u &&
             autoMetricsReady) {
             rawFinalizeResident = true;
+            neuralOutputUsed = neuralProductionTrace.neuralPublished;
             const double totalPixels = static_cast<double>(std::max<std::size_t>(1u, rawPixelCount));
             fullRaw16SaturatedPct = 100.0 * static_cast<double>(
                     vulkanRawFinalize.sourceSaturatedPixelCount) / totalPixels;
@@ -5861,9 +5650,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     vulkanRawFinalize.defectCorrectedPixelCount,
                     static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
             defectDebug.expensivePassSkipped = !defectDebug.applied;
-            defectDebug.reason = defectDebug.applied
-                    ? "vulkan_noise_aware_same_cfa_outlier_replaced_by_neighbor_median"
-                    : "vulkan_no_isolated_outliers_detected";
+            defectDebug.reason = "normalizer_owns_correction_no_finalize_reclassification";
 
             greenSplitDebug.applied = vulkanRawFinalize.greenSplitApplied;
             greenSplitDebug.greenEvenMedian = vulkanRawFinalize.greenEvenMedian;
@@ -5929,7 +5716,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 break;
             }
             double varianceGain = 1.0;
-            if (rawVarianceByChannel[channel] > 1.0e-16 &&
+            if (neuralProductionTrace.remainingLscApplied && rawVarianceByChannel[channel] > 1.0e-16 &&
                 std::isfinite(rawVarianceByChannel[channel]) &&
                 std::isfinite(visibleVarianceByChannel[channel]) &&
                 visibleVarianceByChannel[channel] >= 0.0) {
@@ -6089,6 +5876,12 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             if (debugOut != nullptr) *debugOut = "RAW_BASELINE_RENDER: Auto demosaic metrics unavailable and CPU failsafe could not materialize RAW";
             return jpegData;
         }
+        // The resident output can still be valid when its compact scene
+        // reduction failed. Bound only the CPU Auto reference in that case.
+        if (autoDemosaicRequested && rawFinalizeResident && !jpegRawCpuFinalized) {
+            cv::max(jpegRaw.mosaic,0.0,jpegRaw.mosaic);
+            cv::min(jpegRaw.mosaic,4.0,jpegRaw.mosaic);
+        }
         demosaicResolution = resolveDemosaicForFrame(
                 meta.requestedDemosaicMode, jpegRaw.mosaic, autoContext);
     }
@@ -6115,6 +5908,36 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         demosaicResolution.reason = "legacy_menon_algorithm_retired_to_amaze_inspired";
     }
 
+#ifndef NDEBUG
+    // Lossless native little-endian floats. Only read an exact generation or
+    // the actual finalized CPU matrix. Never reconstruct a diagnostic proxy.
+    auto dumpExactInput=[&](const float* data,size_t stride){
+        if(!data || meta.exactMasterDirectory.empty())return;
+        const std::filesystem::path dir(meta.exactMasterDirectory);
+        std::error_code err;
+        std::filesystem::create_directories(dir,err);
+        if(err)return;
+        std::ofstream out(dir/"pre_demosaic.f32le",std::ios::binary);
+        for(int y=0;y<rawHeight && out;y++)
+            out.write(reinterpret_cast<const char*>(data+y*stride),rawWidth*sizeof(float));
+        out.close();
+        if(!out)return;
+        std::ofstream json(dir/"pre_demosaic.json");
+        json<<R"({"stage":"jpeg_pre_demosaic","master":"master.json","type":"float32","byteOrder":"little","normalized":true,)"
+            <<R"("black":0,"white":1,"width":)"<<rawWidth<<R"(,"height":)"<<rawHeight
+            <<R"(,"rowStride":)"<<4*rawWidth<<R"(,"cropXInMaster":)"<<meta.exactCropX
+            <<R"(,"cropYInMaster":)"<<meta.exactCropY<<R"(,"cfaOriginX":)"<<jpegRaw.info.cfaOffsetX
+            <<R"(,"cfaOriginY":)"<<jpegRaw.info.cfaOffsetY<<R"(,"effectiveCfa":)"<<jpegRaw.info.effectiveCfaPattern<<"}";
+    };
+    if(!meta.exactMasterDirectory.empty() && rawFinalizeResident){
+        std::vector<float> exact;
+        if(bncam::vulkan::VulkanRuntime::instance().readbackSpectraRawFinalizeResident(
+                vulkanRawFinalize.residentOutputGeneration,exact) && exact.size()==rawPixelCount){
+            ++spectraFullFrameCpuReadbacks;
+            dumpExactInput(exact.data(),rawWidth);
+        }
+    }
+#endif
     DemosaicRunStats demosaicRunStats{};
     const auto demosaicStart = IspClock::now();
     cv::Mat linearRgb;
@@ -6192,6 +6015,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         // CPU RAW corrections in parallel with the resident finalizer. physical-luma parity is applied
         // to this CPU reference only when the GPU reconstruction path itself has failed.
         runCpuRawFinalize();
+#ifndef NDEBUG
+        if(!meta.exactMasterDirectory.empty() && !jpegRaw.mosaic.empty())
+            dumpExactInput(jpegRaw.mosaic.ptr<float>(),jpegRaw.mosaic.step1());
+#endif
         cv::Mat cpuRgb;
         switch (demosaicResolution.algorithm) {
             case DemosaicAlgorithm::AmazeInspired:
@@ -6332,7 +6159,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             ? bncam::spectra2::propagateAutoHybridDemosaic(
                     residualNoiseState.preDemosaic,
                     demosaicResolution.autoMalvarPrior,
-                    demosaicResolution.autoBncNeuralPrior,
+                    0.0, // Retired candidate is absent from mode 8.
                     demosaicResolution.autoAmazePrior,
                     "POST_DEMOSAIC_RGB")
             : bncam::spectra2::propagateDemosaic(
@@ -6350,13 +6177,124 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         residualNoiseState.postDemosaic = bncam::physical::propagateProtected(
                 residualNoiseState.preDemosaic, residualNoiseState.postDemosaic, reconstructionWeights);
     }
+    const auto& merge=residentEntry&&!residentCpuFallbackUsed&&residentInput->jpegFusionGrid.size()==768
+            ?residentInput->jpegFusionGrid:meta.calibration.fusionGrid;
+    const bool localFusion=!neuralPosteriorSeedApplied && (merge.size()==192||merge.size()==768);
+    const bncam::physical::Cfa adcFloor{quantizationFloor(0),quantizationFloor(1),
+            quantizationFloor(2),quantizationFloor(3)};
+    const auto rawMap=[&]{
+        bool tiled=finalProvenance.gridCols>0&&finalProvenance.gridRows>0&&
+            finalProvenance.tiles.size()==size_t(finalProvenance.gridCols*finalProvenance.gridRows);
+        bncam::physical::RawMap map{rawWidth,rawHeight,budgetCfaPattern,
+            tiled?finalProvenance.gridCols:16,tiled?finalProvenance.gridRows:12,{}};
+        map.tiles.resize(map.cols*map.rows);
+        for(size_t k=0;k<map.tiles.size();k++){
+            auto& t=map.tiles[k];
+            const auto* src=tiled?&finalProvenance.tiles[k]:nullptr;
+            bool local=src&&src->valid&&src->sampleCount;
+            t.calibrated=physicalNoiseStatisticsActive&&(local||finalVisibleVarianceReady||validNoiseChannels==4);
+            t.confidence=t.calibrated?residualSeedConfidence.confidence:0.;
+            for(int ch=0;ch<4;ch++){
+                t.sensor[ch]=local?src->predictedRawVarianceByChannel[ch]:
+                        (finalVisibleVarianceReady?rawVariance[ch]:predictedChannelVariance[ch]);
+                t.visible[ch]=local?src->predictedVisibleVarianceByChannel[ch]:
+                        (finalVisibleVarianceReady?finalVisibleVarianceByChannel[ch]:predictedChannelVariance[ch]);
+                if(!bncam::physical::validVariance(t.sensor[ch])||
+                   !bncam::physical::validVariance(t.visible[ch]))t.calibrated=false;
+            }
+        }
+        return map;
+    }();
+    using NoiseRoute=bncam::physical::Route;
+    const bncam::physical::Kernels* kernels=nullptr;
+    bncam::physical::DemosaicMap reconstruction;
+    const double reconstructionConfidence=residualNoiseState.postDemosaic.confidence;
+    auto reconstructNoise=[&](bool hybrid){
+        auto route=resolvedDemosaicNoiseModel(demosaicResolution.algorithm);
+        if (autoHybridUsedForOutput && !hybrid && demosaicNoiseContext.protectReconstruction) {
+            reconstructionWeights.tiles = {};
+            reconstructionWeights.mean = {demosaicRunStats.sampledMalvar, demosaicRunStats.sampledAmaze,
+                    demosaicRunStats.sampledDirectionEnergy, demosaicRunStats.reconstructionSamples};
+        }
+        kernels=nullptr;
+        if(!reconstructionWeights.mean.count && !hybrid && (route==NoiseRoute::Malvar2004||route==NoiseRoute::Bilinear))
+            kernels=bncam::physical::fixedKernels(rawMap.pattern,route==NoiseRoute::Malvar2004);
+        reconstruction={rawMap.cols,rawMap.rows,{},{}};
+        reconstruction.tiles.reserve(rawMap.tiles.size());
+        std::array<double,192> weights{};
+        std::array<unsigned,192> counts{};
+        if(hybrid && !reconstructionWeights.mean.count){
+            const auto& samples=vulkanDemosaic.residualCandidates;
+            for(size_t i=0;i+7<samples.size();i+=8){
+                float key=samples[i+4];
+                if(!(samples[i+5]>=1&&key>=0&&key<192))continue;
+                int tile=int(key);
+                weights[tile]+=std::clamp(4.f*(key-tile),0.f,1.f);
+                ++counts[tile];
+            }
+        }
+        double prior=demosaicResolution.autoMalvarPrior+demosaicResolution.autoAmazePrior;
+        double confidence=autoHybridUsedForOutput&&!hybrid?
+                bncam::spectra2::propagateDemosaic(residualNoiseState.preDemosaic,route).confidence:
+                reconstructionConfidence;
+        for(int y=0;y<rawMap.rows;y++)for(int x=0;x<rawMap.cols;x++){
+            const auto& raw=rawMap.tiles[y*rawMap.cols+x];
+            int tile=((2*y+1)*12/(2*rawMap.rows))*16+(2*x+1)*16/(2*rawMap.cols);
+            bncam::physical::Cfa v{};
+            for(int ch=0;ch<4;ch++){
+                // Visible already includes LSC. A student posterior already
+                // includes both the merged input and remaining LSC propagation.
+                if (!neuralPosteriorSeedApplied) {
+                    double scale=meta.calibration.physicalFusionVarianceScale;
+                    if(localFusion)scale=merge[merge.size()==768?4*tile+ch:tile];
+                    if(!std::isfinite(scale)||scale<0)scale=1.;
+                    double floor=adcFloor[ch];
+                    if(raw.sensor[ch]>0&&finalVisibleVarianceByChannel[ch]>0)
+                        floor*=raw.visible[ch]/raw.sensor[ch]*rawVariance[ch]/finalVisibleVarianceByChannel[ch];
+                    v[ch]=(raw.visible[ch]+floor)*scale;
+                } else {
+                    v[ch]=neuralPosteriorPostLscVarianceCfa[ch];
+                    if(neuralProductionTrace.remainingLscApplied && raw.calibrated && raw.sensor[ch]>0)
+                        v[ch]=neuralProductionTrace.posteriorMeanVarianceCfa[ch]*
+                                (raw.visible[ch]/raw.sensor[ch]);
+                }
+                v[ch]*=double(spatialExposureNoiseScale)*spatialExposureNoiseScale;
+            }
+            double mix=hybrid?(counts[tile]?weights[tile]/counts[tile]:
+                    (prior>0?demosaicResolution.autoMalvarPrior/prior:.5)):-1.;
+            const double trust = neuralPosteriorSeedApplied ? confidence :
+                    (raw.calibrated ? std::min(raw.confidence,confidence) : 0.);
+            if (reconstructionWeights.mean.count && trust>0 && trust<=1 &&
+                    std::all_of(v.begin(),v.end(),bncam::physical::validVariance)) {
+                const auto& local = reconstructionWeights.tiles[tile];
+                bncam::physical::DemosaicTile t;
+                t.input=v;
+                t.confidence=trust;
+                t.rgb=bncam::physical::protectedCovariance(v[0],.5*(v[1]+v[2]),v[3],
+                        local.count ? local : reconstructionWeights.mean);
+                for (int k=0;k<9;++k) reconstruction.mean.values[k]+=t.rgb.values[k]/rawMap.tiles.size();
+                reconstruction.tiles.push_back(t);
+            } else {
+                reconstruction.add(v,kernels,route,trust,mix);
+            }
+        }
+        residualNoiseState.postDemosaic=bncam::spectra2::makeState("POST_DEMOSAIC_RGB",
+                reconstructionWeights.mean.count?"CFA_ADAPTIVE_SHARED_TAPS":
+                kernels?"CFA_KERNEL_OVERLAP_INTERIOR":hybrid?"SHARED_INPUT_LOCAL_BLEND_PROXY":
+                "ADAPTIVE_ENERGY_PROXY",kernels?"PROPAGATED":"APPROXIMATE",confidence,reconstruction.mean);
+    };
+    reconstructNoise(autoHybridUsedForOutput);
+    SpatialEvidence spatial;
+    spatial.stride=vulkanDemosaic.residualSampleStride;
     residualNoiseState.demosaicPropagationMs = elapsedMs(demosaicPropagationStart);
     if (physicalNoiseStatisticsActive) {
         const auto measuredPostDemosaicStart = IspClock::now();
         residualNoiseState.measuredPostDemosaic = vulkanDemosaicResident
                 ? measureLinearResidualGpuCandidates(
-                        vulkanDemosaic.residualCandidates, "POST_DEMOSAIC_RGB")
-                : measureLinearResidualFlatRegions(linearRgb, "POST_DEMOSAIC_RGB");
+                        vulkanDemosaic.residualCandidates, "POST_DEMOSAIC_RGB",&spatial,
+                        vulkanDemosaic.residualSampleColumns)
+                : measureLinearResidualFlatRegions(linearRgb, "POST_DEMOSAIC_RGB",&spatial);
+        spatial.finish(reconstruction);
         residualNoiseState.measuredPostDemosaicResidualMs = elapsedMs(measuredPostDemosaicStart);
         residualNoiseState.postDemosaicCalibration =
                 bncam::spectra2::comparePredictionToObservation(
@@ -6820,68 +6758,294 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const double ccmOnlyBlueOpponentDirectionalGain = wbRgb[2] > 1.0e-6f
             ? wbCcmBlueOpponentDirectionalGain / static_cast<double>(wbRgb[2]) : 1.0;
 
-    auto baselinePhysicalChroma = bncam::chroma::fromNoiseState(
-            residualNoiseState.postDemosaic, physicalNoiseStatisticsActive);
-    auto baselinePhysicalLuma = bncam::luma::fromNoiseState(
-            residualNoiseState.postDemosaic, physicalNoiseStatisticsActive);
-    // Preserve the physical shutter S/O. Both owners use the actual fused residual.
-    // Student posterior already describes the fused input: never scale it twice.
-    if (!neuralPosteriorSeedApplied) {
-        const float fusionScale = meta.calibration.physicalFusionVarianceScale;
-        baselinePhysicalLuma.varianceY *= fusionScale;
-        baselinePhysicalChroma.y *= fusionScale;
-        baselinePhysicalChroma.rg *= fusionScale;
-        baselinePhysicalChroma.bg *= fusionScale;
-        baselinePhysicalChroma.cross *= fusionScale;
-    }
-    // A render-local field prevents a retry or a second exposure from inheriting fusion gains.
-    SpatialNoiseMap combinedShape;
-    const bool localFusion=!neuralPosteriorSeedApplied && meta.calibration.fusionGrid.size()==192 &&
-        meta.calibration.physicalFusionVarianceScale>0.f && meta.calibration.physicalFusionVarianceScale<1.f;
-    if(localFusion) {
-        auto& map=combinedShape;
-        if(g_spatialNoiseMap.relativePhysicalShape)map=g_spatialNoiseMap;
-        if(!map.relativePhysicalShape){
-            map.gridWidth=16; map.gridHeight=12; map.tileSigma.assign(192,1.f);
-            map.relativePhysicalShape=true;
+    auto baselinePhysicalChroma = bncam::chroma::Model{};
+    bncam::luma::Model baselinePhysicalLuma{};
+    bncam::physical::Maps maps;
+    bncam::physical::View view{&maps,rawWidth,rawHeight};
+    auto projectNoise=[&]{
+        baselinePhysicalLuma=bncam::luma::fromNoiseState(residualNoiseState.postDemosaic,
+                physicalNoiseStatisticsActive&&bncam::luma::debugEnabled.load());
+        baselinePhysicalLuma.adaptiveCoherentLuma=neutralDefaultRaw&&baselinePhysicalLuma.valid();
+        baselinePhysicalChroma=bncam::chroma::fromNoiseState(
+                residualNoiseState.postDemosaic, physicalNoiseStatisticsActive);
+        std::array<float,9> transform{};
+        for(int r=0;r<3;r++)for(int c=0;c<3;c++)transform[r*3+c]=ccm[r*3+c]*wbRgb[c];
+        baselinePhysicalChroma=bncam::chroma::inColorDomain(baselinePhysicalChroma,
+                residualNoiseState.postDemosaic,transform,1.f);
+        maps.build(reconstruction,kernels,baselinePhysicalChroma.transform);
+        const auto& m=baselinePhysicalChroma.transform;
+        bncam::physical::Vec axes[3]{bncam::physical::Y,{},{}};
+        for(int i=0;i<3;i++){
+            axes[1][i]=m[i]-m[3+i];axes[2][i]=m[6+i]-m[3+i];
         }
-        // The global scale is already in both covariances. Replace it locally by ratio.
-        const auto& grid=meta.calibration.fusionGrid;
-        map.maxSigma=0.f;
-        for(int y=0;y<map.gridHeight;y++)for(int x=0;x<map.gridWidth;x++){
-            int k=y*map.gridWidth+x;
-            int tile=((2*y+1)*12/(2*map.gridHeight))*16+(2*x+1)*16/(2*map.gridWidth);
-            map.tileSigma[k]*=std::sqrt(grid[tile]/meta.calibration.physicalFusionVarianceScale);
-            map.maxSigma=std::max(map.maxSigma,map.tileSigma[k]);
+        for(int y=0;y<maps.rows;y++)for(int x=0;x<maps.cols;x++){
+            int k=y*maps.cols+x;
+            const auto& t=spatial.tiles[((2*y+1)*6/maps.rows)*16+(2*x+1)*8/maps.cols];
+            if(t.count<16)continue;
+            const auto& demosaic=reconstruction.tiles[k];
+            const bool fixed=kernels&&demosaic.fixed;
+            auto predicted=fixed?kernels->expectedHighPass(demosaic.input,spatial.stride):demosaic.rgb;
+            for(int c=0;c<3;c++){
+                auto& axis=axes[c];
+                double expected=bncam::physical::project(predicted,axis,axis)*(fixed?1.:1.25);
+                double hp=bncam::physical::project(t.hp,axis,axis)/t.count;
+                if(expected>0&&hp>0){
+                    double match=std::min(expected,hp)/std::max(expected,hp);
+                    if(c==0){
+                        // Directional disagreement at the observer stride
+                        // lowers coarse confidence, never the chroma estimate.
+                        double a=t.horizontal.correlation(),b=t.vertical.correlation();
+                        double spread=std::abs(a-b);
+                        if(t.diagonal.n>=16)
+                            spread=std::max(spread,std::abs(t.diagonal.correlation()-.5*(a+b)));
+                        match*=1.-std::min(1.,spread);
+                    }
+                    maps.tiles[k].spatial[c]=float(match*std::min(1.,t.count/64.));
+                }
+            }
         }
-    }
-    const auto& renderShape=localFusion?combinedShape:g_spatialNoiseMap;
-    if (!bncam::luma::debugEnabled.load()) baselinePhysicalLuma = {};
-    std::array<float,9> chromaColorTransform{};
-    for(int r=0;r<3;++r)for(int c=0;c<3;++c)chromaColorTransform[r*3+c]=ccm[r*3+c]*wbRgb[c];
-    baselinePhysicalChroma=bncam::chroma::inColorDomain(baselinePhysicalChroma,
-            residualNoiseState.postDemosaic,chromaColorTransform,
-            neuralPosteriorSeedApplied?1.f:meta.calibration.physicalFusionVarianceScale);
-    if (baselinePhysicalChroma.valid()) {
-        baselinePhysicalChroma.adaptiveSpatialNoise = true;
-        baselinePhysicalChroma.protectCoherentDetail = true;
+        if (baselinePhysicalChroma.valid()) {
+            baselinePhysicalChroma.adaptiveSpatialNoise = true;
+            baselinePhysicalChroma.protectCoherentDetail = true;
 #if defined(BNCAM_ENABLE_GPU_BENCHMARKS) && BNCAM_ENABLE_GPU_BENCHMARKS
-        if(bncam::chroma::diagnosticMode==bncam::chroma::DiagnosticMode::Baseline04)
-            baselinePhysicalChroma.protectCoherentDetail=false;
-        if(bncam::chroma::diagnosticMode==bncam::chroma::DiagnosticMode::Bypass)
-            baselinePhysicalChroma={};
+            if(bncam::chroma::diagnosticMode==bncam::chroma::DiagnosticMode::Baseline04)
+                baselinePhysicalChroma.protectCoherentDetail=false;
+            if(bncam::chroma::diagnosticMode==bncam::chroma::DiagnosticMode::Bypass)
+                baselinePhysicalChroma={};
 #endif
-    }
-    // The additional flat-region budget is for single-frame default RAW only.
-    baselinePhysicalLuma.adaptiveCoherentLuma = neutralDefaultRaw && baselinePhysicalLuma.valid();
-    // Downstream covariance stays a conservative pre-filter prediction: adaptive support is
-    // data-dependent. Do not claim a measured posterior from a global colour-field variance.
-    bncam::spectra2::NoiseState preWbNoiseState = residualNoiseState.postDemosaic;
-    preWbNoiseState.stage = "POST_BASELINE_CHROMA_RGB";
-    preWbNoiseState.method = "CONSERVATIVE_PRE_FILTER_PHYSICAL_COVARIANCE";
-    preWbNoiseState.status = baselinePhysicalChroma.valid() ? "BASELINE_PHYSICAL_CHROMA"
-            : "PHYSICAL_CHROMA_BYPASS_NO_VALID_NOISE_MODEL";
+        }
+    };
+    projectNoise();
+    // WB and CCM are the only full-resolution color transform before exposure. 8H-E keeps
+    // this transform on Vulkan. If demosaic already ran in the same backend its device-local
+    // RGB is consumed directly; otherwise (temporary Menon fallback) the CPU RGB is uploaded once.
+    double rawRSum = 0.0, rawGSum = 0.0, rawBSum = 0.0;
+    double wbRSum = 0.0, wbGSum = 0.0, wbBSum = 0.0;
+    double ccmRSum = 0.0, ccmGSum = 0.0, ccmBSum = 0.0;
+    std::atomic<std::uint64_t> cpuFallbackHueSatAppliedPixels{0u};
+    std::array<double,12> cpuGains{};
+    auto filterCpu=[&]{
+        if(autoHybridUsedForOutput){
+            reconstructNoise(false);
+            projectNoise();
+        }
+        // Both residual owners read the same immutable demosaic. Chroma preserves
+        // analysis-domain Y; its inverse colour transform need not preserve camera Y.
+        const cv::Mat physicalSource=(neutralDefaultRaw||baselinePhysicalChroma.valid()||baselinePhysicalLuma.valid())
+                ?linearRgb.clone():cv::Mat{};
+        if(baselinePhysicalLuma.valid()||baselinePhysicalChroma.valid()){
+            const auto& src=physicalSource;
+            int w=src.cols,h=src.rows,cols=(w+15)/16;
+            auto read=[&](int x,int y){
+                auto p=src.at<cv::Vec3f>(std::clamp(y,0,h-1),std::clamp(x,0,w-1));
+                return bncam::chroma::Pixel{p[0],p[1],p[2]};
+            };
+            auto shape=[](int,int){return 1.f;};
+            bncam::physical::Pyramid pyramid{w,h,view,baselinePhysicalLuma.valid(),
+                baselinePhysicalChroma.valid(),[&](int x,int y){
+                    auto p=read(x,y);
+                    auto q=bncam::chroma::opponent(bncam::chroma::transformPixel(baselinePhysicalChroma.transform,p));
+                    q[0]=bncam::chroma::opponent(p)[0];
+                    return q;
+                },{}};
+            bool ready=w>=32&&h>=32&&!maps.tiles.empty();
+            if(ready)pyramid.build();
+            std::vector<std::array<float,12>> samples(cols*((h+15)/16));
+            cv::parallel_for_(cv::Range(0,h),[&](const cv::Range& rows){
+                for(int y=rows.start;y<rows.end;y++)for(int x=0;x<w;x++){
+                    auto c=bncam::chroma::filter(x,y,baselinePhysicalChroma,read,shape,
+                            x>=2&&y>=2&&x<w-2&&y<h-2,view);
+                    auto l=bncam::luma::filter(x,y,baselinePhysicalLuma,c.pixel,read,shape,true,view);
+                    auto p=l.pixel;
+                    if(ready){
+                        auto noise=view.chroma(x,y);
+                        noise[0]=view.at(x,y,[](auto& t){return t.luma;})[(x&1)+2*(y&1)];
+                        float protect;
+                        auto lift=pyramid.liftBand(x,y,pyramid.source(x,y),noise,protect);
+                        l.hf*=1.f-protect;l.mid*=1.f-protect;
+                        for(int i=0;i<3;i++)p[i]+=protect*(c.pixel[i]-p[i]);
+                        if(bncam::chroma::finite(lift)){
+                            auto d=bncam::chroma::transformPixel(baselinePhysicalChroma.inverse,
+                                    bncam::chroma::rgb({0.f,lift[1],lift[2]}));
+                            for(int i=0;i<3;i++)p[i]+=lift[0]+d[i];
+                        }
+                    }
+                    linearRgb.at<cv::Vec3f>(y,x)={p[0],p[1],p[2]};
+                    int gx=x/16,gy=y/16;
+                    bool full=(gx+1)*16<=w&&(gy+1)*16<=h;
+                    if((x%16)+16*(y%16)!=(full?(gx*73+gy*151)%256:0))continue;
+                    auto& sample=samples[gy*cols+gx];
+                    sample[0]=l.hf+l.mid;sample[1]=c.redGain;sample[2]=c.blueGain;
+                    if(ready&&full)for(int j=0;j<3;j++){
+                        int n=4>>j;
+                        int k=pyramid.offsetOf(j)+(gy*n+n/2)*(w>>(j+2))+gx*n+n/2;
+                        for(int i=0;i<3;i++)sample[3+j*3+i]=pyramid.nodes[k].gain[i];
+                    }
+                }
+            });
+            cpuGains={};
+            for(auto& a:samples)for(int i=0;i<12;i++)cpuGains[i]+=double(a[i])/samples.size();
+        }
+        ensureDefaultRawSourceConfidence();
+        recoverDefaultRawImage(linearRgb,physicalSource,{wbRgb[0],wbRgb[1],wbRgb[2]});
 
+    };
+    bncam::vulkan::SpectraResidentColorTransformResult vulkanColorTransform{};
+    const auto awbColourTransformStart = IspClock::now();
+    {
+        bncam::vulkan::SpectraResidentColorTransformRequest request{};
+        request.neutralDefaultRaw = neutralDefaultRaw;
+        request.rgbData = linearRgb.empty() ? nullptr : linearRgb.ptr<float>(0);
+        request.frameWidth = static_cast<std::uint32_t>(
+                linearRgb.empty() ? demosaicInputWidth : linearRgb.cols);
+        request.frameHeight = static_cast<std::uint32_t>(
+                linearRgb.empty() ? demosaicInputHeight : linearRgb.rows);
+        request.rowStrideFloats = linearRgb.empty() ? 0u : linearRgb.step1();
+        request.residentDemosaicGeneration = vulkanDemosaic.residentDemosaicGeneration;
+        // 8H-J: do not materialize the ~150 MB post-CCM RGB on the CPU. The resident
+        // scene observer consumes this generation directly and only returns compact samples.
+        request.deferFullReadback = true;
+        request.wbRgb = {wbRgb[0], wbRgb[1], wbRgb[2]};
+        request.preWbCloudCorrectionReady = false;
+        request.baselinePhysicalChroma = baselinePhysicalChroma;
+        request.baselinePhysicalLuma = baselinePhysicalLuma;
+        request.noiseMaps=&maps;
+        for (size_t i = 0; i < request.colorMatrix.size(); ++i) {
+            request.colorMatrix[i] = ccm[i];
+        }
+        request.calibratedHueSatMapEnabled = calibratedHueSatMapActive;
+        if (calibratedHueSatMapActive && calibratedProfile != nullptr) {
+            request.hueSatHueDivisions = static_cast<std::uint32_t>(calibratedProfile->hueDivisions);
+            request.hueSatSaturationDivisions =
+                    static_cast<std::uint32_t>(calibratedProfile->saturationDivisions);
+            request.hueSatValueDivisions = static_cast<std::uint32_t>(calibratedProfile->valueDivisions);
+            request.hueSatEncoding = static_cast<std::uint32_t>(calibratedProfile->encoding);
+            request.hueSatData1 = calibratedProfile->hueSatData1.data();
+            request.hueSatData1FloatCount = calibratedProfile->hueSatData1.size();
+            if (!calibratedProfile->hueSatData2.empty()) {
+                request.hueSatData2 = calibratedProfile->hueSatData2.data();
+                request.hueSatData2FloatCount = calibratedProfile->hueSatData2.size();
+            }
+            request.hueSatWeightFirst = calibratedProfileResolution.hueSatWeightFirst;
+            request.hueSatWeightSecond = calibratedProfileResolution.hueSatWeightSecond;
+        }
+        vulkanColorTransform =
+                bncam::vulkan::VulkanRuntime::instance().executeSpectraResidentAwbCcm(request);
+    }
+    const size_t expectedColorPixels = static_cast<size_t>(demosaicInputWidth) *
+            static_cast<size_t>(demosaicInputHeight);
+    const bool vulkanColorResident = vulkanColorTransform.success &&
+            vulkanColorTransform.residentColorGeneration != 0u;
+    bool cpuColorTransformApplied = false;
+    if (vulkanColorTransform.success) {
+        const double total = static_cast<double>(expectedColorPixels);
+        rawRSum = vulkanColorTransform.rawMean[0] * total;
+        rawGSum = vulkanColorTransform.rawMean[1] * total;
+        rawBSum = vulkanColorTransform.rawMean[2] * total;
+        wbRSum = vulkanColorTransform.wbMean[0] * total;
+        wbGSum = vulkanColorTransform.wbMean[1] * total;
+        wbBSum = vulkanColorTransform.wbMean[2] * total;
+        ccmRSum = vulkanColorTransform.ccmMean[0] * total;
+        ccmGSum = vulkanColorTransform.ccmMean[1] * total;
+        ccmBSum = vulkanColorTransform.ccmMean[2] * total;
+        if (!vulkanColorTransform.outputRgb.empty()) {
+            linearRgb = cv::Mat(
+                    demosaicInputHeight, demosaicInputWidth, CV_32FC3,
+                    vulkanColorTransform.outputRgb.data());
+        }
+    } else {
+        // Typed CPU fallback only. If Vulkan colour processing fails after a resident demosaic,
+        // regenerate the CPU reference once; this is failure recovery, never a normal shadow pass.
+        if (linearRgb.empty()) {
+            if (!materializeRawFinalizeResidentForCpuDemosaic()) {
+                const std::string failure = "PHYSICAL_CHROMA_CPU_RECOVERY_NO_EXACT_FINALIZED_RAW";
+                if (debugOut) *debugOut = failure;
+                ISP_LOGE("%s", failure.c_str());
+                return jpegData;
+            }
+            linearRgb = runCpuDemosaicFallback();
+            vulkanDemosaicResident = false;
+        }
+        filterCpu();
+        std::mutex colorStatsMutex;
+        cv::parallel_for_(cv::Range(0, linearRgb.rows), [&](const cv::Range& range) {
+            double localRawR = 0.0, localRawG = 0.0, localRawB = 0.0;
+            double localWbR = 0.0, localWbG = 0.0, localWbB = 0.0;
+            double localCcmR = 0.0, localCcmG = 0.0, localCcmB = 0.0;
+            for (int y = range.start; y < range.end; ++y) {
+                cv::Vec3f* row = linearRgb.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < linearRgb.cols; ++x) {
+                    const cv::Vec3f input = row[x];
+                    localRawR += input[0];
+                    localRawG += input[1];
+                    localRawB += input[2];
+
+                    const cv::Vec3f rawForWb = input;
+                    const float wbR = rawForWb[0] * wbRgb[0];
+                    const float wbG = rawForWb[1] * wbRgb[1];
+                    const float wbB = rawForWb[2] * wbRgb[2];
+                    localWbR += wbR;
+                    localWbG += wbG;
+                    localWbB += wbB;
+
+                    const float signedR = ccm[0] * wbR + ccm[1] * wbG + ccm[2] * wbB;
+                    const float signedG = ccm[3] * wbR + ccm[4] * wbG + ccm[5] * wbB;
+                    const float signedB = ccm[6] * wbR + ccm[7] * wbG + ccm[8] * wbB;
+                    bncam::highlight::Rgb profileInput{signedR, signedG, signedB};
+                    if (neutralDefaultRaw) {
+                        const auto evidence = defaultRawConfidence(x, y);
+                        const auto safe = bncam::highlight::applyClippingAwareHighlightColor(profileInput, evidence);
+                        profileInput = safe.rgb;
+                        if (safe.applied) defaultRawCpuNeutralizedPixels.fetch_add(1u, std::memory_order_relaxed);
+                        if (evidence.reduced) defaultRawCpuConfidenceReducedPixels.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    if (calibratedHueSatMapCpuReady) {
+                        bool hsmApplied = false;
+                        const auto corrected = bncam::color::rawCameraApplyCalibratedHueSatMapLinearSrgb(
+                                calibratedHueSatMapCpu,
+                                {profileInput.r, profileInput.g, profileInput.b},
+                                &hsmApplied);
+                        if (hsmApplied) {
+                            profileInput = {corrected[0], corrected[1], corrected[2]};
+                            cpuFallbackHueSatAppliedPixels.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                    const auto safe = bncam::color::preserveSignedSceneColor(profileInput);
+                    const cv::Vec3f rendered(safe.rgb.r,safe.rgb.g,safe.rgb.b);
+                    // Keep Phase-8 matrix statistics in the linear post-matrix/pre-HSM domain
+                    // on both GPU and failure-only CPU routes. The scene observer later sees
+                    // the actual calibrated profile output.
+                    localCcmR += std::max(0.0f, signedR);
+                    localCcmG += std::max(0.0f, signedG);
+                    localCcmB += std::max(0.0f, signedB);
+
+                    row[x] = rendered;
+                }
+            }
+            std::lock_guard<std::mutex> lock(colorStatsMutex);
+            rawRSum += localRawR;
+            rawGSum += localRawG;
+            rawBSum += localRawB;
+            wbRSum += localWbR;
+            wbGSum += localWbG;
+            wbBSum += localWbB;
+            ccmRSum += localCcmR;
+            ccmGSum += localCcmG;
+            ccmBSum += localCcmB;
+        });
+
+        cpuColorTransformApplied = true;
+    }
+    const float awbColourTransformMs = elapsedMs(awbColourTransformStart);
+    const auto posterior=bncam::physical::residualNoise(maps,
+            vulkanColorTransform.success?vulkanColorTransform.sampledGains:cpuGains);
+    const auto& amp=posterior.amplitude;
+    const bool domain=baselinePhysicalChroma.colorDomain;
+    auto preWbNoiseState=residualNoiseState.postDemosaic;
+    if(amp[0]<1.||(!domain&&(amp[1]<1.||amp[2]<1.)))
+        preWbNoiseState=bncam::spectra2::propagateOpponentGains(preWbNoiseState,
+                amp[0],domain?1.:amp[1],domain?1.:amp[2],
+                "POST_DENOISE_CAMERA_RGB","MULTISCALE_RESIDUAL",1.);
     const auto awbPropagationStart = IspClock::now();
     residualNoiseState.postAwb = bncam::spectra2::propagateAwb(
             preWbNoiseState,
@@ -6898,6 +7062,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             "POST_COLOUR_MATRIX_RGB"
     );
 
+    if(domain&&(amp[1]<1.||amp[2]<1.))
+        residualNoiseState.postColourTransform=bncam::spectra2::propagateOpponentGains(
+                residualNoiseState.postColourTransform,1.,amp[1],amp[2],"POST_COLOUR_MATRIX_RGB",
+                "MULTISCALE_OPPONENT_RESIDUAL",1.);
     // Phase 6: the calibrated DNG HueSatMap is nonlinear and runs after the paired matrix in the
     // production colour shader. Propagate the residual model through that exact profile too. The
     // compact CPU reference below evaluates only 108 profile-domain samples; it never materializes
@@ -6977,226 +7145,6 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         return u * u * (3.0f - 2.0f * u);
     };
 
-
-
-    // WB and CCM are the only full-resolution color transform before exposure. 8H-E keeps
-    // this transform on Vulkan. If demosaic already ran in the same backend its device-local
-    // RGB is consumed directly; otherwise (temporary Menon fallback) the CPU RGB is uploaded once.
-    double rawRSum = 0.0, rawGSum = 0.0, rawBSum = 0.0;
-    double wbRSum = 0.0, wbGSum = 0.0, wbBSum = 0.0;
-    double ccmRSum = 0.0, ccmGSum = 0.0, ccmBSum = 0.0;
-    std::atomic<std::uint64_t> cpuFallbackHueSatAppliedPixels{0u};
-    auto applyResidualBands=[&](){
-        const int levels=baselinePhysicalChroma.residualLevels(linearRgb.cols,linearRgb.rows,
-                renderShape.relativePhysicalShape?renderShape.maxSigma:1.f);
-        if(levels) {
-            bncam::chroma::ResidualBands bands{linearRgb,linearRgb.cols,linearRgb.rows,
-                .5f*(baselinePhysicalChroma.rg+baselinePhysicalChroma.bg),[&](int x,int y){
-                    return !renderShape.relativePhysicalShape?1.f:
-                        bncam::physical::spatialSigma(x,y,linearRgb.cols,linearRgb.rows,
-                        renderShape.gridWidth,renderShape.gridHeight,renderShape.tileSigma.data());
-                },{},{}};
-            bands.run(levels);
-        }
-    };
-    bncam::vulkan::SpectraResidentColorTransformResult vulkanColorTransform{};
-    const auto awbColourTransformStart = IspClock::now();
-    {
-        bncam::vulkan::SpectraResidentColorTransformRequest request{};
-        request.neutralDefaultRaw = neutralDefaultRaw;
-        request.rgbData = linearRgb.empty() ? nullptr : linearRgb.ptr<float>(0);
-        request.frameWidth = static_cast<std::uint32_t>(
-                linearRgb.empty() ? demosaicInputWidth : linearRgb.cols);
-        request.frameHeight = static_cast<std::uint32_t>(
-                linearRgb.empty() ? demosaicInputHeight : linearRgb.rows);
-        request.rowStrideFloats = linearRgb.empty() ? 0u : linearRgb.step1();
-        request.residentDemosaicGeneration = vulkanDemosaic.residentDemosaicGeneration;
-        // 8H-J: do not materialize the ~150 MB post-CCM RGB on the CPU. The resident
-        // scene observer consumes this generation directly and only returns compact samples.
-        request.deferFullReadback = true;
-        request.wbRgb = {wbRgb[0], wbRgb[1], wbRgb[2]};
-        request.preWbCloudCorrectionReady = false;
-        request.baselinePhysicalChroma = baselinePhysicalChroma;
-        request.baselinePhysicalLuma = baselinePhysicalLuma;
-        if (renderShape.relativePhysicalShape) {
-            request.physicalSpatialSigma = renderShape.tileSigma.data();
-            request.physicalSpatialColumns = renderShape.gridWidth;
-            request.physicalSpatialRows = renderShape.gridHeight;
-        }
-        for (size_t i = 0; i < request.colorMatrix.size(); ++i) {
-            request.colorMatrix[i] = ccm[i];
-        }
-        request.calibratedHueSatMapEnabled = calibratedHueSatMapActive;
-        if (calibratedHueSatMapActive && calibratedProfile != nullptr) {
-            request.hueSatHueDivisions = static_cast<std::uint32_t>(calibratedProfile->hueDivisions);
-            request.hueSatSaturationDivisions =
-                    static_cast<std::uint32_t>(calibratedProfile->saturationDivisions);
-            request.hueSatValueDivisions = static_cast<std::uint32_t>(calibratedProfile->valueDivisions);
-            request.hueSatEncoding = static_cast<std::uint32_t>(calibratedProfile->encoding);
-            request.hueSatData1 = calibratedProfile->hueSatData1.data();
-            request.hueSatData1FloatCount = calibratedProfile->hueSatData1.size();
-            if (!calibratedProfile->hueSatData2.empty()) {
-                request.hueSatData2 = calibratedProfile->hueSatData2.data();
-                request.hueSatData2FloatCount = calibratedProfile->hueSatData2.size();
-            }
-            request.hueSatWeightFirst = calibratedProfileResolution.hueSatWeightFirst;
-            request.hueSatWeightSecond = calibratedProfileResolution.hueSatWeightSecond;
-        }
-        vulkanColorTransform =
-                bncam::vulkan::VulkanRuntime::instance().executeSpectraResidentAwbCcm(request);
-    }
-    const size_t expectedColorPixels = static_cast<size_t>(demosaicInputWidth) *
-            static_cast<size_t>(demosaicInputHeight);
-    const bool vulkanColorResident = vulkanColorTransform.success &&
-            vulkanColorTransform.residentColorGeneration != 0u;
-    bool cpuColorTransformApplied = false;
-    if (vulkanColorTransform.success) {
-        const double total = static_cast<double>(expectedColorPixels);
-        rawRSum = vulkanColorTransform.rawMean[0] * total;
-        rawGSum = vulkanColorTransform.rawMean[1] * total;
-        rawBSum = vulkanColorTransform.rawMean[2] * total;
-        wbRSum = vulkanColorTransform.wbMean[0] * total;
-        wbGSum = vulkanColorTransform.wbMean[1] * total;
-        wbBSum = vulkanColorTransform.wbMean[2] * total;
-        ccmRSum = vulkanColorTransform.ccmMean[0] * total;
-        ccmGSum = vulkanColorTransform.ccmMean[1] * total;
-        ccmBSum = vulkanColorTransform.ccmMean[2] * total;
-        if (!vulkanColorTransform.outputRgb.empty()) {
-            linearRgb = cv::Mat(
-                    demosaicInputHeight, demosaicInputWidth, CV_32FC3,
-                    vulkanColorTransform.outputRgb.data());
-        }
-    } else {
-        // Typed CPU fallback only. If Vulkan colour processing fails after a resident demosaic,
-        // regenerate the CPU reference once; this is failure recovery, never a normal shadow pass.
-        if (linearRgb.empty()) {
-            if (!materializeRawFinalizeResidentForCpuDemosaic()) {
-                const std::string failure = "PHYSICAL_CHROMA_CPU_RECOVERY_NO_EXACT_FINALIZED_RAW";
-                if (debugOut) *debugOut = failure;
-                ISP_LOGE("%s", failure.c_str());
-                return jpegData;
-            }
-            linearRgb = runCpuDemosaicFallback();
-            vulkanDemosaicResident = false;
-        }
-        // Both residual owners read the same immutable demosaic. Chroma preserves
-        // analysis-domain Y; its inverse colour transform need not preserve camera Y.
-        const cv::Mat physicalSource=(neutralDefaultRaw||baselinePhysicalChroma.valid()||baselinePhysicalLuma.valid())
-                ?linearRgb.clone():cv::Mat{};
-        // Typed GPU failure recovery uses the same immutable-input chroma estimator once.
-        if (baselinePhysicalChroma.valid()) {
-            const cv::Mat& source = physicalSource;
-            cv::parallel_for_(cv::Range(0, linearRgb.rows), [&](const cv::Range& rows) {
-                auto read = [&](int x,int y) {
-                    const auto p=source.at<cv::Vec3f>(std::clamp(y,0,source.rows-1),std::clamp(x,0,source.cols-1));
-                    return bncam::chroma::Pixel{p[0],p[1],p[2]};
-                };
-                auto shape = [&](int x,int y) {
-                    if (!renderShape.relativePhysicalShape) return 1.f;
-                    return bncam::physical::spatialSigma(x,y,source.cols,source.rows,
-                            renderShape.gridWidth,renderShape.gridHeight,
-                            renderShape.tileSigma.data());
-                };
-                for(int y=rows.start;y<rows.end;++y) for(int x=0;x<source.cols;++x) {
-                    auto p=bncam::chroma::filter(x,y,baselinePhysicalChroma,read,shape,
-                            x>=2&&y>=2&&x<source.cols-2&&y<source.rows-2).pixel;
-                    linearRgb.at<cv::Vec3f>(y,x)={p[0],p[1],p[2]};
-                }
-            });
-        }
-        if (baselinePhysicalLuma.valid()) {
-            const cv::Mat& source = physicalSource;
-            cv::parallel_for_(cv::Range(0, source.rows), [&](const cv::Range& rows) {
-                auto read = [&](int x,int y) {
-                    auto p=source.at<cv::Vec3f>(std::clamp(y,0,source.rows-1),std::clamp(x,0,source.cols-1));
-                    return bncam::luma::Pixel{p[0],p[1],p[2]};
-                };
-                auto shape = [&](int x,int y) {
-                    if (!renderShape.relativePhysicalShape) return 1.f;
-                    return bncam::physical::spatialSigma(x,y,source.cols,source.rows,
-                            renderShape.gridWidth,renderShape.gridHeight,
-                            renderShape.tileSigma.data());
-                };
-                for(int y=rows.start;y<rows.end;++y) for(int x=0;x<source.cols;++x) {
-                    auto current=linearRgb.at<cv::Vec3f>(y,x);
-                    auto p=bncam::luma::filter(x,y,baselinePhysicalLuma,
-                            bncam::luma::Pixel{current[0],current[1],current[2]},read,shape).pixel;
-                    linearRgb.at<cv::Vec3f>(y,x)={p[0],p[1],p[2]};
-                }
-            });
-        }
-        ensureDefaultRawSourceConfidence();
-        recoverDefaultRawImage(linearRgb,physicalSource,{wbRgb[0],wbRgb[1],wbRgb[2]});
-        std::mutex colorStatsMutex;
-        cv::parallel_for_(cv::Range(0, linearRgb.rows), [&](const cv::Range& range) {
-            double localRawR = 0.0, localRawG = 0.0, localRawB = 0.0;
-            double localWbR = 0.0, localWbG = 0.0, localWbB = 0.0;
-            double localCcmR = 0.0, localCcmG = 0.0, localCcmB = 0.0;
-            for (int y = range.start; y < range.end; ++y) {
-                cv::Vec3f* row = linearRgb.ptr<cv::Vec3f>(y);
-                for (int x = 0; x < linearRgb.cols; ++x) {
-                    const cv::Vec3f input = row[x];
-                    localRawR += input[0];
-                    localRawG += input[1];
-                    localRawB += input[2];
-
-                    const cv::Vec3f rawForWb = input;
-                    const float wbR = rawForWb[0] * wbRgb[0];
-                    const float wbG = rawForWb[1] * wbRgb[1];
-                    const float wbB = rawForWb[2] * wbRgb[2];
-                    localWbR += wbR;
-                    localWbG += wbG;
-                    localWbB += wbB;
-
-                    const float signedR = ccm[0] * wbR + ccm[1] * wbG + ccm[2] * wbB;
-                    const float signedG = ccm[3] * wbR + ccm[4] * wbG + ccm[5] * wbB;
-                    const float signedB = ccm[6] * wbR + ccm[7] * wbG + ccm[8] * wbB;
-                    bncam::highlight::Rgb profileInput{signedR, signedG, signedB};
-                    if (neutralDefaultRaw) {
-                        const auto evidence = defaultRawConfidence(x, y);
-                        const auto safe = bncam::highlight::applyClippingAwareHighlightColor(profileInput, evidence);
-                        profileInput = safe.rgb;
-                        if (safe.applied) defaultRawCpuNeutralizedPixels.fetch_add(1u, std::memory_order_relaxed);
-                        if (evidence.reduced) defaultRawCpuConfidenceReducedPixels.fetch_add(1u, std::memory_order_relaxed);
-                    }
-                    if (calibratedHueSatMapCpuReady) {
-                        bool hsmApplied = false;
-                        const auto corrected = bncam::color::rawCameraApplyCalibratedHueSatMapLinearSrgb(
-                                calibratedHueSatMapCpu,
-                                {profileInput.r, profileInput.g, profileInput.b},
-                                &hsmApplied);
-                        if (hsmApplied) {
-                            profileInput = {corrected[0], corrected[1], corrected[2]};
-                            cpuFallbackHueSatAppliedPixels.fetch_add(1u, std::memory_order_relaxed);
-                        }
-                    }
-                    const auto safe = bncam::color::preserveSignedSceneColor(profileInput);
-                    const cv::Vec3f rendered(safe.rgb.r,safe.rgb.g,safe.rgb.b);
-                    // Keep Phase-8 matrix statistics in the linear post-matrix/pre-HSM domain
-                    // on both GPU and failure-only CPU routes. The scene observer later sees
-                    // the actual calibrated profile output.
-                    localCcmR += std::max(0.0f, signedR);
-                    localCcmG += std::max(0.0f, signedG);
-                    localCcmB += std::max(0.0f, signedB);
-
-                    row[x] = rendered;
-                }
-            }
-            std::lock_guard<std::mutex> lock(colorStatsMutex);
-            rawRSum += localRawR;
-            rawGSum += localRawG;
-            rawBSum += localRawB;
-            wbRSum += localWbR;
-            wbGSum += localWbG;
-            wbBSum += localWbB;
-            ccmRSum += localCcmR;
-            ccmGSum += localCcmG;
-            ccmBSum += localCcmB;
-        });
-        applyResidualBands();
-        cpuColorTransformApplied = true;
-    }
-    const float awbColourTransformMs = elapsedMs(awbColourTransformStart);
     if (physicalNoiseStatisticsActive) {
         const auto measuredPostColourTransformStart = IspClock::now();
         residualNoiseState.measuredPostColourTransform = vulkanColorTransform.success
@@ -7344,11 +7292,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             return;
         }
 
-        // Typed failure path uses an immutable demosaic snapshot for neighbour transport.
-        if(neutralDefaultRaw) {
-            const cv::Mat source=linearRgb.clone();
-            recoverDefaultRawImage(linearRgb,source,{wbRgb[0],wbRgb[1],wbRgb[2]});
-        }
+        filterCpu();
         const std::array<float, 9> phase9Ccm{
                 ccm[0], ccm[1], ccm[2],
                 ccm[3], ccm[4], ccm[5],
@@ -7471,7 +7415,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         phase9ColorDebug.calibratedHueSatMapWeightSecond =
                 calibratedProfileResolution.hueSatWeightSecond;
         phase9ColorDebug.cpuFallbackMs = elapsedMs(phase9CpuStart);
-        applyResidualBands();
+
         cpuColorTransformApplied = true;
     };
 
@@ -8151,12 +8095,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     // Phase 12 remains the explicit profile-owned perceptual/output detail stage. Automatic
     // Phase-11 capture detail is retired; with all profile detail controls at zero this policy is
     // exact identity by contract.
-    // With only aggregate telemetry, bound the unresolved overlap by
-    // retaining a common mode. No measured correction means unity gain.
-    const double appliedY=vulkanColorTransform.success && baselinePhysicalLuma.valid()
-            ? vulkanColorTransform.lumaHfAuthority+vulkanColorTransform.lumaMidAuthority : 0.;
-    const float fineRatio=float(std::sqrt(bncam::residual::bandPowerRatio(0,0,appliedY,.5)));
-    const float mediumRatio=1.f/fineRatio;
+    const float fineRatio=float(std::clamp(posterior.fine[0]/std::max(1.e-8,amp[0]),.5,2.));
+    const float mediumRatio=float(std::clamp(posterior.fine[0]>0?
+            posterior.octave[1][0]/posterior.fine[0]:1.,.5,2.));
     const float phase12DisplayLumaSigma=float(std::sqrt(postToneVarianceY))*fineRatio;
     const bool displayModel=physicalNoiseStatisticsActive && postToneVarianceY>0 &&
             std::isfinite(postToneVarianceY) && !sceneRgbSamples.empty();
@@ -9212,6 +9153,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; fallbackOccurred=" << (demosaicResolution.fallbackOccurred ? "true" : "false")
             << "; fallbackReason=" << demosaicResolution.fallbackReason
             << "; autoSceneAnalysisUsed=" << (demosaicResolution.autoSceneAnalysisUsed ? "true" : "false")
+            << ";autoSceneSignalDomain=linear_mosaic;autoSceneStatisticsSource="
+            << (vulkanRawFinalize.autoSceneMetricsReady?"Vulkan":"CPU")
+            << ";autoSceneCfaCoverage=" << (demosaicResolution.autoSampleCount>0?"complete_cells":"unavailable")
+            << ";autoSceneValidSamples=" << demosaicResolution.autoSampleCount
             << "; autoSampleCount=" << demosaicResolution.autoSampleCount
             << "; autoMedianSignal=" << demosaicResolution.autoMedianSignal
             << "; autoMeanGradient=" << demosaicResolution.autoMeanGradient
@@ -9394,15 +9339,22 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; spectraResidualAlignmentConfidence=" << residualNoiseState.alignmentConfidence
             << formatPropagationStateFields("spectraPreDemosaic", residualNoiseState.preDemosaic)
             << "; baselinePhysicalLuma={enabled=" << (baselinePhysicalLuma.valid()?"true":"false")
-            << ";spectraIndependent=true;inputDomain=POST_PHYSICAL_CHROMA_LINEAR_RGB;noiseModel=PHYSICAL_SO_PROPAGATED"
+            << ";spectraIndependent=true;inputDomain=IMMUTABLE_POST_DEMOSAIC_LINEAR_RGB;noiseModel=PHYSICAL_SO_PROPAGATED"
             << ";status=" << (baselinePhysicalLuma.valid()?"PHYSICAL_LUMA_ACTIVE":
                 (!bncam::luma::debugEnabled.load()?"PHYSICAL_LUMA_DEBUG_BYPASS":"PHYSICAL_LUMA_BYPASS_NO_VALID_NOISE_MODEL"))
             << ";gpuExecuted=" << (vulkanColorTransform.baselinePhysicalLumaApplied?"true":"false")
             << ";predictedSigmaY=" << std::sqrt(baselinePhysicalLuma.varianceY)
             << ";modelConfidence=" << baselinePhysicalLuma.confidence
             << ";localFusionVariance=" << localFusion
-            << ";residualChromaLevels=" << baselinePhysicalChroma.residualLevels(demosaicInputWidth,demosaicInputHeight,
-                    renderShape.relativePhysicalShape?renderShape.maxSigma:1.f)
+            << ";residualRmsY=" << amp[0] << ";residualRmsRG=" << amp[1] << ";residualRmsBG=" << amp[2]
+            << ";residualRmsDefinition=PREDICTED_SIGMA_OUT_OVER_IN"
+            << ";predictedBandRmsY=" << posterior.fine[0] << "," << posterior.octave[1][0]
+            << "," << posterior.octave[2][0] << "," << posterior.octave[3][0]
+            << ";predictedBandRmsRG=" << posterior.fine[1] << "," << posterior.octave[1][1]
+            << "," << posterior.octave[2][1] << "," << posterior.octave[3][1]
+            << ";predictedBandRmsBG=" << posterior.fine[2] << "," << posterior.octave[1][2]
+            << "," << posterior.octave[2][2] << "," << posterior.octave[3][2]
+            << ";residualMediumVarianceY=" << posterior.remaining[1][0]
             << ";fusionVarianceScale=" << meta.calibration.physicalFusionVarianceScale
             << ";posteriorAlreadyIncludesFusion=" << (neuralPosteriorSeedApplied?"true":"false")
             << ";adaptiveNoisePressureMean=" << vulkanColorTransform.lumaNoisePressureMean
@@ -9661,20 +9613,25 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; spectraUnattributedProcessingMs=" << spectraUnattributedMs
             << "; rawIspAccountedMs=" << rawIspAccountedMs
             << "; rawIspUnattributedMs=" << rawIspUnattributedMs
-            << "; spatialNoiseMapGridWidth=" << g_spatialNoiseMap.gridWidth
-            << "; spatialNoiseMapGridHeight=" << g_spatialNoiseMap.gridHeight
-            << "; spatialNoiseMapMinSigma=" << g_spatialNoiseMap.minSigma
-            << "; spatialNoiseMapMeanSigma=" << g_spatialNoiseMap.meanSigma
-            << "; spatialNoiseMapMaxSigma=" << g_spatialNoiseMap.maxSigma
-            << "; spatialNoiseMapRelativePhysicalShape=" << (g_spatialNoiseMap.relativePhysicalShape ? "true" : "false")
-            << "; spatialNoiseMapLensShadingSquaredIncluded=" << (g_spatialNoiseMap.lensShadingSquaredIncluded ? "true" : "false")
-            << "; spatialNoiseMapAuthority=" << g_spatialNoiseMap.authority
-            << "; physicalSpatialNoiseShapeInstalled=" << (physicalSpatialNoiseShapeInstalled ? "true" : "false")
+            << "; spatialNoiseMapGridWidth=" << rawStatsMap.gridWidth
+            << "; spatialNoiseMapGridHeight=" << rawStatsMap.gridHeight
+            << "; spatialNoiseMapMinSigma=" << rawStatsMap.minSigma
+            << "; spatialNoiseMapMeanSigma=" << rawStatsMap.meanSigma
+            << "; spatialNoiseMapMaxSigma=" << rawStatsMap.maxSigma
+            << "; rawVarianceGrid=" << rawMap.cols << "x" << rawMap.rows
+            << "; rawSensorModel=" << rawStatsMap.authority
+            << "; visibleNoiseSource=" << (neuralPosteriorSeedApplied?"NEURAL_POSTERIOR_PLUS_REMAINING_LSC":
+                finalVisibleVarianceReady?"CAMERA2_SENSOR_NOISE_PROFILE_PLUS_PER_CHANNEL_LENS_SHADING_GAIN_SQUARED":
+                "SENSOR_VARIANCE_FALLBACK")
+            << "; spatialResidualTiles=" << spatial.valid << "; spatialSampleLag=" << spatial.stride
+            << "; flatRowCorrelation=" << spatial.row << "; flatColumnCorrelation=" << spatial.column
+            << "; flatDiagonalCorrelation=" << spatial.diagonal << "; flatClustering=" << spatial.clustering
+            << "; flatResidualConsistency=" << spatial.consistency
             << "; postDemosaicAbsoluteNoiseAuthority=PROPAGATED_RESIDUAL_COVARIANCE"
             << "; sensorNoiseProfileIsoExposureRescaled=false"
             << "; spatialExposureNoiseScaleRms=" << spatialExposureNoiseScale
             << "; spatialExposureMeanGainSquared=" << spatialExposureMeanGainSquared
-            << "; noiseMapCoordinateSpace=" << g_spatialNoiseMap.rawWidth << "x" << g_spatialNoiseMap.rawHeight
+            << "; noiseMapCoordinateSpace=" << rawStatsMap.rawWidth << "x" << rawStatsMap.rawHeight
             << "; frameIso=" << actualIso
             << "; absoluteMeanLumaSigma=" << g_threadLocalIspStats.absoluteMeanLumaSigma
             << "; absoluteMeanChromaSigma=" << g_threadLocalIspStats.absoluteMeanChromaSigma
@@ -9686,7 +9643,18 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase8NoisePropagationActive="
             << (toneNoisePropagationRequired ? "true" : "false")
             << "; rawZeroDenoiseNeuralProductionPath=PROFILE_GATED"
-            << "; rawZeroDenoiseNeuralPixelMutation=false"
+            << "; physicalNoiseUsedForNeuralConditioning=" << (physicalNoiseUsedForNeuralConditioning ? "true" : "false")
+            << "; spectraNeuralConditioningValid=" << (neuralConditioningValid ? "true" : "false")
+            << "; phase8NeuralDenoiseEnabled=" << (meta.calibration.spectraProcessingMode != 0 ? "true" : "false")
+            << "; phase8NeuralPixelMutation=" << (neuralOutputUsed ? "true" : "false")
+            << "; phase8NeuralBypassReason=" << bncam::spectra::neural::neuralBypassReasonName(neuralProductionTrace.bypassReason)
+            << "; spectraNeuralFailureCodeName=" << bncam::spectra::neural::neuralBackendFailureCodeName(neuralProductionTrace.failureCode)
+            << "; spectraNeuralModelAvailable=" << (neuralProductionTrace.exactPreflightBypass &&
+                    meta.calibration.spectraProcessingMode == 0 ? "not checked" :
+                    (neuralProductionTrace.modelAvailable ? "true" : "false"))
+            << "; spectraNeuralAttempted=" << (neuralProductionTrace.attempted ? "true" : "false")
+            << "; spectraNeuralPublished=" << (neuralProductionTrace.neuralPublished ? "true" : "false")
+            << "; spectraNeuralStatus=" << neuralProductionTrace.status
             << "; residualSeedConfidence=" << residualSeedConfidence.confidence
             << "; residualSeedConfidenceStatus=" << residualSeedConfidence.status
             << "; residualSeedConfidenceMethod=" << residualSeedConfidence.method
@@ -10469,15 +10437,16 @@ std::string IspCore::validateNoiseModelImplementation(
     };
 
     IspFrameMetadata off = metadataFor(0, highNoiseSo);
-    sampleNoiseModelFromProductionRaw(raw, off);
+    RawNoiseSummary rawStatsMap;
+    sampleNoiseModelFromProductionRaw(raw, off, rawStatsMap);
     const size_t offSamples = g_threadLocalIspStats.sensorNoiseVarianceSamples;
 
     IspFrameMetadata low = metadataFor(1, lowNoiseSo);
-    sampleNoiseModelFromProductionRaw(raw, low);
+    sampleNoiseModelFromProductionRaw(raw, low, rawStatsMap);
     const ThreadLocalIspStats lowStats = g_threadLocalIspStats;
 
     IspFrameMetadata high = metadataFor(1, highNoiseSo);
-    sampleNoiseModelFromProductionRaw(raw, high);
+    sampleNoiseModelFromProductionRaw(raw, high, rawStatsMap);
     const ThreadLocalIspStats highStats = g_threadLocalIspStats;
 
     NativeRenderQualityConfig spectraConfig{};

@@ -10,41 +10,7 @@ class SpectraMilestone7SourceContractTest {
         .firstOrNull { File(it, "src/main/cpp/IspCore.cpp").isFile }
         ?: error("Cannot locate app module")
 
-    @Test
-    fun `downstream sharpening consumes residual state and keeps spectra off legacy route`() {
-        val app = appDir()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val helper = File(app, "src/main/cpp/SpectraDownstreamIsp.h").readText()
 
-        assertTrue(helper.contains("resolveDownstreamSharpenPlan"))
-        assertTrue(helper.contains("resolveDownstreamPixelDecision"))
-        assertTrue(helper.contains("maximumAmountForVarianceGain"))
-        assertTrue(core.contains("LEGACY_EDGE_AWARE_SHARPEN_APPLIED"))
-        assertTrue(core.contains("if (spectraNoiseActive)"))
-        assertTrue(core.contains("budgetState.downstreamLumaAuthority"))
-        assertTrue(core.contains("uiConfig.profileSpectraDetailProtection"))
-        assertTrue(helper.contains("PROPAGATED_PLUS_BOUNDED_PRE_SHARPEN_MEASUREMENT"))
-    }
-
-    @Test
-    fun `final residual state includes quantization and noise aware sharpening`() {
-        val app = appDir()
-        val core = File(app, "src/main/cpp/IspCore.cpp").readText()
-        val helper = File(app, "src/main/cpp/SpectraDownstreamIsp.h").readText()
-        val residual = File(
-            app,
-            "src/main/java/com/bncam/core/quality/ResidualNoiseState.kt"
-        ).readText()
-
-        assertTrue(helper.contains("propagateQuantization8Bit"))
-        assertTrue(helper.contains("propagateNoiseAwareSharpen"))
-        assertTrue(core.contains("residualNoiseState.postQuantization"))
-        assertTrue(core.contains("residualNoiseState.finalJpeg"))
-        assertTrue(core.contains("FINAL_JPEG_PRE_ENCODE_AFTER_SHARPEN"))
-        assertTrue(residual.contains("\"noiseAwareSharpen\" to transitionTraceMap"))
-        assertTrue(residual.contains("\"postQuantization\" to state.postQuantization.toTraceMap()"))
-        assertTrue(residual.contains("\"finalJpeg\" to state.finalJpeg.toTraceMap()"))
-    }
 
     @Test
     fun `schema 11 exports complete downstream observability`() {

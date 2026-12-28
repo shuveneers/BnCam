@@ -1157,6 +1157,17 @@ class ShotLogger(
             kv("Folder", currentPublicFolderName)
             return@buildString
         }
+        // Preserve master boundaries when independent JPEG and DNG builds have
+        // identical metric keys. Keep the compact map machine readable.
+        pipelineEvents.asSequence().map { it.group }
+            .filter { it == "RAW Master" || it.startsWith("RAW Master ") }.distinct()
+            .forEach { group ->
+                section(group)
+                eventsLatestFor(group).forEach { event ->
+                    if (event.key == "rawSpatialMap16x12") appendLine("rawSpatialMap16x12=" + event.value)
+                    else kv(event.key,event.value)
+                }
+            }
         section("ISP Identity")
         kv("Folder", currentPublicFolderName)
         kv("Frame source", payload?.bufferFormat ?: "pending")
@@ -2524,4 +2535,50 @@ class ShotLogger(
         }
     }
 
+}
+
+/** Optional, app-private diagnostic artifact. No managed RAW16 materialization. */
+internal fun exportRawMaster(owner: com.bncam.core.isp.raw.NativeRaw16Buffer, data: Map<String, Any?>, stats: Map<String,String>) {
+    val id = owner.masterId
+    com.bncam.core.engine.ImageUtils.exactRawDirectory?.let { root ->
+        kotlin.runCatching {
+            val dir = File(root,id).apply { mkdirs() }
+            val file = File(dir,"master.raw16le")
+            owner.withDirectBuffer { bytes ->
+                file.outputStream().channel.use { channel ->
+                    while (bytes.hasRemaining()) check(channel.write(bytes)>0)
+                }
+            }
+            check(file.length() == owner.byteCount.toLong())
+            File(dir,"master.json").writeText(org.json.JSONObject(data).put("native",org.json.JSONObject(stats))
+                .put("grid16x12",owner.spatialMap).toString(2))
+        }.onFailure { android.util.Log.w("RawExport","Diagnostic write failed", it) }
+    }
+}
+
+/** Only a complete, byte-for-byte comparison can prove independent payload equality. */
+internal fun exportedMastersEqual(a: com.bncam.core.isp.raw.RawMasterLineage,
+                                  b: com.bncam.core.isp.raw.RawMasterLineage): Boolean {
+    val root = com.bncam.core.engine.ImageUtils.exactRawDirectory ?: return false
+    if (a.bytes <= 0 || a.bytes != b.bytes) return false
+    return runCatching {
+        val left = File(File(root, a.id), "master.raw16le")
+        val right = File(File(root, b.id), "master.raw16le")
+        if (left.length() != a.bytes.toLong() || right.length() != b.bytes.toLong()) return false
+        java.io.DataInputStream(left.inputStream()).use { x ->
+            java.io.DataInputStream(right.inputStream()).use { y ->
+                val u = ByteArray(65536)
+                val v = ByteArray(65536)
+                var remaining = a.bytes
+                while (remaining > 0) {
+                    val n = minOf(remaining,u.size)
+                    x.readFully(u,0,n)
+                    y.readFully(v,0,n)
+                    if (!u.contentEquals(v)) return false
+                    remaining -= n
+                }
+                true
+            }
+        }
+    }.getOrDefault(false)
 }

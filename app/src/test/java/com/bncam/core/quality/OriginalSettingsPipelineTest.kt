@@ -36,23 +36,13 @@ class OriginalSettingsPipelineTest {
         }
     }
 
-    @Test fun previewAndBothRenderEntrypointsReceiveOnlyMappedSaturationAndLiveContrast() {
+    @Test
+    fun previewAndBothRenderEntrypointsRespectTheSaturationGate() {
         val kotlin = source("java/com/bncam/core/engine/ImageUtils.kt")
         val bridge = source("cpp/native-lib.cpp")
-        val cfg = source("cpp/NativeRenderQualityConfig.h")
-        assertTrue(source("java/com/bncam/core/engine/BnCameraManager.kt").contains("profileSaturation = quality.profileColorTuning.nativeSaturation"))
-        assertEquals(2, kotlin.split("nativeSaturation").size - 1)
-        assertTrue(bridge.contains("sanitizeProfileSaturation(static_cast<float>(profileSaturation))"))
-        assertEquals(2, bridge.split("sanitizeProfileSaturation(profileColorSaturation)").size - 1)
-        for (name in listOf("profileTone", "profileVibrance", "profilePresence", "profileColorRecovery",
-                "profileCurve", "profileDetailNoise", "profileGamma")) {
-            for (stage in listOf(kotlin, bridge, cfg)) assertFalse(name, stage.contains(name, ignoreCase = true))
-        }
-        val preview = source("cpp/vulkan/VulkanRawPreviewBackend.cpp")
-        assertTrue(preview.contains("static_assert(sizeof(PushConstants) == 128u"))
-        assertTrue(preview.contains("previousExposureGain_ = automaticExposureGain;"))
-        assertTrue(source("cpp/RawPreview.cpp").contains("previewRequest.profileSaturation = parameters.quality.profileColorSaturation"))
-        assertTrue(source("cpp/vulkan/shaders/raw_preview_image.comp").contains("clamp(pc.profileSaturation, 0.0, 1.0) * 0.85"))
+        assertEquals(2, kotlin.split("profileColorSaturation = qualityConfig?.profileColorTuning?.effectiveSaturation").size - 1)
+        assertTrue(kotlin.contains("PROFILE_SATURATION_ENABLED) profileSaturation else 0f"))
+        assertTrue(bridge.contains("sanitizeProfileSaturation(profileColorSaturation)"))
     }
 
     @Test fun oldPackedColorCannotBypassTheCatalogOnCpuOrEitherShader() {

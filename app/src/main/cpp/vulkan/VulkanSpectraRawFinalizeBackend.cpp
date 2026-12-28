@@ -1,3 +1,5 @@
+#include <atomic>
+#include "RawDispatch.h"
 #include "VulkanSpectraRawFinalizeBackend.h"
 #include "../LensShadingMetadata.h"
 #include "../RawGreenSplitPolicy.h"
@@ -159,6 +161,8 @@ bool VulkanSpectraRawFinalizeBackend::ensureBufferLocked(
             allocator, &info, &allocationInfo, &buffer.buffer, &buffer.allocation, &allocationResult);
     if (create != VK_SUCCESS || buffer.buffer == VK_NULL_HANDLE || buffer.allocation == nullptr ||
         (mappedRequired && allocationResult.pMappedData == nullptr)) {
+        if(create==VK_SUCCESS && buffer.buffer && buffer.allocation)
+            vmaDestroyBuffer(allocator,buffer.buffer,buffer.allocation);
         buffer = {};
         failureReason = "vmaCreateBuffer_raw_finalize_failed_" + std::to_string(create);
         return false;
@@ -215,7 +219,7 @@ bool VulkanSpectraRawFinalizeBackend::ensureLensMapLocked(
         lensMapColumns_ = 0u;
         lensMapRows_ = 0u;
     }
-    vmaFlushAllocation(allocator, lensMap_.allocation, 0u, static_cast<VkDeviceSize>(bytes));
+    if(vmaFlushAllocation(allocator, lensMap_.allocation, 0u, static_cast<VkDeviceSize>(bytes))!=VK_SUCCESS){lensMapGenerationId_=0;return false;}
     uploadMs = elapsedMs(start);
     return true;
 #endif
@@ -460,6 +464,9 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     return result;
 #else
     std::lock_guard<std::mutex> lock(mutex_);
+    // Reallocation or an incomplete overwrite invalidates all older handles.
+    residentOutputGeneration_=0;
+    residentOutputBytes_=0;
     std::string failure;
     if (!initializeLocked(device, commandPool, failure)) {
         result.status = "GPU_RAW_FINALIZE_INITIALIZATION_FAILED";
@@ -476,6 +483,11 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     }
     allocator_ = allocator;
     const std::uint64_t pixelCount = static_cast<std::uint64_t>(request.frameWidth) * request.frameHeight;
+    const auto limits=dispatch::limits();
+    if(!limits.plane(request.frameWidth,request.frameHeight) ||
+       !limits.local(16,16,5200,sizeof(PushConstants),5) || !limits.fits(pixelCount*4)) {
+        result.failureReason="SPECTRA_FINALIZE_DISPATCH_LIMIT";return result;
+    }
     const std::uint64_t frameBytes = pixelCount * sizeof(float);
     if (residentInput && residentInputBytes < frameBytes) {
         result.status = "GPU_RAW_FINALIZE_RESIDENT_INPUT_SIZE_MISMATCH";
@@ -497,8 +509,8 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
                 static_cast<std::uint64_t>(request.frameHeight - 8u);
         autoStride = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(std::floor(
                 std::sqrt(static_cast<double>(interior) / targetAutoSamples))));
-        autoColumns = ((request.frameWidth - 9u) / autoStride) + 1u;
-        autoRows = ((request.frameHeight - 9u) / autoStride) + 1u;
+        autoColumns = (((request.frameWidth - 9u) / autoStride) + 1u) & ~1u;
+        autoRows = (((request.frameHeight - 9u) / autoStride) + 1u) & ~1u;
     }
     const std::uint64_t autoCount = static_cast<std::uint64_t>(autoColumns) * autoRows;
     const std::uint64_t exposureCount = bncam::raw_exposure::kTileCount;
@@ -512,6 +524,9 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     const std::uint64_t clipMapHeight = (static_cast<std::uint64_t>(request.frameHeight) + 1u) / 2u;
     const std::uint64_t clipMapBytes = clipMapWidth * clipMapHeight * sizeof(float);
     const std::uint64_t residentTransportBytes = frameBytes + clipMapBytes;
+    if(!limits.fits(residentTransportBytes)||!limits.fits(greenBytes)){
+        result.failureReason="SPECTRA_FINALIZE_DISPATCH_STORAGE_LIMIT";return result;
+    }
     result.inputBytes = frameBytes;
     result.outputBytes = frameBytes;
     result.sourceClipConfidenceMapBytes = clipMapBytes;
@@ -554,17 +569,18 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
                             static_cast<std::size_t>(request.frameWidth) * sizeof(float));
             }
         }
-        vmaFlushAllocation(allocator, inputStaging_.allocation, 0u, static_cast<VkDeviceSize>(frameBytes));
+        if(vmaFlushAllocation(allocator, inputStaging_.allocation, 0u, static_cast<VkDeviceSize>(frameBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
         result.inputPackingMs = elapsedMs(packStart);
     }
     std::memset(greenSamples_.mapped, 0, static_cast<std::size_t>(greenBytes));
     std::memset(telemetry_.mapped, 0, static_cast<std::size_t>(telemetryBytes));
-    vmaFlushAllocation(allocator, greenSamples_.allocation, 0u, static_cast<VkDeviceSize>(greenBytes));
-    vmaFlushAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes));
+    if(vmaFlushAllocation(allocator, greenSamples_.allocation, 0u, static_cast<VkDeviceSize>(greenBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+    if(vmaFlushAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
 
     // Submission 1: upload once when needed, then extract only the compact aligned G1/G2 samples.
-    vkResetFences(device, 1u, &fence_);
-    vkResetCommandBuffer(commandBuffer_, 0u);
+    if(vkResetFences(device,1u,&fence_)!=VK_SUCCESS || vkResetCommandBuffer(commandBuffer_,0u)!=VK_SUCCESS){
+        result.failureReason="RAW_FINALIZE_RESET_FAILED";return result;
+    }
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -648,7 +664,8 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     submit.commandBufferCount = 1u;
     submit.pCommandBuffers = &commandBuffer_;
     const auto sampleSubmitStart = Clock::now();
-    if (vkQueueSubmit(computeQueue, 1u, &submit, fence_) != VK_SUCCESS) {
+    if (auto status=vkQueueSubmit(computeQueue, 1u, &submit, fence_); status!=VK_SUCCESS) {
+        if(status==VK_ERROR_DEVICE_LOST)VulkanRuntime::instance().markGpuStalled("RAW_FINALIZE_DEVICE_LOST");
         result.status = "GPU_RAW_FINALIZE_SAMPLE_SUBMIT_FAILED";
         result.failureReason = "vkQueueSubmit_failed";
         result.totalMs = elapsedMs(totalStart); return result;
@@ -677,7 +694,7 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
 
     const auto reductionStart = Clock::now();
     if (greenCount > 0u) {
-        vmaInvalidateAllocation(allocator, greenSamples_.allocation, 0u, static_cast<VkDeviceSize>(greenBytes));
+        if(vmaInvalidateAllocation(allocator, greenSamples_.allocation, 0u, static_cast<VkDeviceSize>(greenBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
         const float* samples = static_cast<const float*>(greenSamples_.mapped);
         std::vector<float> even;
         std::vector<float> odd;
@@ -717,9 +734,10 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     // Phase 5 extends this same command buffer with compact 64x48 scene evidence, GPU exposure
     // resolution, scalar CFA application and final Auto-demosaic evidence. No extra submit/fence.
     std::memset(telemetry_.mapped, 0, static_cast<std::size_t>(telemetryBytes));
-    vmaFlushAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes));
-    vkResetFences(device, 1u, &fence_);
-    vkResetCommandBuffer(commandBuffer_, 0u);
+    if(vmaFlushAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
+    if(vkResetFences(device,1u,&fence_)!=VK_SUCCESS || vkResetCommandBuffer(commandBuffer_,0u)!=VK_SUCCESS){
+        result.failureReason="RAW_FINALIZE_RESET_FAILED";return result;
+    }
     if (vkBeginCommandBuffer(commandBuffer_, &begin) != VK_SUCCESS) {
         result.status = "GPU_RAW_FINALIZE_COMMAND_BEGIN_FAILED";
         result.failureReason = "vkBeginCommandBuffer_failed";
@@ -876,7 +894,8 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
         result.totalMs = elapsedMs(totalStart); return result;
     }
     const auto finalizeSubmitStart = Clock::now();
-    if (vkQueueSubmit(computeQueue, 1u, &submit, fence_) != VK_SUCCESS) {
+    if (auto status=vkQueueSubmit(computeQueue, 1u, &submit, fence_); status!=VK_SUCCESS) {
+        if(status==VK_ERROR_DEVICE_LOST)VulkanRuntime::instance().markGpuStalled("RAW_FINALIZE_DEVICE_LOST");
         result.status = "GPU_RAW_FINALIZE_SUBMIT_FAILED";
         result.failureReason = "vkQueueSubmit_failed";
         result.totalMs = elapsedMs(totalStart); return result;
@@ -904,7 +923,7 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     }
 
     const auto readStart = Clock::now();
-    vmaInvalidateAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes));
+    if(vmaInvalidateAllocation(allocator, telemetry_.allocation, 0u, static_cast<VkDeviceSize>(telemetryBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
     const auto* telemetry = static_cast<const std::uint32_t*>(telemetry_.mapped);
     result.sourceSaturatedPixelCount = telemetry[0];
     result.defaultRawPartialClipPixels = request.neutralDefaultRaw ? telemetry[30] : 0u;
@@ -978,8 +997,8 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     // Auto-demosaic compact scene evidence is always read from the final output generation: after
     // adaptive exposure when enabled, directly after raw finalization otherwise.
     if (autoCount > 0u) {
-        vmaInvalidateAllocation(allocator, greenSamples_.allocation, 0u,
-                                static_cast<VkDeviceSize>(autoCount * 4u * sizeof(float)));
+        if(vmaInvalidateAllocation(allocator, greenSamples_.allocation, 0u,
+                                static_cast<VkDeviceSize>(autoCount * 4u * sizeof(float)))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
         const float* samples = static_cast<const float*>(greenSamples_.mapped);
         std::vector<float> signals;
         std::vector<float> gradients;
@@ -1023,7 +1042,7 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
         }
     }
     if (!request.deferFullFrameReadback) {
-        vmaInvalidateAllocation(allocator, readback_.allocation, 0u, static_cast<VkDeviceSize>(frameBytes));
+        if(vmaInvalidateAllocation(allocator, readback_.allocation, 0u, static_cast<VkDeviceSize>(frameBytes))!=VK_SUCCESS){result.failureReason="RAW_MAPPED_MEMORY_FAILED";return result;}
         result.outputMosaic.resize(static_cast<std::size_t>(pixelCount));
         std::memcpy(result.outputMosaic.data(), readback_.mapped, static_cast<std::size_t>(frameBytes));
     }
@@ -1031,7 +1050,8 @@ SpectraRawFinalizeResult VulkanSpectraRawFinalizeBackend::executeInternal(
     result.fullFrameReadbackDeferred = request.deferFullFrameReadback;
     result.sourceClipConfidenceMapReady = true;
     result.success = true;
-    ++residentOutputGeneration_;
+    static std::atomic<std::uint64_t> nextOutput{1};
+    residentOutputGeneration_=nextOutput.fetch_add(1);
     // Internal resident transport contains the image mosaic followed by the compact
     // 2x2-cell source clipping-confidence map. Public CPU readback remains mosaic-only.
     residentOutputBytes_ = residentTransportBytes;
@@ -1070,7 +1090,7 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
         VkDevice device,
         VkQueue computeQueue,
         std::uint64_t generation,
-        std::vector<float>& output
+        std::vector<float>& output, VkBuffer remainingLsc, std::uint64_t imageSize
 ) noexcept {
     output.clear();
 #if !BNCAM_VMA_HEADER_AVAILABLE || !BNCAM_SPECTRA_RAW_FINALIZE_SHADER_AVAILABLE
@@ -1080,15 +1100,16 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_ || allocator_ == nullptr || device == VK_NULL_HANDLE ||
         device != initializedDevice_ || computeQueue == VK_NULL_HANDLE ||
-        generation == 0u || generation != residentOutputGeneration_ ||
+        generation == 0u || (!remainingLsc && generation != residentOutputGeneration_) ||
         residentOutputBytes_ == 0u || output_.buffer == VK_NULL_HANDLE ||
         output_.allocation == nullptr) {
         return false;
     }
 
-    const std::uint64_t imageBytes = static_cast<std::uint64_t>(residentOutputWidth_) *
+    const auto source = remainingLsc ? remainingLsc : output_.buffer;
+    const std::uint64_t imageBytes = remainingLsc ? imageSize : static_cast<std::uint64_t>(residentOutputWidth_) *
             residentOutputHeight_ * sizeof(float);
-    if (imageBytes == 0u || imageBytes > residentOutputBytes_) return false;
+    if (imageBytes == 0u || (!remainingLsc && imageBytes > residentOutputBytes_)) return false;
     bool reallocated = false;
     std::string failure;
     constexpr std::uint32_t readAccess = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
@@ -1099,8 +1120,7 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
         return false;
     }
 
-    vkResetFences(device, 1u, &fence_);
-    vkResetCommandBuffer(commandBuffer_, 0u);
+    if(vkResetFences(device,1u,&fence_)!=VK_SUCCESS || vkResetCommandBuffer(commandBuffer_,0u)!=VK_SUCCESS)return false;
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1112,7 +1132,7 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
     outputForTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     outputForTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     outputForTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    outputForTransfer.buffer = output_.buffer;
+    outputForTransfer.buffer = source;
     outputForTransfer.offset = 0u;
     outputForTransfer.size = static_cast<VkDeviceSize>(imageBytes);
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1121,7 +1141,7 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
 
     VkBufferCopy copy{};
     copy.size = static_cast<VkDeviceSize>(imageBytes);
-    vkCmdCopyBuffer(commandBuffer_, output_.buffer, readback_.buffer, 1u, &copy);
+    vkCmdCopyBuffer(commandBuffer_, source, readback_.buffer, 1u, &copy);
 
     VkBufferMemoryBarrier toHost{};
     toHost.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1148,8 +1168,8 @@ bool VulkanSpectraRawFinalizeBackend::readbackResidentOutput(
         return false;
     }
 
-    vmaInvalidateAllocation(allocator_, readback_.allocation, 0u,
-                            static_cast<VkDeviceSize>(imageBytes));
+    if(vmaInvalidateAllocation(allocator_, readback_.allocation, 0u,
+                            static_cast<VkDeviceSize>(imageBytes))!=VK_SUCCESS){return false;}
     const std::size_t floatCount = static_cast<std::size_t>(
             imageBytes / sizeof(float));
     output.resize(floatCount);

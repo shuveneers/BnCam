@@ -64,33 +64,9 @@ uint height() { return pU(P_HEIGHT); }
 uint supportWidth() { return pU(P_SUPPORT_WIDTH); }
 uint supportHeight() { return pU(P_SUPPORT_HEIGHT); }
 
+// S/O and temporal residuals are canonical R,Gr,Gb,B (not LSC row order).
 int cfaChannel(int x, int y) {
-    int px = x & 1;
-    int py = y & 1;
-    int cfa = int(pU(P_CFA));
-    if (cfa == 1) { // GRBG
-        if (py == 0 && px == 0) return 1;
-        if (py == 0 && px == 1) return 0;
-        if (py == 1 && px == 0) return 3;
-        return 2;
-    }
-    if (cfa == 2) { // GBRG
-        if (py == 0 && px == 0) return 1;
-        if (py == 0 && px == 1) return 3;
-        if (py == 1 && px == 0) return 0;
-        return 2;
-    }
-    if (cfa == 3) { // BGGR
-        if (py == 0 && px == 0) return 3;
-        if (py == 0 && px == 1) return 2;
-        if (py == 1 && px == 0) return 1;
-        return 0;
-    }
-    // RGGB
-    if (py == 0 && px == 0) return 0;
-    if (py == 0 && px == 1) return 1;
-    if (py == 1 && px == 0) return 2;
-    return 3;
+    return ((x&1)|((y&1)<<1)) ^ int(pU(P_CFA));
 }
 
 int mosaicPhase(int x, int y) { return ((y & 1) << 1) | (x & 1); }
@@ -193,9 +169,10 @@ void coordinatesForBlock(uint blockIndex, uint phase, out int xx, out int yy) {
 uint sfIndex(uint lane, uint phase, uint field) { return ((lane * 4u + phase) * 10u) + field; }
 uint suIndex(uint lane, uint phase, uint field) { return ((lane * 4u + phase) * 2u) + field; }
 
+uint linearGroup(){return gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;}
 void runCoarse() {
     uint lane = gl_LocalInvocationID.x;
-    uint blockIndex = gl_GlobalInvocationID.x;
+    uint blockIndex = (linearGroup()*64u+gl_LocalInvocationID.x);
     for (uint phase = 0u; phase < 4u; ++phase) {
         uint fi = sfIndex(lane, phase, 0u);
         uint ui = suIndex(lane, phase, 0u);
@@ -220,7 +197,7 @@ void runCoarse() {
     barrier();
     if (lane != 0u) return;
 
-    uint group = gl_WorkGroupID.x;
+    uint group = linearGroup();
     uint base = group * COARSE_STRIDE;
     float rec[10];
     for (uint i = 0u; i < 10u; ++i) rec[i] = 0.0;
@@ -245,7 +222,7 @@ void runCoarse() {
 
 void runObserver() {
     uint lane = gl_LocalInvocationID.x;
-    uint blockIndex = gl_GlobalInvocationID.x;
+    uint blockIndex = (linearGroup()*64u+gl_LocalInvocationID.x);
     for (uint phase = 0u; phase < 4u; ++phase) {
         uint fi = sfIndex(lane, phase, 0u);
         uint ui = suIndex(lane, phase, 0u);
@@ -362,12 +339,12 @@ void runObserver() {
             rec[bb + 4u] += 1.0;
         }
     }
-    uint outBase = gl_WorkGroupID.x * OBS_STRIDE;
+    uint outBase = linearGroup() * OBS_STRIDE;
     for (uint i = 0u; i < OBS_STRIDE; ++i) observerBuf.observerData[outBase + i] = rec[i];
 }
 
 void runStaticCells() {
-    uint cellIndex = gl_WorkGroupID.x;
+    uint cellIndex = linearGroup();
     uint lane = gl_LocalInvocationID.x;
     uint cols = pU(P_STATIC_COLS);
     uint rows = pU(P_STATIC_ROWS);
@@ -418,6 +395,8 @@ void runStaticCells() {
 }
 
 void main() {
+    // Uniform over the group, before any shared-memory barriers.
+    if(pc.mode!=2u && linearGroup()>=(pU(P_BLOCK_COUNT)+63u)/64u)return;
     if (pc.mode == 0u) runCoarse();
     else if (pc.mode == 1u) runObserver();
     else if (pc.mode == 2u) runStaticCells();

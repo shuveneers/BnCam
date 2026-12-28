@@ -127,7 +127,7 @@ class MasterRawFrame(
             "Sample Scale Contract" to sampleScaleContract,
             "Master Sanity Check" to computeSanityStats(),
             "Raw Input Source" to source.name,
-            "Raw Input Frames Accepted" to frameCount.toString(),
+            "Raw Input Frames Selected" to frameCount.toString(),
             "Raw Input Format" to rawInputFormat,
             "Canonical Master Created" to "true",
             "Master Type" to "OriginalMasterRaw16 / SensorMasterRaw16",
@@ -243,6 +243,7 @@ object RawMasterBuilder {
         alignmentStrictness: Float,
         exposureScaleToAnchor: FloatArray = FloatArray(buffers.size) { 1f },
         computationalHdr: Boolean = false,
+        captureSpatialMap: Boolean = false,
         demosaicAfHints: DemosaicAfHints = DemosaicAfHints(),
         phoneAssistanceSensorsEnabled: Boolean = false,
         colorSensorReading: com.bncam.core.model.ColorSensorReading = com.bncam.core.model.ColorSensorReading(),
@@ -291,6 +292,7 @@ object RawMasterBuilder {
                 alignmentStrictness = alignmentStrictness,
                 finalCalibration = shutterCalibration,
                 exposureScaleToAnchor = exposureScaleToAnchor,
+                captureSpatialMap = captureSpatialMap,
                 computationalHdr = computationalHdr
             )
             ImageFormat.RAW_SENSOR -> ImageUtils.mergeRawSensorNativeRaw16Safe(
@@ -306,6 +308,7 @@ object RawMasterBuilder {
                 alignmentStrictness = alignmentStrictness,
                 finalCalibration = shutterCalibration,
                 exposureScaleToAnchor = exposureScaleToAnchor,
+                captureSpatialMap = captureSpatialMap,
                 computationalHdr = computationalHdr
             )
             else -> null
@@ -321,7 +324,7 @@ object RawMasterBuilder {
         }
 
         return try {
-            val dngMergeStats = ImageUtils.lastDngMergeStats()
+            val dngMergeStats = nativeRaw16Buffer.mergeSnapshot
             val physicalNoiseCalibration = shutterCalibration
                 ?.withPhysicalMergeStats(dngMergeStats)
 
@@ -368,7 +371,7 @@ object RawMasterBuilder {
                 nativeRaw16Buffer = nativeRaw16Buffer,
                 width = outputWidth,
                 height = outputHeight,
-                frameCount = buffers.size.coerceAtMost(selectedCap),
+                frameCount = nativeRaw16Buffer.selectedInputs,
                 captureResult = captureResult,
                 characteristics = characteristics,
                 cfaPattern = qualityConfig.cfaPattern,
