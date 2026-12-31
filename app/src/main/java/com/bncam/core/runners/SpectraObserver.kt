@@ -33,13 +33,13 @@ internal fun recordRawSelection(
 
 /** Source pixels always belong to the independently pinned anchor. */
 internal object SpectraObserver {
-    fun <T> withObserver(
+    inline fun <T> withObserver(
         ring: FrameRingBuffer, anchor: ZslFramePair, requested: Boolean, enabled: Boolean,
         tracker: CapturePerformanceTracker?, logger: ShotLogger?,
-        domainOf: (ZslFramePair) -> RawFrameDomain? = { RawFrameDomain.from(it) },
+        crossinline domainOf: (ZslFramePair) -> RawFrameDomain? = { RawFrameDomain.from(it) },
         render: (ZslFramePair?, () -> Unit) -> T
     ): T {
-        fun metric(key: String, value: Any) {
+        val metric = { key: String, value: Any ->
             tracker?.setMetric("spectraObserver$key", value)
             logger?.recordPipelineEvent("SPECTRA observer", key, value.toString())
         }

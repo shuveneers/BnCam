@@ -445,6 +445,9 @@ float edgeNeutralYAtOutput(int outputX, int outputY) {
     return float(toneLut.values[index] & 0xffu) / 255.0;
 }
 
+float zipperY(ivec2 p){return edgeNeutralYAtOutput(p.x,p.y);}
+#include "AntiZipper.glsl"
+
 float decodeSigned10Yuv(uint code) {
     code = min(code, 1023u);
     return code >= 512u
@@ -526,10 +529,9 @@ struct ProfileEdgeResult {
 
 ProfileEdgeResult profileEdgeYAtOutput(uint outputX, uint outputY) {
     float authority = packedEdgeAuthorityYuv(pc.profileDetailMasking);
-    float antiZipperAuthority = packedAntiZipperAuthorityYuv(pc.profileDetailMasking);
     float legibilityAuthority = packedLegibilityAuthorityYuv(pc.profileDetailDetail);
     float base = toneMappedYAtOutput(int(outputX), int(outputY));
-    bool anySharpnessOwner = abs(authority) > 1.0e-6 || antiZipperAuthority > 1.0e-6 || abs(legibilityAuthority) > 1.0e-6 ||
+    bool anySharpnessOwner = abs(authority) > 1.0e-6 || abs(legibilityAuthority) > 1.0e-6 ||
             abs(pc.profileDetailAmount) > 1.0e-6 || abs(pc.profileDetailDetail) > 1.0e-7;
     if (!anySharpnessOwner) return ProfileEdgeResult(base, 0.0, 0.0);
 
@@ -983,20 +985,16 @@ float profileDetailedYAtOutput(uint outputX, uint outputY) {
     float center = profileMicroDetailYAtOutput(outputX, outputY, edgeResult);
     float nonTextMask = 1.0 - edgeResult.textMask;
     bool globalActive = abs(amount) > 1.0e-6 && nonTextMask > 1.0e-4;
-    bool antiZipperActive = antiZipperAuthority > 1.0e-6 && nonTextMask > 1.0e-4;
+    bool antiZipperActive = antiZipperAuthority > 1.0e-6;
     if (!globalActive && !antiZipperActive) return center;
-
     int x = int(outputX);
     int y = int(outputY);
-
-    // Preserve the approved Global Sharpness sampling when it is active. Anti-zipper-only uses
-    // the lightweight neutral LUT samples instead, avoiding a second expensive tone/denoise walk
-    // on YUV and keeping the vendor-GPU load close to the already-passed Edge/Detail configuration.
-    float n, s, w, e, nw, ne, sw, se, w2, e2, n2, s2, referenceCenter;
-    if (globalActive) {
-        // Do not add any extra center sample when Anti-zipper is off; the already-passed Global
-        // Sharpness path keeps its original sampling cost in the neutral Anti-zipper state.
-        referenceCenter = antiZipperActive ? toneMappedYAtOutput(x, y) : center;
+    if (!globalActive) {
+        return repairZipper(ivec2(x,y),ivec2(pc.outputWidth,pc.outputHeight),
+                             edgeNeutralYAtOutput(x,y),center,max(yuvMeasuredSigmaY(),1.0/255.0),antiZipperAuthority);
+    }
+    float n, s, w, e, nw, ne, sw, se, w2, e2, n2, s2;
+    {
         n = toneMappedYAtOutput(x, y - 1);
         s = toneMappedYAtOutput(x, y + 1);
         w = toneMappedYAtOutput(x - 1, y);
@@ -1009,20 +1007,6 @@ float profileDetailedYAtOutput(uint outputX, uint outputY) {
         e2 = toneMappedYAtOutput(x + 2, y);
         n2 = toneMappedYAtOutput(x, y - 2);
         s2 = toneMappedYAtOutput(x, y + 2);
-    } else {
-        referenceCenter = edgeNeutralYAtOutput(x, y);
-        n = edgeNeutralYAtOutput(x, y - 1);
-        s = edgeNeutralYAtOutput(x, y + 1);
-        w = edgeNeutralYAtOutput(x - 1, y);
-        e = edgeNeutralYAtOutput(x + 1, y);
-        nw = edgeNeutralYAtOutput(x - 1, y - 1);
-        ne = edgeNeutralYAtOutput(x + 1, y - 1);
-        sw = edgeNeutralYAtOutput(x - 1, y + 1);
-        se = edgeNeutralYAtOutput(x + 1, y + 1);
-        w2 = edgeNeutralYAtOutput(x - 2, y);
-        e2 = edgeNeutralYAtOutput(x + 2, y);
-        n2 = edgeNeutralYAtOutput(x, y - 2);
-        s2 = edgeNeutralYAtOutput(x, y + 2);
     }
 
     float crossMean = 0.25 * (n + s + w + e);
@@ -1083,93 +1067,9 @@ float profileDetailedYAtOutput(uint outputX, uint outputY) {
 
     if (!antiZipperActive) return finalY;
 
-    // Final post-sharpen Anti-zipper. The neutral neighbourhood is the geometric reference; finalY
-    // is the result after Edge, Detail and Global Sharpness. A true zipper is therefore detected as
-    // newly/non-naturally non-monotone edge response instead of being inferred before sharpening.
-    float sigmaZ = max(yuvMeasuredSigmaY(), 1.0 / 255.0);
-    float gxFineZ = 0.5 * (e - w);
-    float gyFineZ = 0.5 * (s - n);
-    float gxCoarseZ = 0.25 * (e2 - w2);
-    float gyCoarseZ = 0.25 * (s2 - n2);
-    float gradFineZ = sqrt(max(0.0, gxFineZ * gxFineZ + gyFineZ * gyFineZ));
-    float gradCoarseZ = sqrt(max(0.0, gxCoarseZ * gxCoarseZ + gyCoarseZ * gyCoarseZ));
-    float alignZ = clamp((gxFineZ * gxCoarseZ + gyFineZ * gyCoarseZ) /
-            max(gradFineZ * gradCoarseZ, 1.0e-8), -1.0, 1.0);
-    float stableGxZ = 0.72 * gxFineZ + 0.28 * gxCoarseZ;
-    float stableGyZ = 0.72 * gyFineZ + 0.28 * gyCoarseZ;
-    float axZ = abs(stableGxZ);
-    float ayZ = abs(stableGyZ);
-    float axisSumZ = max(axZ + ayZ, 1.0e-6);
-    float wxZ = axZ / axisSumZ;
-    float wyZ = ayZ / axisSumZ;
-
-    float xm1Z = stableGxZ >= 0.0 ? w : e;
-    float xp1Z = stableGxZ >= 0.0 ? e : w;
-    float xm2Z = stableGxZ >= 0.0 ? w2 : e2;
-    float xp2Z = stableGxZ >= 0.0 ? e2 : w2;
-    float ym1Z = stableGyZ >= 0.0 ? n : s;
-    float yp1Z = stableGyZ >= 0.0 ? s : n;
-    float ym2Z = stableGyZ >= 0.0 ? n2 : s2;
-    float yp2Z = stableGyZ >= 0.0 ? s2 : n2;
-    float minus1Z = wxZ * xm1Z + wyZ * ym1Z;
-    float plus1Z = wxZ * xp1Z + wyZ * yp1Z;
-    float minus2Z = wxZ * xm2Z + wyZ * ym2Z;
-    float plus2Z = wxZ * xp2Z + wyZ * yp2Z;
-
-    float plateauMinusZ = 0.34 * minus1Z + 0.66 * minus2Z;
-    float plateauPlusZ = 0.34 * plus1Z + 0.66 * plus2Z;
-    float signedStepZ = plateauPlusZ - plateauMinusZ;
-    float stepHeightZ = abs(signedStepZ);
-    if (stepHeightZ <= 1.0e-6) return finalY;
-
-    float stepSignZ = signedStepZ >= 0.0 ? 1.0 : -1.0;
-    float edgePersistZ = smoothstep(max(0.008, 1.35 * sigmaZ), max(0.034, 4.4 * sigmaZ), gradCoarseZ) *
-            smoothstep(0.56, 0.90, alignZ) *
-            smoothstep(max(0.012, 2.0 * sigmaZ), max(0.050, 6.0 * sigmaZ), stepHeightZ);
-    float ownershipZ = edgePersistZ * nonTextMask * (1.0 - 0.98 * edgeResult.microRidgeMask);
-    if (ownershipZ <= 1.0e-5) return finalY;
-
-    // Permit the intended acutance change before declaring a reversal. The tolerance follows the
-    // actual signed Edge and positive Global controls, so Anti-zipper does not simply undo a valid
-    // sharp edge. Negative controls need almost no overshoot allowance because they soften inward.
-    float edgeAuthorityZ = packedEdgeAuthorityYuv(pc.profileDetailMasking);
-    float positiveAcutanceZ = max(0.0, edgeAuthorityZ) + 0.70 * max(0.0, amount);
-    float intendedExcursionZ = min(0.16 * stepHeightZ,
-            0.020 * positiveAcutanceZ + 0.10 * stepHeightZ * positiveAcutanceZ);
-    float toleranceZ = max(0.75 * sigmaZ, intendedExcursionZ);
-
-    float preViolationZ =
-            max(0.0, -stepSignZ * (minus1Z - minus2Z)) +
-            max(0.0, -stepSignZ * (referenceCenter - minus1Z)) +
-            max(0.0, -stepSignZ * (plus1Z - referenceCenter)) +
-            max(0.0, -stepSignZ * (plus2Z - plus1Z));
-    float postViolationZ =
-            max(0.0, -stepSignZ * (minus1Z - minus2Z) - toleranceZ) +
-            max(0.0, -stepSignZ * (finalY - minus1Z) - toleranceZ) +
-            max(0.0, -stepSignZ * (plus1Z - finalY) - toleranceZ) +
-            max(0.0, -stepSignZ * (plus2Z - plus1Z) - toleranceZ);
-
-    float plateauLoZ = min(plateauMinusZ, plateauPlusZ);
-    float plateauHiZ = max(plateauMinusZ, plateauPlusZ);
-    float overshootZ = max(0.0, plateauLoZ - finalY - toleranceZ) +
-            max(0.0, finalY - plateauHiZ - toleranceZ);
-    float introducedViolationZ = max(0.0, postViolationZ - 0.35 * preViolationZ);
-    float zipperEnergyZ = max(introducedViolationZ, 1.35 * overshootZ);
-
-    float searchLowZ = mix(max(0.010, 3.2 * sigmaZ), max(0.0035, 0.95 * sigmaZ), antiZipperAuthority);
-    float searchHighZ = mix(max(0.036, 6.8 * sigmaZ), max(0.013, 2.7 * sigmaZ), antiZipperAuthority);
-    float zipperEvidenceZ = smoothstep(searchLowZ, searchHighZ, zipperEnergyZ) * ownershipZ;
-    if (zipperEvidenceZ <= 1.0e-5) return finalY;
-
-    // Isotonic center reconstruction: project only the offending post-sharpen center back into a
-    // monotone corridor. No blur kernel is applied and the side plateaus are untouched, so texture
-    // and intended edge width survive while the zipper/halo reversal is removed.
-    float corridorLoZ = min(minus1Z, plus1Z) - toleranceZ;
-    float corridorHiZ = max(minus1Z, plus1Z) + toleranceZ;
-    float reconstructedZ = clamp(finalY, corridorLoZ, corridorHiZ);
-    reconstructedZ = clamp(reconstructedZ, plateauLoZ - toleranceZ, plateauHiZ + toleranceZ);
-    float repairZ = pow(antiZipperAuthority, 0.78) * zipperEvidenceZ;
-    return clamp(mix(finalY, reconstructedZ, repairZ), 0.0, 1.0);
+    float neutral=edgeNeutralYAtOutput(x,y);
+    return repairZipper(ivec2(x,y),ivec2(pc.outputWidth,pc.outputHeight),
+                         neutral,finalY,max(yuvMeasuredSigmaY(),1.0/255.0),antiZipperAuthority);
 }
 
 vec3 renderRgbUnblurred(uint outputX, uint outputY) {

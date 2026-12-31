@@ -63,7 +63,7 @@ class DefaultRawMeteringArchitectureTest {
         val tracker = DefaultRawMeteringTracker()
         val metering = tracker.observe(7, "RAW10_GPU", 0.09f, 0.05f, 4096, 3_000_000_000L)
         val target = DefaultRawExposureTargetModel.resolve(0.18f, metering, 1.0e9)!!
-        assertTrue(target.highlightProtectionEv >= 1.9f)
+        assertEquals(.4717f, target.highlightProtectionEv, .001f)
         assertTrue(target.finalExposureProduct < target.ideal.idealExposureProduct)
         assertTrue(abs(target.ideal.exposureErrorEv - 1.0f) < 0.02f)
     }

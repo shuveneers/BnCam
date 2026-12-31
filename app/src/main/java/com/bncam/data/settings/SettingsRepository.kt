@@ -2,6 +2,10 @@
 
 package com.bncam.data.settings
 
+import com.bncam.core.quality.SpectraProfileState
+import com.bncam.core.quality.SpectraProfileCharacterValues
+import com.bncam.core.quality.SpectraProfileDefaults
+
 import com.bncam.core.capture.MeteringMode
 import android.content.Context
 import android.graphics.ImageFormat
@@ -958,6 +962,15 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    // A shot must see the enable switch and bias from the same preferences revision.
+    fun supportFrameBias(profileId: String): Flow<String?> = context.dataStore.data.map { preferences ->
+        val keys = com.bncam.core.capture.SupportFramePolicy
+        keys.activeBias(
+            enabled = preferences[stringPreferencesKey("${profileId}_${keys.ENABLE}")],
+            bias = preferences[stringPreferencesKey("${profileId}_${keys.BIAS}")]
+        )
+    }
+
     fun getProfileString(profileId: String, settingKey: String, default: String): Flow<String> {
         return context.dataStore.data.map { preferences ->
             val key = stringPreferencesKey("${profileId}_${settingKey}")
@@ -1020,6 +1033,21 @@ class SettingsRepository(private val context: Context) {
         if (updated.isEmpty()) preferences.remove(key) else preferences[key] = updated
     }
 
+    // One DataStore revision for the switch, the displayed preset and every slider.
+    internal fun spectraFlow(profileId: String) = context.dataStore.data.map { preferences ->
+        val snapshot = ProfilePreferences.read(preferences, profileId, LibpatcherProfileResolver.renderSpecs, false)
+        val f = snapshot.floatValues
+        SpectraProfileState(
+            enabled = snapshot.intValues[ProfileIspKeys.SPECTRA_ENABLED] == 1,
+            values = SpectraProfileCharacterValues(
+                f[ProfileIspKeys.SPECTRA_LUMA] ?: SpectraProfileDefaults.LUMA,
+                f[ProfileIspKeys.SPECTRA_CHROMA] ?: SpectraProfileDefaults.CHROMA,
+                f[ProfileIspKeys.SPECTRA_DETAIL] ?: SpectraProfileDefaults.DETAIL_PROTECTION,
+                f[ProfileIspKeys.SPECTRA_LOW_FREQUENCY] ?: SpectraProfileDefaults.LOW_FREQUENCY
+            )
+        )
+    }.distinctUntilChanged()
+
     internal fun photographicFlow(profileId: String) = context.dataStore.data.map { preferences ->
         val values = ProfilePreferences.read(preferences, profileId, LibpatcherProfileResolver.renderSpecs, false)
         LibpatcherProfileResolver.photographic(profileId, values)
@@ -1053,6 +1081,13 @@ class SettingsRepository(private val context: Context) {
                 (com.bncam.core.quality.PROFILE_SATURATION_ENABLED || it.key != ProfileIspKeys.PRESENCE_SATURATION)
         }
         clearProfileOverrideValues(profileId, fields.map { LibpatcherProfileResolver.byKey.getValue(it.key) })
+        if (page == null || page == com.bncam.core.quality.PhotoPage.LIGHT) {
+            context.dataStore.edit { preferences ->
+                val support = com.bncam.core.capture.SupportFramePolicy
+                preferences.remove(stringPreferencesKey("${profileId}_${support.ENABLE}"))
+                preferences.remove(stringPreferencesKey("${profileId}_${support.BIAS}"))
+            }
+        }
     }
 
     suspend fun resetOriginalSettings(profileId: String) {

@@ -59,7 +59,8 @@ class EveningMeteringSequenceTest {
                 statistics.rawNearClipFraction, statistics.sampleCount, 1_000_000_000L + i * 50_000_000L)
             val target = requireNotNull(DefaultRawExposureTargetModel.resolve(targetLuma, metering, 1e11))
             assertEquals(0f, target.ideal.exposureErrorEv, 0f)
-            if (lamps < 50) assertEquals(0f, target.highlightProtectionEv, 0f)
+            if (lamps <= 50) assertTrue(target.highlightProtectionEv < .01f)
+            if (lamps == 0) assertEquals(0f, target.highlightProtectionEv, 0f)
             else assertTrue(target.finalExposureProduct < target.ideal.idealExposureProduct)
             println("EVENING_SEQUENCE lamps=$lamps median=$targetLuma penalty=${target.highlightProtectionEv} product=${target.finalExposureProduct}")
         }

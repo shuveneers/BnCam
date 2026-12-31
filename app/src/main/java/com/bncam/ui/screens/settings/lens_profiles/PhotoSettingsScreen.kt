@@ -5,6 +5,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bncam.core.capture.SupportFramePolicy
+import com.bncam.core.engine.CaptureStrategy
 import com.bncam.core.quality.PhotoControl
 import com.bncam.core.quality.PhotoPage
 import com.bncam.data.settings.SettingsRepository
@@ -46,6 +48,26 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
                         )
                     }
                 }
+            if (page == PhotoPage.LIGHT) {
+                val mode by remember(id) { repo.getProfileCaptureModeFlow(id) }
+                    .collectAsStateWithLifecycle(initialValue = null)
+                if (mode == CaptureStrategy.SINGLE_FRAME_ZSL) {
+                    val enabled by remember(id) { repo.getProfileString(id, SupportFramePolicy.ENABLE, "Disabled") }
+                        .collectAsStateWithLifecycle(initialValue = "Disabled")
+                    ChoiceSettingRow("Use support frame",
+                        "Single RAW only. Takes an extra exposure for local detail recovery in the JPEG and DNG. Hold still.",
+                        enabled, listOf("Disabled", "Enabled"),
+                        onSelected = { scope.launch { repo.setProfileString(id, SupportFramePolicy.ENABLE, it) } })
+                    if (enabled == "Enabled") {
+                        val bias by remember(id) { repo.getProfileString(id, SupportFramePolicy.BIAS, "Auto") }
+                            .collectAsStateWithLifecycle(initialValue = "Auto")
+                        ChoiceSettingRow("Supportive frame bias",
+                            "Shadow uses a longer exposure. Clipping uses a shorter one. +1 requests both. Auto chooses one.",
+                            bias, SupportFramePolicy.choices,
+                            onSelected = { scope.launch { repo.setProfileString(id, SupportFramePolicy.BIAS, it) } })
+                    }
+                }
+            }
         }
         ResetPageToDefaultValuesButton { scope.launch { repo.resetPhotographic(id, page) } }
         SettingsActionButton("Reset all photographic adjustments", standalone = true, destructive = true) {

@@ -25,13 +25,15 @@ layout(set=0,binding=9,std430) readonly buffer Confidence{uint data[];}confidenc
 
 const float INV_SQRT2 = 0.70710678118654752440;
 
-vec4 boundedNativeDelta(uint localPix, float kSigma) {
+vec4 boundedNativeDelta(uint localPix, float kSigma, float centerHead, out vec4 sigma) {
     vec4 logs = loadC4(cond.data, localPix * 4u + 1u);
-    vec4 sigma = exp(logs);
+    sigma = exp(logs);
     vec4 z = loadC4(zbuf.data, localPix);
     float head = loadC4(cond.data, localPix * 4u + 3u).y;
     vec4 zb = vec4(kSigma) * tanh(z / vec4(kSigma));
-    return sigma * zb * head;
+    // A neighbouring prediction may not bypass the destination's headroom.
+    // The minimum also avoids attenuating the centre twice.
+    return sigma * zb * min(head, centerHead);
 }
 
 vec4 residualBasis(vec4 v) {
@@ -75,19 +77,35 @@ void main(){
     if(gx<0||gy<0||gx>=int(pc.fullW)||gy>=int(pc.fullH))return;
     uint localPix=ty*pc.tileW+tx,globalPix=uint(gy)*pc.fullW+uint(gx);
     vec4 x=vec4(raw.data[globalPix*4u],raw.data[globalPix*4u+1u],raw.data[globalPix*4u+2u],raw.data[globalPix*4u+3u]);
-    vec4 logs=loadC4(cond.data,localPix*4u+1u),sigma=exp(logs);
+    vec4 sigma;
     vec4 q=clamp(loadC4(qbuf.data,localPix),vec4(pc.qMin),vec4(pc.qMax));
     float head=loadC4(cond.data,localPix*4u+3u).y;
 
     // Fixed 3x3 decomposition of the ONE Student residual. The tile halo already
     // covers these taps, so this creates no second denoiser or extra full-frame pass.
-    vec4 nativeDelta=boundedNativeDelta(localPix,pc.kSigma);
+    vec4 nativeDelta=boundedNativeDelta(localPix,pc.kSigma,head,sigma);
+    // Beyond the normal protection range, compare the four CFA samples in
+    // units of their joint physical noise. This only changes the grouping
+    // of the predicted residual. No filtering of the measured RAW itself.
+    float edgeProtection=smoothstep(0.70,0.90,pc.detailProtection);
+    vec4 centerSignal=loadC4(cond.data,localPix*4u);
     vec4 coarse=vec4(0.0);
     for(int oy=-1;oy<=1;++oy){
         uint sy=uint(clamp(int(ty)+oy,0,int(pc.tileH)-1));
         for(int ox=-1;ox<=1;++ox){
             uint sx=uint(clamp(int(tx)+ox,0,int(pc.tileW)-1));
-            coarse+=boundedNativeDelta(sy*pc.tileW+sx,pc.kSigma);
+            uint index=sy*pc.tileW+sx;
+            vec4 neighbourSigma;
+            vec4 tap=boundedNativeDelta(index,pc.kSigma,head,neighbourSigma);
+            if(edgeProtection>0.0){
+                vec4 diff=loadC4(cond.data,index*4u)-centerSignal;
+                vec4 variance=max(sigma*sigma+neighbourSigma*neighbourSigma,vec4(1.0e-12));
+                float distance2=dot(diff*diff/variance,vec4(0.25));
+                // Between three and six joint standard deviations, replace
+                // cross-edge support with the centre prediction. Preserve DC.
+                tap=mix(tap,nativeDelta,edgeProtection*smoothstep(9.0,36.0,distance2));
+            }
+            coarse+=tap;
         }
     }
     coarse*=1.0/9.0;
@@ -117,7 +135,7 @@ void main(){
     vec4 detailGate=vec4(1.0)-clamp(pc.detailProtection,0.0,1.0)*structureRisk;
 
     vec4 delta=controlled*clamp(pc.authority,0.0,1.0)*adaptiveGain*detailGate;
-    // boundedNativeDelta already applies the original headroom gate.
+    // Every contribution already respects the centre headroom.
     vec4 y=clamp(x-delta,vec4(0.0),vec4(1.0));
 
     // Conservative posterior publication: when the model claims lower variance,
@@ -127,7 +145,8 @@ void main(){
     vec4 minApplied=clamp(pc.authority,0.0,1.0)*componentMin*adaptiveGain*detailGate;
     vec4 maxApplied=clamp(pc.authority,0.0,1.0)*componentMax*adaptiveGain*detailGate;
     bvec4 modelLower=lessThanEqual(varModel,varPre);
-    vec4 posteriorMix=mix(maxApplied,minApplied,modelLower);
+    // A fully protected CFA cell keeps its original variance as well as its signal.
+    vec4 posteriorMix=head*mix(maxApplied,minApplied,modelLower);
     vec4 varActual=mix(varPre,varModel,clamp(posteriorMix,vec4(0.0),vec4(1.0)));
 
     for(uint c=0u;c<4u;++c){

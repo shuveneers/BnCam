@@ -170,6 +170,11 @@ object BnAutoRawMeter {
         }
         var shadows = 0
         while (shadows<count && diffuse[shadows]<diffuse80/8) shadows++
+        // Keep exact per-channel clipping and the point-source mask above.
+        // Reuse scratch for corroborated highlight evidence in the spatial pass.
+        if (spatial != null && cfa in 0..3) for (i in 0 until cells) {
+            maxima[i] = SpatialMetering.corroboratedPeak(channelSignals,i,cfa)
+        }
         return BnAutoObservation(timestampNs, exposureNs, iso, percentile(0.20), percentile(0.80),
             percentile(0.98), clipped.map { it.toDouble() / cells }, cells, broadBright,
             noiseSlope, noiseOffset, motion?.cameraExposureCeilingNs, motion?.sceneExposureCeilingNs,

@@ -318,6 +318,10 @@ data class FinalSensorCalibration(
             } ?: "unavailable"))
             pairs.add("AWB transition reason" to if (previous?.owner == decision.owner) "unchanged" else decision.owner)
             if (previous != null) {
+                previous.startupTrace?.let {
+                    pairs.add("AWB preview startup" to
+                        "ms,owner,ageMs,R/Gx1000,B/Gx1000|E=exact R=recent D=display H=held C=config M=manual P=preset|$it")
+                }
                 pairs.add("Preview White Point" to "${previous.whitePoint} profile=${previous.profile} generation=${previous.frame.generation}/${previous.revision} sRGB_photo_v1 probe0.46=${previous.midProbe}")
                 pairs.add("Preview to Kotlin RGGB delta" to FloatArray(4) { effectiveWbGains[it] - previous.gains[it] }.contentToString())
             }

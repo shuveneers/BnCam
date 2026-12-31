@@ -2778,32 +2778,7 @@ fun CameraScreen(
                     }
                 }
             )
-            androidx.compose.animation.AnimatedVisibility(
-                visible = sliderFeedbackText != null,
-                enter = androidx.compose.animation.fadeIn(animationSpec = tween(120)),
-                exit = androidx.compose.animation.fadeOut(animationSpec = tween(500))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .systemBarsPadding()
-                        .padding(top = 72.dp),
-                    contentAlignment = Alignment.TopCenter
-                ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.78f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text(
-                            text = sliderFeedbackText.orEmpty(),
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                        )
-                    }
-                }
-            }
+            CaptureFeedback(bnCameraManager.supportCaptureAttempt, sliderFeedbackText)
         }
 
         // --- 3. BOTTOM CONTROLS AREA ---
@@ -4449,6 +4424,39 @@ fun DetectionOverlay(
 // ==========================================
 // GENERIEKE STATUS OVERLAY COMPONENT
 // ==========================================
+/** The support prompt owns the shortcut feedback slot until the sensor is done.
+ * Keep its last string during the exit animation, even after cancellation. */
+@Composable
+private fun CaptureFeedback(
+    attempt: kotlinx.coroutines.flow.StateFlow<Long?>,
+    sliderText: String?
+) {
+    val waiting by attempt.collectAsState()
+    val message = if (waiting != null) "Hold still for support frames" else sliderText
+    var lastMessage by remember { mutableStateOf("") }
+    androidx.compose.runtime.SideEffect { if (message != null) lastMessage = message }
+    androidx.compose.animation.AnimatedVisibility(
+        visible = message != null,
+        enter = androidx.compose.animation.fadeIn(animationSpec = tween(if (waiting != null) 65 else 120)),
+        exit = androidx.compose.animation.fadeOut(animationSpec = tween(360))
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize().systemBarsPadding().padding(top = 72.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Surface(color = Color.Black.copy(alpha = 0.74f), shape = RoundedCornerShape(12.dp)) {
+                Text(
+                    text = message ?: lastMessage,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+            }
+        }
+    }
+}
+
 data class OverlayMessage(
     val title: String,
     val value: String,

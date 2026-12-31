@@ -60,8 +60,8 @@ interface Raw16RenderInput : AutoCloseable {
 }
 
 /**
- * A single selected RAW frame unpacked into the renderer/DNG RAW16 domain. It deliberately has
- * no alignment, accumulation, support-frame selection, or Master RAW16 merge state.
+ * One selected capture in the shared JPEG/DNG RAW16 domain. The optional local
+ * repair produces a derived mosaic without entering the multi-frame merge.
  */
 class SingleRaw16Frame(
     override val lensId: String,
@@ -153,10 +153,13 @@ object SingleRaw16FrameBuilder {
         }
     }
 
-    fun build(
+    suspend fun build(
         lensId: String,
         buffer: HardwareBuffer,
         geometry: com.bncam.core.runtime.RawFrameGeometry? = null,
+        supportAnchor: com.bncam.core.buffer.ZslFramePair? = null,
+        awaitSupport: (suspend () -> List<com.bncam.core.buffer.FrameLease>)? = null,
+        supportReport: (String) -> Unit = {},
         observerBuffer: HardwareBuffer? = null,
         observerConsumed: () -> Unit = {},
         sourceFormat: Int,
@@ -236,7 +239,7 @@ object SingleRaw16FrameBuilder {
             else -> null
         }
         var observerFallback: String? = null
-        val nativeRaw16Buffer = materializeWithOptionalObserver(observe, observerConsumed) { includeObserver ->
+        val original = materializeWithOptionalObserver(observe, observerConsumed) { includeObserver ->
             if (includeObserver) {
                 materialize(arrayOf(checkNotNull(observerBuffer), buffer)) // anchor last
             } else {
@@ -245,6 +248,16 @@ object SingleRaw16FrameBuilder {
                 materialize(arrayOf(buffer))
             }
         } ?: return null
+        val nativeRaw16Buffer = if (supportAnchor != null && awaitSupport != null) {
+            try {
+                val leases = awaitSupport()
+                if (leases.isEmpty()) original
+                else SupportRecovery.apply(original, supportAnchor, leases, initialContract, supportReport)
+            } catch (failure: Throwable) {
+                original.close()
+                throw failure
+            }
+        } else original
         val outputWidth = nativeRaw16Buffer.width
         val outputHeight = nativeRaw16Buffer.height
         val expectedByteCount = outputWidth.toLong() * outputHeight.toLong() * 2L

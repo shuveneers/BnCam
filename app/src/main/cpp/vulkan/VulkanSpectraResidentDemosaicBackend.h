@@ -126,6 +126,7 @@ struct SpectraResidentDemosaicResult {
 
 struct SpectraResidentColorTransformRequest {
     bool neutralDefaultRaw = false;
+    bool singleRawEdgeRepair = false;
     bncam::chroma::Model baselinePhysicalChroma{};
     bncam::luma::Model baselinePhysicalLuma{};
     const bncam::physical::Maps* noiseMaps=nullptr;

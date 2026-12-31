@@ -139,7 +139,7 @@ class DefaultRawShutterManualFallbackPolicyTest {
             800.0 * 10_000_000.0, 0.18f, 40_000_000L, bounds
         )!!
         val next = DefaultRawShutterManualFallbackPolicy.adapt(
-            initial, 0.18f, 0.05f, 40_000_000L, bounds
+            initial, 0.18f, 0.25f, 40_000_000L, bounds
         )
         assertTrue(next.lastCorrectionEv <= -1.0f)
     }

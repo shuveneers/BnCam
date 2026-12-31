@@ -220,12 +220,11 @@ object DefaultRawExposureTargetModel {
         )
     }
 
-    private fun highlightPenaltyEv(rawNearClipFraction: Float?): Float {
+    internal fun highlightPenaltyEv(rawNearClipFraction: Float?): Float {
         val clip = rawNearClipFraction?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: return 0f
-        if (clip < 0.005f) return 0f
-        // Highlight protection is a target constraint, not a slow feedback term. 0.5% near-clipping
-        // starts a small correction; sustained 5%+ pressure can reduce the target by two stops.
-        val normalized = ((clip - 0.005f) / 0.045f).coerceIn(0f, 1f)
-        return 0.35f + 1.65f * normalized
+        // A scalar green histogram cannot tell a lamp from a subject. Limit its
+        // authority quadratically near zero, with a soft half-response at 9%.
+        val area2 = clip * clip
+        return 2f * area2 / (area2 + .09f * .09f)
     }
 }

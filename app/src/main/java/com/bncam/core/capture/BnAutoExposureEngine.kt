@@ -177,7 +177,8 @@ class BnAutoExposureEngine {
         val protection = SpatialMetering.highlightEv(o,reading,subject/actual)
         val desired = subject*2.0.pow(protection+reading.correctionEv+(userEv+profileEv).coerceIn(-4f,4f))
         val product = BnAutoExposureTrajectory.nextProduct(previous.exposureProduct,actual,desired,
-            periodNs,periodNs,previous.meteringConfidence.toDouble(),reading.clipped >= .25,intent.target != null)
+            periodNs,periodNs,previous.meteringConfidence.toDouble(),reading.clipped >= .25,intent.target != null,
+            SpatialMetering.smooth((reading.clipped-.20)/.30))
         val allocation = DefaultRawExposureAllocator.allocate(product,previous.targetExposureNs,
             limits.physicalBounds,flicker,preferHeldFlickerShutter = false) ?: return null
         return previous.copy(targetISO=allocation.sensitivityIso,targetExposureNs=allocation.exposureTimeNs,
@@ -384,8 +385,8 @@ class BnAutoExposureEngine {
         val subjectTarget: Double
         val protectedProduct: Double
         val clipping = projectedDiffuseClipping(o, 1.0) ?: o.channelClipFractions.maxOrNull() ?: 0.0
-        val urgentClip = clipping >= .25 || (spatial == null && clipping >= .025 &&
-            o.spatialHighlightFraction >= .30)
+        val urgentClip = if (spatial != null) spatial.clipped >= .25
+            else clipping >= .25 || (clipping >= .025 && o.spatialHighlightFraction >= .30)
         val user = evBias.takeIf { it.isFinite() } ?: 0f
         val profile = profileEv.takeIf { it.isFinite() } ?: 0f
         val compensation = (user+profile).coerceIn(-4f,4f).toDouble()
@@ -490,6 +491,8 @@ class BnAutoExposureEngine {
         val fallEv = if (errorEv <= -0.60) -maxOf(0.90, 1.60 * confidence) else -1.0 * confidence
         val correction = if (abs(errorEv) < deadbandEv) 0.0 else errorEv.coerceIn(
             if (urgentClip) -2.0 else fallEv, riseEv)
+        val clipAuthority = spatial?.let { SpatialMetering.smooth((it.clipped-.20)/.30) }
+            ?: if (urgentClip) 1.0 else 0.0
         val previewMaximumProduct = limits.minStreamFrameDurationNs.toDouble() * bounds.maxIso
         // Once warm preview is physically saturated, additional photons belong to the exact
         // single still exposure. Do not repeatedly rebuild the same saturated preview request.
@@ -501,7 +504,8 @@ class BnAutoExposureEngine {
                     abs(log2(previous.exposureProduct / product)) < deadbandEv) previous.exposureProduct else desired
                 val next = BnAutoExposureTrajectory.nextProduct(previous.exposureProduct, product, goal,
                     feedbackIntervalNs, observedFramePeriodNs, confidence, urgentClip,
-                    touchActive = spatial?.intent?.target != null)
+                    touchActive = spatial?.intent?.target != null,
+                    clipAuthority = clipAuthority)
                 // The allocator rounds sensitivity up. At a held shutter a descending
                 // sub-ISO step would round back to the same request forever.
                 if (next < previous.exposureProduct && previous.targetISO > bounds.minIso) {
@@ -669,6 +673,10 @@ class BnAutoExposureEngine {
             allocation.exposureTimeNs <= limits.fallbackHandheldNs && (snrGain ?: 1.0) < 1.10
         val frameDuration = maxOf(allocation.exposureTimeNs, limits.minStreamFrameDurationNs,
             allocation.frameDurationNs).coerceAtMost(limits.maxFrameDurationNs)
+        val requestError = log2(desired/previous.exposureProduct)
+        val urgency = BnAutoExposureTrajectory.urgency(requestError,clipAuthority)
+        val effectiveGain = if (abs(requestError) > 1e-6)
+            log2(targetProduct/previous.exposureProduct)/requestError else 0.0
         val result = BnAutoExposureDecision(allocation.exposureTimeNs, allocation.sensitivityIso,
             frameDuration,
             when {
@@ -686,6 +694,9 @@ class BnAutoExposureEngine {
                 "sceneBody=$sceneBody;diffuse98=$diffuse98;focusChanging=${o.focusChanging};" +
                 "fallback=$fallback;actualProduct=$product;adaptiveEv=$adaptive;profileEv=$profile;" +
                 (spatial?.summary(contextEv, log2(product))?.plus(";") ?: "") +
+                "channelClip=${o.channelClipFractions};urgent=$urgentClip;subjectErrorEv=${log2(subjectTarget/product)};" +
+                "clipAuthority=$clipAuthority;trajectoryGain=$effectiveGain;attackEvPerSec=${3+9*urgency};releaseEvPerSec=3;" +
+                "goalEv=$errorEv;plannedEv=${log2(allocation.realizedExposureProduct/product)};" +
                 "subjectTarget=$subjectTarget;highlightEv=$highlightEv;diffuseClip=$clipping;userEv=$user;" +
                 "targetProduct=$desired;trajectoryProduct=$targetProduct;plannedProduct=${allocation.realizedExposureProduct};" +
                 "targetErrorEv=${log2(allocation.realizedExposureProduct / desired)};unconstrainedNs=${desired / bounds.minIso};" +

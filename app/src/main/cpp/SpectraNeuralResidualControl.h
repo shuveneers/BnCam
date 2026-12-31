@@ -64,6 +64,8 @@ enum class NeuralCharacterPreset : std::uint8_t {
     Clean = 1,
     Texture = 2,
     Night = 3,
+    Base = 4,
+    Detail = 5,
 };
 
 // Character is never stored as hidden native state. Selecting a character
@@ -74,6 +76,21 @@ inline NeuralDenoiseControls neuralCharacterControls(
     NeuralDenoiseControls out{};
     out.enabled = enabled;
     switch (preset) {
+        case NeuralCharacterPreset::Base:
+            out.noiseReduction = 1.0f;
+            out.lumaNoise = out.chromaNoise = 0.5f;
+            out.detailProtection = out.lowFrequencyCleanup = 0.5f;
+            out.adaptiveResponse = 1.0f;
+            break;
+        case NeuralCharacterPreset::Detail:
+            out.noiseReduction = 1.0f;
+            out.lumaNoise = 0.380f;
+            out.chromaNoise = 0.700f;
+            out.detailProtection = 0.900f;
+            out.lowFrequencyCleanup = 0.650f;
+            out.adaptiveResponse = 1.0f;
+            break;
+        // Kept for native compatibility with archived profiles.
         case NeuralCharacterPreset::Clean:
             out.noiseReduction = 1.0f;
             out.lumaNoise = 0.775f;
@@ -92,9 +109,9 @@ inline NeuralDenoiseControls neuralCharacterControls(
             break;
         case NeuralCharacterPreset::Night:
             out.noiseReduction = 1.0f;
-            out.lumaNoise = 0.675f;
+            out.lumaNoise = 0.650f;
             out.chromaNoise = 0.950f;
-            out.detailProtection = 0.575f;
+            out.detailProtection = 0.700f;
             out.lowFrequencyCleanup = 0.960f;
             out.adaptiveResponse = 1.0f;
             break;

@@ -21,7 +21,7 @@ class Vulkan:
         sys.argv=['lab',str(BIN)]
         n=512**2
         try:
-            self.t=vk.Kernel('spectra_tone_resident',[12*n,12*n,4*n,4*13000,1024,256,256,4*n,256,256,4*n,4*n,4*n])
+            self.t=vk.Kernel('spectra_tone_resident',[12*n,12*n,4*n,4*13000,1024,256,256,4*n,256,12*n,4*n,4*n,4*n])
             self.d=vk.Kernel('spectra_demosaic_resident',[4*n,12*n,12*n,4*n,2*n,304,512,512],True)
             sizes=[2*n,4*n,256000,4*4541,12*n,512,256]
             self.p=vk.Kernel('raw_preview',sizes)
@@ -95,7 +95,7 @@ class Vulkan:
         self.stats=dict(clipped=int(stats[539]),samples=int(stats[540]),reserve=float(stats.view('f')[550]))
         assert k[0][:len(data)]==data
         return np.frombuffer(k[1][:4*w*h],'u1').reshape(h,w,4)[:,:,:3].astype(float)/255
-    def sensor(self,src,wb=(1,1,1),matrix=np.eye(3),pattern=0,route=(1,),cov=None,luma=False,chroma=True,diagnostic=False,hsm=None):
+    def sensor(self,src,wb=(1,1,1),matrix=np.eye(3),pattern=0,route=(1,),cov=None,luma=False,chroma=True,diagnostic=False,hsm=None,edge_repair=False):
         k=self.d
         h,w=src.shape[:2]
         model=cov is not None
@@ -115,7 +115,7 @@ class Vulkan:
         if hsm is not None:put(k[7],hsm)
         def dispatch(mode,step=1):
             values=(*wb,.0001,*np.ravel(matrix),1,1,1) if mode==3 or mode>=14 else [0]*16
-            push=pack('4I16f4I8f',w,h,pattern,mode,*values,(31 if luma else 27) if model else 0,
+            push=pack('4I16f4I8f',w,h,pattern,mode,*values,((31 if luma else 27) | (32 if edge_repair else 0)) if model else 0,
                       3,3,0,*m[0],0,.9 if luma else 0,int(diagnostic),int(model and chroma))
             k.run(push,groups((w+step-1)//step),groups((h+step-1)//step))
         if src.ndim==2:

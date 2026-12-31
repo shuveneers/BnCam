@@ -7,7 +7,7 @@ import org.junit.Test
 
 class SpectraNaturalDefaultsSourceContractTest {
     @Test
-    fun `natural defaults are one source of truth while spectra toggle stays off`() {
+    fun `zero defaults are one source of truth while spectra toggle stays off`() {
         val render = File("src/main/java/com/bncam/core/quality/RenderQualityConfig.kt").readText()
         val resolver = File("src/main/java/com/bncam/core/quality/LibpatcherProfileResolver.kt").readText()
         val tuningUi = File("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt").readText()

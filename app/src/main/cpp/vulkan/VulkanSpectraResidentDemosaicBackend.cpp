@@ -1314,7 +1314,8 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     push.cfaEvidence1[3] = physicalChromaReady ? 1.f : 0.f;
     // Mode 3 does not use the residual sampling stride. Reuse it as an explicit
     // heteroscedastic-statistics bit; no push-constant ABI or buffer change.
-    push.residualStride = (mapped?8u:0u) | (noise.adaptiveSpatialNoise ? 1u : 0u) |
+    push.residualStride = (request.singleRawEdgeRepair && physicalChromaReady ? 32u : 0u) |
+                          (mapped?8u:0u) | (noise.adaptiveSpatialNoise ? 1u : 0u) |
                           (noise.protectCoherentDetail ? 2u : 0u) |
                           (request.baselinePhysicalLuma.adaptiveCoherentLuma ? 4u : 0u);
     push.ccm[9] = mapped ? float(maps->cols) : physicalShapeReady ? float(request.physicalSpatialColumns) : 0.f;

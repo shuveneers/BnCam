@@ -212,6 +212,32 @@ endif()
 
 # Production RAW capture canonicalization. Moves RAW10/RAW_SENSOR unpack, pre-correction crop
 # and sample-domain mapping off CPU/OpenCV while preserving the existing DNG payload contract.
+set(BNCAM_SINGLE_SUPPORT_SPV "${BNCAM_GENERATED_SHADER_DIR}/single_support.spv")
+set(BNCAM_SINGLE_SUPPORT_HEADER "${BNCAM_GENERATED_SHADER_DIR}/SingleSupportSpirv.h")
+if(BNCAM_GLSLC)
+    add_custom_command(
+            OUTPUT "${BNCAM_SINGLE_SUPPORT_HEADER}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${BNCAM_GENERATED_SHADER_DIR}"
+            COMMAND "${BNCAM_GLSLC}" --target-env=vulkan1.1 -O
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/single_support.comp"
+                    -o "${BNCAM_SINGLE_SUPPORT_SPV}"
+            COMMAND "${CMAKE_COMMAND}"
+                    -DINPUT=${BNCAM_SINGLE_SUPPORT_SPV}
+                    -DOUTPUT=${BNCAM_SINGLE_SUPPORT_HEADER}
+                    -DSYMBOL=getSingleSupportSpirv
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
+            DEPENDS
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/single_support.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
+            VERBATIM
+    )
+    add_custom_target(bncam_single_support_shader
+            DEPENDS "${BNCAM_SINGLE_SUPPORT_HEADER}")
+    set(BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE 1)
+else()
+    set(BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE 0)
+endif()
+
 set(BNCAM_RAW_CAPTURE_CANONICALIZE_SPV "${BNCAM_GENERATED_SHADER_DIR}/raw_capture_canonicalize.spv")
 set(BNCAM_RAW_CAPTURE_CANONICALIZE_HEADER "${BNCAM_GENERATED_SHADER_DIR}/RawCaptureCanonicalizeSpirv.h")
 if(BNCAM_GLSLC)
@@ -393,6 +419,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/yuv_single_frame_isp.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/AntiZipper.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             VERBATIM
@@ -537,6 +564,7 @@ if(BNCAM_GLSLC)
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/cmake/EmbedSpirv.cmake"
             DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/spectra_tone_resident.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/AntiZipper.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/DisplayResidual.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/Photographic.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/RawShoulder.glsl"
@@ -623,6 +651,9 @@ endif()
 if(TARGET bncam_raw10_unpack_shader)
     add_dependencies(bncam bncam_raw10_unpack_shader bncam_raw16_canonicalize_shader)
 endif()
+if(TARGET bncam_single_support_shader)
+    add_dependencies(bncam bncam_single_support_shader)
+endif()
 if(TARGET bncam_raw_capture_canonicalize_shader)
     add_dependencies(bncam bncam_raw_capture_canonicalize_shader)
 endif()
@@ -654,6 +685,7 @@ if(TARGET bncam_spectra_tone_shader)
     add_dependencies(bncam bncam_spectra_tone_shader)
 endif()
 target_compile_definitions(bncam PRIVATE
+        BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE=${BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE}
         BNCAM_RAW_CAPTURE_CANONICALIZE_SHADER_AVAILABLE=${BNCAM_RAW_CAPTURE_CANONICALIZE_SHADER_AVAILABLE}
         BNCAM_RAW_JPEG_NORMALIZE_SHADER_AVAILABLE=${BNCAM_RAW_JPEG_NORMALIZE_SHADER_AVAILABLE}
         BNCAM_RAW_MULTIFRAME_ALIGNMENT_SHADER_AVAILABLE=${BNCAM_RAW_MULTIFRAME_ALIGNMENT_SHADER_AVAILABLE}
@@ -670,6 +702,10 @@ target_compile_definitions(bncam PRIVATE
         BNCAM_SPECTRA_RAW_FINALIZE_SHADER_AVAILABLE=${BNCAM_SPECTRA_RAW_FINALIZE_SHADER_AVAILABLE}
         BNCAM_SPECTRA_TONE_SHADER_AVAILABLE=${BNCAM_SPECTRA_TONE_SHADER_AVAILABLE}
 )
+# Debug APKs are used for on-device capture timing. Keep symbols and
+# floating point semantics, but optimize the per-site RAW and ISP loops.
+set_property(SOURCE DngMerger.cpp IspCore.cpp native-lib.cpp APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>" "$<$<CONFIG:Debug>:-ffp-contract=off>")
 target_include_directories(bncam PRIVATE "${BNCAM_GENERATED_SHADER_DIR}")
 
 target_include_directories(bncam PRIVATE

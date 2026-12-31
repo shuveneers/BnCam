@@ -9,10 +9,14 @@ import kotlin.math.pow
  * The published product is only the last point on the trajectory, never a photometric measurement.
  */
 internal object BnAutoExposureTrajectory {
+    fun urgency(error: Double, authority: Double) =
+        authority.coerceIn(0.0,1.0)*SpatialMetering.smooth(-error/.05)
+
     fun nextProduct(publishedProduct: Double, physicalProduct: Double, goalProduct: Double,
         elapsedSensorNs: Long, framePeriodNs: Long, confidence: Double, urgentClipping: Boolean,
-        touchActive: Boolean = false): Double {
-        require(listOf(publishedProduct, physicalProduct, goalProduct).all { it.isFinite() && it > 0 })
+        touchActive: Boolean = false, clipAuthority: Double = if (urgentClipping) 1.0 else 0.0): Double {
+        require(publishedProduct.isFinite() && publishedProduct > 0 &&
+            physicalProduct.isFinite() && physicalProduct > 0 && goalProduct.isFinite() && goalProduct > 0)
         val frame = framePeriodNs.coerceIn(8_000_000L, 200_000_000L)
         // Dropped observations cannot accumulate a large visible jump.
         val seconds = elapsedSensorNs.coerceIn(1L, frame).toDouble() / 1e9
@@ -21,9 +25,11 @@ internal object BnAutoExposureTrajectory {
         val tau = if (touchActive) 0.145 else 0.22
         // A censored sky only proves a lower bound. Follow that bound promptly until
         // real signal returns, even if each individual step looks small.
-        val response = if (urgentClipping && error < 0) .035 else tau + .12*(1-trust)
+        val urgency = urgency(error,clipAuthority)
+        val normal = tau + .12*(1-trust)
+        val response = normal + urgency*(.035-normal)
         val alpha = 1 - exp(-seconds / response)
-        val speed = if (urgentClipping && error < 0) 12.0 else 3.0
+        val speed = 3.0 + 9.0*urgency
         val change = (error * alpha).coerceIn(-speed * seconds, speed * seconds)
         // A faulty/unrealized HAL cannot take the trajectory arbitrarily far from truth.
         val lead = log2(publishedProduct / physicalProduct)

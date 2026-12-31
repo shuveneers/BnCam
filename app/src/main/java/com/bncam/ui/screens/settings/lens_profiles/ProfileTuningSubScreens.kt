@@ -20,6 +20,9 @@ import com.bncam.core.quality.LibpatcherProfileResolver
 import com.bncam.core.quality.SpectraProfileCharacterValues
 import com.bncam.core.quality.SpectraProfileCharacters
 import com.bncam.core.quality.SpectraProfileDefaults
+import com.bncam.core.quality.SpectraProfileState
+import com.bncam.ui.screens.settings.SettingsSelectionDialog
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.bncam.data.profile.BncProfileCodec
 import com.bncam.data.profile.BncProfileDeviceCapabilities
 import com.bncam.data.settings.CaptureSettingKeys
@@ -93,7 +96,7 @@ fun OriginalSettingsScreen(lensId: String, profileIndex: Int, onNavigateBack: ()
                 profileId = profileId,
                 key = ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER,
                 title = "Anti-zipper",
-                description = "Final post-sharpen contour-artifact repair. 0.00 is exact neutral/off. Higher values search progressively harder for zipper, stair-step, double-edge, halo and non-monotone oscillation created or exposed by Edge, Detail or Global Sharpness, then reconstruct only the offending contour samples into a clean monotone line.",
+                description = "Detects alternating light and dark pixels along edges and thin lines. 0 turns repair off. Higher values allow stronger correction where a pattern is detected. Clean edges stay untouched.",
                 defaultValue = ProfileDetailDefaults.ANTI_ZIPPER,
                 valueRange = 0f..1f,
                 formatter = { value -> String.format(Locale.US, "%.2f", value) }
@@ -137,104 +140,103 @@ fun OriginalSettingsScreen(lensId: String, profileIndex: Int, onNavigateBack: ()
 
 @Composable
 private fun DenoiseSection(repo: SettingsRepository, profileId: String) {
-    val scope = rememberCoroutineScope()
-    val neuralEnabledInt by repo.getProfileInt(profileId, ProfileIspKeys.SPECTRA_ENABLED, 0)
-        .collectAsStateWithLifecycle(initialValue = 0)
-    val neuralEnabled = neuralEnabledInt == 1
-
-    val neuralLuma by repo.getProfileFloat(profileId, ProfileIspKeys.SPECTRA_LUMA, SpectraProfileDefaults.LUMA)
-        .collectAsStateWithLifecycle(initialValue = SpectraProfileDefaults.LUMA)
-    val neuralChroma by repo.getProfileFloat(profileId, ProfileIspKeys.SPECTRA_CHROMA, SpectraProfileDefaults.CHROMA)
-        .collectAsStateWithLifecycle(initialValue = SpectraProfileDefaults.CHROMA)
-    val neuralDetail by repo.getProfileFloat(profileId, ProfileIspKeys.SPECTRA_DETAIL, SpectraProfileDefaults.DETAIL_PROTECTION)
-        .collectAsStateWithLifecycle(initialValue = SpectraProfileDefaults.DETAIL_PROTECTION)
-    val neuralLowFrequency by repo.getProfileFloat(profileId, ProfileIspKeys.SPECTRA_LOW_FREQUENCY, SpectraProfileDefaults.LOW_FREQUENCY)
-        .collectAsStateWithLifecycle(initialValue = SpectraProfileDefaults.LOW_FREQUENCY)
-    val neuralCharacter = SpectraProfileCharacters.infer(
-        SpectraProfileCharacterValues(
-            luma = neuralLuma,
-            chroma = neuralChroma,
-            detailProtection = neuralDetail,
-            lowFrequency = neuralLowFrequency
-        )
+    val stored by remember(repo, profileId) { repo.spectraFlow(profileId) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val binding = rememberOptimisticPersistedBinding(
+        stableKey = "$profileId:spectra",
+        authoritativeValue = stored ?: return,
+        persist = { state ->
+            val values = state.values
+            repo.setProfileOverrideBatch(
+                profileId = profileId,
+                intValues = mapOf(ProfileIspKeys.SPECTRA_ENABLED to if (state.enabled) 1 else 0),
+                floatValues = mapOf(
+                    ProfileIspKeys.SPECTRA_LUMA to values.luma,
+                    ProfileIspKeys.SPECTRA_CHROMA to values.chroma,
+                    ProfileIspKeys.SPECTRA_DETAIL to values.detailProtection,
+                    ProfileIspKeys.SPECTRA_LOW_FREQUENCY to values.lowFrequency
+                )
+            )
+        }
     )
+    val state = binding.value
+    val neuralEnabled = state.enabled
+    val values = state.values
+    val neuralCharacter = SpectraProfileCharacters.infer(values)
+    var choose by remember(profileId) { mutableStateOf(false) }
+    var previous by rememberSaveable(profileId) { mutableStateOf<FloatArray?>(null) }
+    fun apply(next: SpectraProfileState) {
+        if (values != next.values && values != SpectraProfileDefaults.values()) previous = values.array()
+        binding.update(next)
+    }
 
     SettingsCard(
         title = "Neural Denoise",
-        description = "Profile-scoped RAW neural denoise. When enabled, master writeback authority and sigma/SNR adaptation are fixed at 100%. The model reads normalized RAW together with the lens Physical Noise Model, predicts a noise residual, and the controls below shape its luma/chroma cleanup."
+        description = "Spectra adapts to the noise measured for this lens. Switching it on starts all four controls at zero. Choose a preset or fine-tune the result."
     ) {
         ChoiceSettingRow(
-            title = "Enabled",
-            description = "Enable or disable Neural Denoise. Off is exact identity; On runs with fixed 100% master authority and full sigma/SNR adaptation. Luma, Chroma and the protection controls below determine how that predicted residual is applied.",
+            title = "Spectra",
+            description = "At zero, gentle cleanup is active. Off bypasses neural denoising.",
             value = if (neuralEnabled) "On" else "Off",
             options = listOf("Off", "On"),
-            onSelected = { selected ->
-                scope.launch {
-                    repo.setProfileIntOverride(profileId, ProfileIspKeys.SPECTRA_ENABLED, if (selected == "On") 1 else 0)
-                }
-            }
+            onSelected = { apply(state.toggle(it == "On")) }
         )
-        ChoiceSettingRow(
-            title = "Character",
-            description = "Natural, Clean, Texture and Night are transparent presets over Luma, Chroma, Detail Protection and Low Frequency Cleanup. They never change master authority, full sigma/SNR adaptation or the Physical Noise Model.",
-            value = neuralCharacter,
-            options = SpectraProfileCharacters.names,
-            onSelected = { selected ->
-                SpectraProfileCharacters.byName(selected)?.let { character ->
-                    scope.launch {
-                        val values = character.values
-                        repo.setProfileOverrideBatch(
-                            profileId = profileId,
-                            intValues = mapOf(ProfileIspKeys.SPECTRA_ENABLED to 1),
-                            floatValues = mapOf(
-                                ProfileIspKeys.SPECTRA_LUMA to values.luma,
-                                ProfileIspKeys.SPECTRA_CHROMA to values.chroma,
-                                ProfileIspKeys.SPECTRA_DETAIL to values.detailProtection,
-                                ProfileIspKeys.SPECTRA_LOW_FREQUENCY to values.lowFrequency
-                            )
-                        )
+        if (neuralEnabled) {
+            SettingValueRow(
+                title = "Preset",
+                description = SpectraProfileCharacters.byName(neuralCharacter)?.description
+                    ?: "Your own mix. Choose Base to return all controls to zero.",
+                value = neuralCharacter
+            ) { choose = true }
+            if (choose) {
+                SettingsSelectionDialog(
+                    title = "Spectra preset",
+                    options = SpectraProfileCharacters.names,
+                    value = neuralCharacter,
+                    label = { it },
+                    onDismiss = { choose = false },
+                    onSelected = { name ->
+                        SpectraProfileCharacters.byName(name)?.let { apply(state.copy(values = it.values)) }
+                    }
+                )
+            }
+            previous?.let { saved ->
+                val backup = SpectraProfileCharacterValues(saved[0], saved[1], saved[2], saved[3])
+                if (backup != values) {
+                    SettingValueRow("Previous settings", SpectraProfileCharacters.infer(backup), "Restore") {
+                        previous = null
+                        binding.update(state.copy(values = backup))
                     }
                 }
             }
-        )
-        ProfileSignedSlider(
-            repo = repo,
-            profileId = profileId,
-            key = ProfileIspKeys.SPECTRA_LUMA,
-            title = "Luma",
-            description = "Controls how strongly the common/luminance component of the model-predicted RAW noise residual is removed.",
-            enabled = neuralEnabled,
-            defaultValue = SpectraProfileDefaults.LUMA
-        )
-        ProfileSignedSlider(
-            repo = repo,
-            profileId = profileId,
-            key = ProfileIspKeys.SPECTRA_CHROMA,
-            title = "Chroma",
-            description = "Controls how strongly chroma and green-difference components of the model-predicted RAW noise residual are removed.",
-            enabled = neuralEnabled,
-            defaultValue = SpectraProfileDefaults.CHROMA
-        )
-        ProfileSignedSlider(
-            repo = repo,
-            profileId = profileId,
-            key = ProfileIspKeys.SPECTRA_DETAIL,
-            title = "Detail Protection",
-            description = "Raises or lowers the posterior-aware protection gate. It can reduce cleanup around credible detail, never create a separate sharpening or denoise pass.",
-            enabled = neuralEnabled,
-            defaultValue = SpectraProfileDefaults.DETAIL_PROTECTION
-        )
-        ProfileSignedSlider(
-            repo = repo,
-            profileId = profileId,
-            key = ProfileIspKeys.SPECTRA_LOW_FREQUENCY,
-            title = "Low Frequency Cleanup",
-            description = "Controls the coarse neural residual component used for clouds, blotches and coherent low-frequency noise.",
-            enabled = neuralEnabled,
-            defaultValue = SpectraProfileDefaults.LOW_FREQUENCY
-        )
+            SpectraSlider("Luma", "Reduce grain in light and dark areas.",
+                values.luma, SpectraProfileDefaults.LUMA) {
+                binding.update(state.copy(values = values.copy(luma = it)))
+            }
+            SpectraSlider("Chroma", "Reduce coloured speckles while keeping colour boundaries distinct.",
+                values.chroma, SpectraProfileDefaults.CHROMA) {
+                binding.update(state.copy(values = values.copy(chroma = it)))
+            }
+            SpectraSlider("Detail Protection", "Keep fine textures. Higher settings also protect edges between colours.",
+                values.detailProtection, SpectraProfileDefaults.DETAIL_PROTECTION) {
+                binding.update(state.copy(values = values.copy(detailProtection = it)))
+            }
+            SpectraSlider("Low Frequency Cleanup", "Reduce broad patches and uneven colour in shadows.",
+                values.lowFrequency, SpectraProfileDefaults.LOW_FREQUENCY) {
+                binding.update(state.copy(values = values.copy(lowFrequency = it)))
+            }
+        }
     }
+}
 
+@Composable
+private fun SpectraSlider(title: String, description: String, value: Float, zero: Float, update: (Float) -> Unit) {
+    SettingSliderRow(
+        title = title, description = description, value = value, valueRange = -1f..1f,
+        onValueChange = { update((it * 100f).roundToInt().coerceIn(-100, 100) / 100f) },
+        valueFormatter = { if (it == zero) "0.00" else String.format(Locale.US, "%+.2f", it) },
+        onResetValue = { if (value != zero) update(zero) }
+    )
 }
 
 @Composable

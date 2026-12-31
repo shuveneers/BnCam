@@ -6831,6 +6831,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.deferFullReadback = true;
         request.wbRgb = {wbRgb[0], wbRgb[1], wbRgb[2]};
         request.preWbCloudCorrectionReady = false;
+        request.singleRawEdgeRepair = meta.singleShotRaw;
         request.baselinePhysicalChroma = baselinePhysicalChroma;
         request.baselinePhysicalLuma = baselinePhysicalLuma;
         request.noiseMaps=&maps;
@@ -7898,6 +7899,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             : 1.0f;
 
     bncam::display::Transfer displayTransfer{};
+    bool toneJacobianGpu=false;
+    float toneJacobianGpuMs=0.f;
+    const char* toneJacobianRoute=toneNoisePropagationRequired ? "CPU_REFERENCE" : "INACTIVE";
     if (toneNoisePropagationRequired) {
         const auto tonePropagationStart = IspClock::now();
         std::vector<double> actualTotalToneDerivatives;
@@ -7912,6 +7916,35 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         const cv::Vec3f phase5RgAxis(0.7874f, -0.2126f, -0.2126f);
         const cv::Vec3f phase5BgAxis(-0.0722f, -0.0722f, 0.9278f);
         const float exposure=phase5FllfConservativePropagationGain*exposureGain;
+        std::vector<float> derivatives;
+        if(meta.singleShotRaw && vulkanSceneObserverActive && !sceneRgbSamples.empty() &&
+           sceneRgbSamples.size()==vulkanSceneObserver.sampleCount){
+            bncam::vulkan::SpectraResidentToneRequest probe{};
+            probe.frameWidth=demosaicInputWidth;
+            probe.frameHeight=demosaicInputHeight;
+            probe.residentSceneGeneration=vulkanSceneObserver.residentSceneGeneration;
+            probe.derivativeCount=vulkanSceneObserver.sampleCount;
+            probe.derivativeStep=vulkanSceneObserver.sampleStep;
+            probe.isRawBayer=true;
+            probe.exposureGain=exposure;
+            probe.highlightReserve=rawReserve;
+            probe.baselineSigma=baselineSigma;
+            probe.photographic=uiConfig.photographic;
+            probe.profileColorSaturation=uiConfig.profileColorSaturation;
+            probe.profileColorContrast=uiConfig.profileColorContrast;
+            probe.toneLut=vulkanToneLut.data();
+            probe.toneLutFloatCount=vulkanToneLut.size();
+            auto out=bncam::vulkan::VulkanRuntime::instance().executeSpectraResidentTone(probe);
+            toneJacobianRoute="CPU_FALLBACK";
+            if(out.success && out.derivatives.size()==10*sceneRgbSamples.size() &&
+               std::all_of(out.derivatives.begin(),out.derivatives.end(),[](float v){return std::isfinite(v);})){
+                derivatives=std::move(out.derivatives);
+                toneJacobianGpu=true;
+                toneJacobianGpuMs=out.totalMs;
+                toneJacobianRoute="VULKAN";
+            }
+        }
+        // Keep the double-precision covariance reduction in the original order.
         for (const cv::Vec3f& sampledRgb : sceneRgbSamples) {
             const auto scene=sampledRgb*exposure;
             const float eps=0.002f*std::max(0.02f,phase5LumaCpu(scene));
@@ -7922,9 +7955,16 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 if (midpoint) *midpoint=phase5LumaCpu((low+high)*.5f);
                 return (high-low)*(exposure/(2.f*eps));
             };
-            const auto dy=numericAxisDerivative(phase5YAxis,&displayY);
-            const auto dr=numericAxisDerivative(phase5RgAxis);
-            const auto db=numericAxisDerivative(phase5BgAxis);
+            cv::Vec3f dy,dr,db;
+            if(toneJacobianGpu){
+                const float* t=derivatives.data()+10*covarianceSamples;
+                dy={t[0],t[1],t[2]}; dr={t[3],t[4],t[5]}; db={t[6],t[7],t[8]};
+                displayY=t[9];
+            }else{
+                dy=numericAxisDerivative(phase5YAxis,&displayY);
+                dr=numericAxisDerivative(phase5RgAxis);
+                db=numericAxisDerivative(phase5BgAxis);
+            }
             // Compose the RGB-output derivatives with RGB -> (Y,R-G,B-G).
             // Average J*C*J^T per sample, retaining cross-channel covariance.
             std::array<double,9> jacobian{};
@@ -8923,6 +8963,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << (vulkanTone.perceptualDetailRequested ? "VULKAN_RESIDENT_DISPLAY_DETAIL" : "BYPASSED")
             << "; phase12PerceptualDetailApplied=" << (vulkanTone.perceptualDetailApplied ? "true" : "false")
             << "; phase12PerceptualDetailEvaluatedPixels=" << vulkanTone.perceptualDetailEvaluatedPixels
+            << "; phase12AntiZipperChangedPixels=" << vulkanTone.antiZipperChangedPixels
             << "; phase12PerceptualDetailChangedPixels=" << vulkanTone.perceptualDetailChangedPixels
             << "; phase12PerceptualDetailEdgeSupportedPixels=" << vulkanTone.perceptualDetailEdgeSupportedPixels
             << "; phase12PerceptualDetailNoiseRejectedPixels=" << vulkanTone.perceptualDetailNoiseRejectedPixels
@@ -9805,6 +9846,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; spectraAwbPropagationMs=" << residualNoiseState.awbPropagationMs
             << "; spectraColourTransformPropagationMs=" << residualNoiseState.colourTransformPropagationMs
             << "; spectraTonePropagationMs=" << residualNoiseState.tonePropagationMs
+            << "; toneJacobianBackend=" << toneJacobianRoute
+            << "; toneJacobianGpuMs=" << toneJacobianGpuMs
             << "; spectraTonePropagationTimingMode=nested_in_phase5ToneStageMs"
             << "; spectraMeasuredPostDemosaicResidualMs="
             << residualNoiseState.measuredPostDemosaicResidualMs

@@ -704,6 +704,11 @@ void runTone(uvec2 gid) {
         if(((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[61],chromaSample(rgb));
         rgb = applyProfileColor(rgb, ivec2(gid),rawSceneSaturation(preKhronos.r,preKhronos.g,preKhronos.b));
         rgb = compressToUnitGamutPreserveLuma(rgb,rendered);
+        if (PHOTO_AT(12)>0.0 && pc.presenceReserved0!=0u) {
+            vec2 p=(vec2(gid)+0.5)*0.5-0.5;
+            float base=exp2(fllfBilinearGaussian(0u,(pc.frameWidth+1u)/2u,(pc.frameHeight+1u)/2u,p));
+            rgb=photoLocalBalance(rgb,base*pc.exposureGain,max(0.0,fllfParam(19u,0.0)));
+        }
         photoRawTone(rgb.r,rgb.g,rgb.b);
         if(((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[62],chromaSample(rgb));
     } else {
@@ -1123,9 +1128,27 @@ float pairedRidgeWidth2Evidence(float a, float b, float c, float d, float sigma)
     return contrastGate * coreGate * sideGate * opposingGate;
 }
 
+// 16x16 output plus four pixels of immutable halo. The final result of
+// Legibility, Edge, Detail and Global is now available for EVERY neighbour.
+shared float zipperTile[576];
+float zipperY(ivec2 p){
+    ivec2 offset=p-ivec2(gl_WorkGroupID.xy)*16+4;
+    return zipperTile[offset.y*24+offset.x];
+}
+#include "AntiZipper.glsl"
+
+// Preserve channel ratios when possible. A black tooth has no colour
+// direction, so the residual luminance is supplied on the neutral axis.
+vec3 zipperRgb(vec3 rgb,float y,float fixedY){
+    if(fixedY==y)return rgb;
+    float scale=y>1.e-6 ? min(fixedY/y,2.60) : 0.0;
+    return compressToUnitGamutPreserveLuma(rgb*scale+vec3(max(0.,fixedY-y*scale)),rgb);
+}
+
 void proposePerceptualDetail(uvec2 gid) {
     if (gid.x >= pc.frameWidth || gid.y >= pc.frameHeight) return;
-    atomicAdd(telemetry[48], 1u);
+    if(gl_LocalInvocationIndex==0u)
+        atomicAdd(telemetry[48],min(16u,pc.frameWidth-gid.x)*min(16u,pc.frameHeight-gid.y));
 
     int x = int(gid.x);
     int y = int(gid.y);
@@ -1135,10 +1158,9 @@ void proposePerceptualDetail(uvec2 gid) {
     float legibilityAuthority = clamp(telemetryFloat(40u, 0.0), -1.0, 1.0);
     float detailAuthority = clamp(telemetryFloat(41u, 0.0), -1.0, 1.0);
     float edgeAuthority = clamp(telemetryFloat(42u, 0.0), -1.0, 1.0);
-    float antiZipperAuthority = clamp(telemetryFloat(44u, 0.0), 0.0, 1.0);
     if (abs(amount) <= 1.0e-6 && abs(legibilityAuthority) <= 1.0e-6 &&
-        abs(detailAuthority) <= 1.0e-6 && abs(edgeAuthority) <= 1.0e-6 && antiZipperAuthority <= 1.0e-6) {
-        writeLinearDetailScratch(gid, centerRgb);
+        abs(detailAuthority) <= 1.0e-6 && abs(edgeAuthority) <= 1.0e-6) {
+        writeLinearDetailScratch(gid,centerRgb);
         return;
     }
 
@@ -1680,94 +1702,6 @@ void proposePerceptualDetail(uvec2 gid) {
     }
     proposedY = clamp(proposedY, 0.0, 1.0);
 
-    // DELTA 0207 — Anti-zipper is the FINAL sharpness artifact guard.
-    // It compares the completed Edge -> Detail -> Global result against the immutable pre-sharpen
-    // contour neighbourhood. Therefore it can repair zipper/halo reversals created by Edge itself,
-    // Detail, Global Sharpness, or their combination. Text and natural micro-ridges remain owned by
-    // Legibility/Detail and are explicitly excluded.
-    if (antiZipperAuthority > 1.0e-6 && nonTextMask > 1.0e-4) {
-        float gxFineZ = 0.5 * (r - l);
-        float gyFineZ = 0.5 * (d - u);
-        float gxCoarseZ = 0.25 * (r2 - l2);
-        float gyCoarseZ = 0.25 * (d2 - u2);
-        float gradFineZ = sqrt(max(0.0, gxFineZ * gxFineZ + gyFineZ * gyFineZ));
-        float gradCoarseZ = sqrt(max(0.0, gxCoarseZ * gxCoarseZ + gyCoarseZ * gyCoarseZ));
-        float alignZ = clamp((gxFineZ * gxCoarseZ + gyFineZ * gyCoarseZ) /
-                max(gradFineZ * gradCoarseZ, 1.0e-8), -1.0, 1.0);
-        float stableGxZ = 0.72 * gxFineZ + 0.28 * gxCoarseZ;
-        float stableGyZ = 0.72 * gyFineZ + 0.28 * gyCoarseZ;
-        float axZ = abs(stableGxZ);
-        float ayZ = abs(stableGyZ);
-        float axisSumZ = max(axZ + ayZ, 1.0e-6);
-        float wxZ = axZ / axisSumZ;
-        float wyZ = ayZ / axisSumZ;
-
-        float xm1Z = stableGxZ >= 0.0 ? l : r;
-        float xp1Z = stableGxZ >= 0.0 ? r : l;
-        float xm2Z = stableGxZ >= 0.0 ? l2 : r2;
-        float xp2Z = stableGxZ >= 0.0 ? r2 : l2;
-        float ym1Z = stableGyZ >= 0.0 ? u : d;
-        float yp1Z = stableGyZ >= 0.0 ? d : u;
-        float ym2Z = stableGyZ >= 0.0 ? u2 : d2;
-        float yp2Z = stableGyZ >= 0.0 ? d2 : u2;
-        float minus1Z = wxZ * xm1Z + wyZ * ym1Z;
-        float plus1Z = wxZ * xp1Z + wyZ * yp1Z;
-        float minus2Z = wxZ * xm2Z + wyZ * ym2Z;
-        float plus2Z = wxZ * xp2Z + wyZ * yp2Z;
-
-        float plateauMinusZ = 0.34 * minus1Z + 0.66 * minus2Z;
-        float plateauPlusZ = 0.34 * plus1Z + 0.66 * plus2Z;
-        float signedStepZ = plateauPlusZ - plateauMinusZ;
-        float stepHeightZ = abs(signedStepZ);
-        if (stepHeightZ > 1.0e-6) {
-            float stepSignZ = signedStepZ >= 0.0 ? 1.0 : -1.0;
-            float edgePersistZ = smoothstep(max(0.008, 1.35 * sigma), max(0.034, 4.4 * sigma), gradCoarseZ) *
-                    smoothstep(0.56, 0.90, alignZ) *
-                    smoothstep(max(0.012, 2.0 * sigma), max(0.050, 6.0 * sigma), stepHeightZ);
-            float ownershipZ = edgePersistZ * nonTextMask * (1.0 - 0.98 * microRidgeMask);
-
-            // Legitimate positive acutance is allowed before a sample is called a zipper. This is
-            // derived from the actual Edge and Global controls, so the guard cannot simply flatten
-            // a deliberately sharp contour. Negative controls soften inward and need little margin.
-            float positiveAcutanceZ = max(0.0, edgeAuthority) + 0.70 * max(0.0, amount);
-            float intendedExcursionZ = min(0.16 * stepHeightZ,
-                    0.020 * positiveAcutanceZ + 0.10 * stepHeightZ * positiveAcutanceZ);
-            float toleranceZ = max(0.75 * sigma, intendedExcursionZ);
-
-            float preViolationZ =
-                    max(0.0, -stepSignZ * (minus1Z - minus2Z)) +
-                    max(0.0, -stepSignZ * (centerY - minus1Z)) +
-                    max(0.0, -stepSignZ * (plus1Z - centerY)) +
-                    max(0.0, -stepSignZ * (plus2Z - plus1Z));
-            float postViolationZ =
-                    max(0.0, -stepSignZ * (minus1Z - minus2Z) - toleranceZ) +
-                    max(0.0, -stepSignZ * (proposedY - minus1Z) - toleranceZ) +
-                    max(0.0, -stepSignZ * (plus1Z - proposedY) - toleranceZ) +
-                    max(0.0, -stepSignZ * (plus2Z - plus1Z) - toleranceZ);
-
-            float plateauLoZ = min(plateauMinusZ, plateauPlusZ);
-            float plateauHiZ = max(plateauMinusZ, plateauPlusZ);
-            float overshootZ = max(0.0, plateauLoZ - proposedY - toleranceZ) +
-                    max(0.0, proposedY - plateauHiZ - toleranceZ);
-            float introducedViolationZ = max(0.0, postViolationZ - 0.35 * preViolationZ);
-            float zipperEnergyZ = max(introducedViolationZ, 1.35 * overshootZ);
-
-            float searchLowZ = mix(max(0.010, 3.2 * sigma), max(0.0035, 0.95 * sigma), antiZipperAuthority);
-            float searchHighZ = mix(max(0.036, 6.8 * sigma), max(0.013, 2.7 * sigma), antiZipperAuthority);
-            float zipperEvidenceZ = smoothstep(searchLowZ, searchHighZ, zipperEnergyZ) * ownershipZ;
-
-            if (zipperEvidenceZ > 1.0e-5) {
-                // Isotonic projection changes only the offending center. There is no blur kernel:
-                // side plateaus, surface texture, Detail ridges and glyphs remain untouched.
-                float corridorLoZ = min(minus1Z, plus1Z) - toleranceZ;
-                float corridorHiZ = max(minus1Z, plus1Z) + toleranceZ;
-                float reconstructedZ = clamp(proposedY, corridorLoZ, corridorHiZ);
-                reconstructedZ = clamp(reconstructedZ, plateauLoZ - toleranceZ, plateauHiZ + toleranceZ);
-                float repairZ = pow(antiZipperAuthority, 0.78) * zipperEvidenceZ;
-                proposedY = clamp(mix(proposedY, reconstructedZ, repairZ), 0.0, 1.0);
-            }
-        }
-    }
     vec3 proposedRgb = centerRgb;
     if (centerY > 1.0e-5) {
         proposedRgb = centerRgb * clamp(proposedY / centerY, 0.30, 2.60);
@@ -1775,21 +1709,44 @@ void proposePerceptualDetail(uvec2 gid) {
     } else if (proposedY > centerY) {
         proposedRgb = vec3(proposedY);
     }
-    float delta=lumaOf(proposedRgb)-centerY;
     writeLinearDetailScratch(gid, proposedRgb);
-
-    float absCorrection = abs(delta);
-    if (absCorrection > 1.0e-7) atomicAdd(telemetry[49], 1u);
-    if (((gid.x & 3u) == 0u) && ((gid.y & 3u) == 0u)) {
-        atomicAdd(telemetry[53], uint(round(min(absCorrection, 0.999) * 65536.0)));
-        atomicAdd(telemetry[54], 1u);
-    }
-    atomicMax(telemetry[55], floatBitsToUint(absCorrection));
 }
 
 void commitPerceptualDetail(uvec2 gid) {
+    float freedom=clamp(telemetryFloat(44u,0.0),0.0,1.0);
+    if(freedom>0.0){
+        ivec2 origin=ivec2(gl_WorkGroupID.xy)*16-4;
+        for(uint i=gl_LocalInvocationIndex;i<576u;i+=256u){
+            ivec2 p=origin+ivec2(i%24u,i/24u);
+            zipperTile[i]=lumaOf(linearDetailScratchAt(p.x,p.y));
+        }
+    }
+    barrier();
     if (gid.x >= pc.frameWidth || gid.y >= pc.frameHeight) return;
-    writeWorking(gid, linearDetailScratchAt(int(gid.x), int(gid.y)));
+    ivec2 p=ivec2(gid);
+    vec3 rgb=linearDetailScratchAt(p.x,p.y);
+    float y=lumaOf(rgb);
+    if(freedom>0.0){
+        float local=PHOTO_AT(15)!=0.0 ? displaySample(y,0) : 0.0;
+        float noise=local>0.0 ? local : perceptualDetailSigma();
+        float fixedY=repairZipper(p,ivec2(pc.frameWidth,pc.frameHeight),y,y,noise,freedom);
+        if(fixedY!=y){
+            rgb=zipperRgb(rgb,y,fixedY);
+            atomicAdd(telemetry[64],1u);
+        }
+    }
+    // Read only our own original pixel before replacing it. All neighbourhood
+    // taps came from the read-only proposal, including across workgroup seams.
+    float diff=abs(lumaOf(rgb)-lumaOf(workingAt(p.x,p.y)));
+    if(diff>1.e-7){
+        atomicAdd(telemetry[49],1u);
+        atomicMax(telemetry[55],floatBitsToUint(diff));
+    }
+    if(((gid.x|gid.y)&3u)==0u){
+        if(diff>0.)atomicAdd(telemetry[53],uint(round(min(diff,.999)*65536.)));
+        atomicAdd(telemetry[54],1u);
+    }
+    writeWorking(gid,rgb);
 }
 
 const uint kSrgbByteLutOffset = 8192u;
@@ -1857,6 +1814,35 @@ void packUltraHdrGainmap(uvec2 gid) {
     ultraHdrGainmapPacked[outIndex] = packed;
 }
 
+// Exact same profile and centre vignette convention as the CPU noise
+// reference. One invocation evaluates all six perturbations for a sample.
+// Use a non-telemetry pixel so these probes never pollute photo statistics.
+vec3 probeDisplay(vec3 scene){
+    vec3 rendered=rawDisplayTone(scene,pc.highlightReserve);
+    vec3 rgb=rawProfileContrast(applyToneLookLut(rendered),pc.profileContrast);
+    rgb=applyProfileColor(rgb,ivec2(1),rawSceneSaturation(scene.r,scene.g,scene.b));
+    rgb=compressToUnitGamutPreserveLuma(rgb,rendered);
+    photoRawTone(rgb.r,rgb.g,rgb.b);
+    return photoLinear(rgb,vec2(.5),true);
+}
+void sampleDisplayJacobian(uint id){
+    if(id>=pc.sampleCount)return;
+    uint j=id*pc.sampleStep*3u;
+    vec3 scene=vec3(workingRgb[j],workingRgb[j+1u],workingRgb[j+2u])*pc.exposureGain;
+    float eps=.002*max(.02,lumaOf(scene));
+    const vec3 axis[3]=vec3[3](vec3(1),vec3(.7874,-.2126,-.2126),vec3(-.0722,-.0722,.9278));
+    uint base=id*10u;
+    for(uint i=0u;i<3u;++i){
+        vec3 low=probeDisplay(scene-axis[i]*eps);
+        vec3 high=probeDisplay(scene+axis[i]*eps);
+        vec3 d=(high-low)*(pc.exposureGain/(2.*eps));
+        if(i==0u)compactData[base+9u]=lumaOf(.5*(low+high));
+        compactData[base+3u*i]=d.r;
+        compactData[base+3u*i+1u]=d.g;
+        compactData[base+3u*i+2u]=d.b;
+    }
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (pc.mode == 0u) {
@@ -1900,6 +1886,8 @@ void main() {
         proposePerceptualDetail(gid);
     } else if (pc.mode == 17u) {
         commitPerceptualDetail(gid);
+    } else if (pc.mode == 19u) {
+        sampleDisplayJacobian(gl_WorkGroupID.x*256u+gl_LocalInvocationIndex);
     } else if (pc.mode == 18u) {
         packBgr8Publication(gid);
     }

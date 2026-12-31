@@ -1345,6 +1345,7 @@ class BnCameraManager(private val context: Context) {
     private var photographicJob: Job? = null
 
     @Volatile private var metering = MeteringIntent(MeteringMode.AUTO_DEFAULT_AE)
+    private val exposureResults = com.bncam.core.capture.ExposureResultHistory()
     @Volatile private var spatialDiagnostics = "unobserved"
     private val tapSerial = java.util.concurrent.atomic.AtomicLong()
     private var lastMeteringFeedbackNs = 0L
@@ -1733,6 +1734,10 @@ class BnCameraManager(private val context: Context) {
 
     val cameraState = MutableStateFlow(CameraEngineState.CAMERA_STARTING)
     private val _captureContractError = MutableStateFlow<String?>(null)
+    private val _supportCaptureAttempt = MutableStateFlow<Long?>(null)
+    val supportCaptureAttempt = _supportCaptureAttempt.asStateFlow()
+    @Volatile private var shortSupportTimestamp = -1L
+    @Volatile private var longSupportTimestamp = -1L
     val captureContractError = _captureContractError.asStateFlow()
 
     private val _liveHistogram = MutableStateFlow<List<Float>>(List(16) { 0f })
@@ -2477,6 +2482,9 @@ class BnCameraManager(private val context: Context) {
     }
 
     private fun offerRawPreviewImage(timestamp: Long, generation: Int) {
+        // The image still goes into the ring for exact lease matching. Skip the
+        // viewfinder handoff when Camera2 has identified a bracket exposure.
+        if (timestamp == shortSupportTimestamp || timestamp == longSupportTimestamp) return
         // RAW preview owns an independently retained AHardwareBuffer handle and therefore does not
         // need to stop while capture leases the warm-buffer frame. Keep the live view running
         // during single- and multi-frame capture; the one-pending-frame renderer naturally drops
@@ -4621,18 +4629,72 @@ class BnCameraManager(private val context: Context) {
         bnAutoDecision = target
     }
 
+    private suspend fun collectSingleSupport(
+        bias: String, anchor: com.bncam.core.buffer.ZslFramePair,
+        leases: MutableList<com.bncam.core.buffer.FrameLease>,
+        recipe: com.bncam.core.capture.CaptureRecipe, lens: LensInfo, focus: FocusCaptureContext
+    ): String {
+        val metadata = anchor.sensorMetadataSnapshot ?: return "missing_metadata"
+        if (anchor.generationId != pipelineGeneration || metadata.flashFired || isTorchActive ||
+            metadata.foreignSensorMetadataUsed || metadata.logicalMetadataFallbackUsed) return "unsafe_source"
+        val id = metadata.route.effectiveCameraId
+        val chars = cameraManager.getCameraCharacteristics(id)
+        val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        if (capabilities?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) != true)
+            return "manual_sensor_unsupported"
+        val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return "no_range"
+        val maxFrame = chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: return "no_duration"
+        val ns = metadata.exposureTimeNs ?: return "no_shutter"
+        val iso = metadata.sensitivityIso ?: return "no_iso"
+        val meter = if (bias == "Auto") com.bncam.core.isp.raw.SupportRecovery.meter(anchor) else null
+        val durations = com.bncam.core.capture.SupportFramePolicy.durations(bias,ns,range.lower,
+            minOf(maxFrame,range.upper),meter?.first ?: .5,meter?.second ?: 0.0,resolveDefaultRawFlickerConstraint())
+        val trace = StringBuilder("bias=$bias anchorNs=$ns iso=$iso evidence=$meter plans=$durations")
+        val supportStartNs = System.nanoTime()
+        val responses = com.bncam.core.capture.SupportFramePolicy.collect(
+            durations, ringBuffer.currentCapacity()
+        ) { time ->
+            if (anchor.generationId != pipelineGeneration || anchor.disposalRequested)
+                return@collect " rejected=stale_anchor"
+            val target = com.bncam.core.capture.BnAutoExposureDecision(time,iso,
+                maxOf(time,metadata.frameDurationNs ?: time).coerceAtMost(maxFrame),
+                "SUPPORT",1f,"single_frame_local_recovery")
+            try {
+                val extra = acquireBnAutoLongExposure(target, recipe, lens, focus,
+                    supportMaxFrame = maxFrame, shortSupport = time < ns)
+                // Transfer ownership immediately, including when a sibling
+                // is later cancelled. The runner releases all leases in finally.
+                synchronized(leases) { leases.add(extra.lease) }
+                " requestedNs=$time acceptedTs=${extra.frame.timestamp}"
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                " requestedNs=$time rejected=${failure.message?.take(100)}"
+            }
+        }
+        leases.sortBy { it.pair.timestamp }
+        responses.forEach { trace.append(it) }
+        trace.append(" acquisitionUs=${(System.nanoTime()-supportStartNs)/1000L}")
+        return trace.toString()
+    }
+
     private suspend fun acquireBnAutoLongExposure(
         requested: com.bncam.core.capture.BnAutoExposureDecision,
         recipe: com.bncam.core.capture.CaptureRecipe,
         activeLens: LensInfo,
-        focusContext: FocusCaptureContext
+        focusContext: FocusCaptureContext,
+        supportMaxFrame: Long? = null,
+        shortSupport: Boolean = false
     ): FrameRingBuffer.LeasedCandidate {
+        val support = supportMaxFrame != null
+        val reason = if (support) com.bncam.core.capture.SupportFramePolicy.REQUEST else "BN_AUTO_LONG_EXPOSURE"
         val device = cameraDevice ?: error("BnC Auto camera unavailable")
         val session = captureSession ?: error("BnC Auto session unavailable")
         val reader = imageReader ?: error("BnC Auto RAW reader unavailable")
         val generation = pipelineGeneration
         val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: error("BnC Auto identity unavailable")
-        check(bnAutoControlKey == "$generation:${identity.physicalCameraId ?: device.id}:$activeZslFormat")
+        check(generation == recipe.pipelineGenerationId)
+        if (!support) check(bnAutoControlKey == "$generation:${identity.physicalCameraId ?: device.id}:$activeZslFormat")
         val chars = cameraManager.getCameraCharacteristics(device.id)
         val builder = createPipelineCaptureRequestBuilder(device, CameraDevice.TEMPLATE_STILL_CAPTURE)
         builder.addTarget(reader.surface)
@@ -4642,29 +4704,32 @@ class BnCameraManager(private val context: Context) {
             recipe.executionSettings.tonemapHint, recipe.executionSettings.antiBanding)
         applyMeteringPolicy(builder)
         applyLiveWhiteBalancePolicy(builder)
-        applyAuthoritativeFocusToStillBuilder(builder, currentCaptureRequest ?: error("BnC Auto preview request unavailable"), focusContext, "BN_AUTO_LONG_EXPOSURE")
+        applyAuthoritativeFocusToStillBuilder(builder, currentCaptureRequest ?: error("BnC Auto preview request unavailable"), focusContext, reason)
         setAePriorityModeOff(builder)
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-        val limits = checkNotNull(bnAutoLimits)
-        val evidence = stillEvidence
-        val age = evidence?.let { android.os.SystemClock.elapsedRealtimeNanos() - it.measuredNs } ?: Long.MAX_VALUE
-        val period = limits.minStreamFrameDurationNs
-        val projectedAge = if (age in 0L..1_000_000_000L)
-            age + period + requested.targetExposureNs / 2 else Long.MAX_VALUE
-        val fresh = evidence != null && evidence.key == bnAutoControlKey && !evidence.focusing &&
-            projectedAge <= (5 * period).coerceIn(110_000_000L, 300_000_000L)
-        val safeNs = if (fresh) checkNotNull(evidence).safeNs else minOf(period, limits.fallbackHandheldNs)
-        val target = if (requested.targetExposureNs <= safeNs) requested else {
-            val shorter = checkNotNull(com.bncam.core.capture.DefaultRawExposureAllocator.allocate(
-                requested.exposureProduct, safeNs, limits.physicalBounds, resolveDefaultRawFlickerConstraint(),
-                preferHeldFlickerShutter = false))
-            requested.copy(targetExposureNs = shorter.exposureTimeNs, targetISO = shorter.sensitivityIso,
-                frameDurationNs = maxOf(period, shorter.frameDurationNs))
+        val target = if (support) requested else run {
+            val limits = checkNotNull(bnAutoLimits)
+            val evidence = stillEvidence
+            val age = evidence?.let { android.os.SystemClock.elapsedRealtimeNanos() - it.measuredNs } ?: Long.MAX_VALUE
+            val period = limits.minStreamFrameDurationNs
+            val projectedAge = if (age in 0L..1_000_000_000L)
+                age + period + requested.targetExposureNs / 2 else Long.MAX_VALUE
+            val fresh = evidence != null && evidence.key == bnAutoControlKey && !evidence.focusing &&
+                projectedAge <= (5 * period).coerceIn(110_000_000L, 300_000_000L)
+            val safeNs = if (fresh) checkNotNull(evidence).safeNs else minOf(period, limits.fallbackHandheldNs)
+            val target = if (requested.targetExposureNs <= safeNs) requested else {
+                val shorter = checkNotNull(com.bncam.core.capture.DefaultRawExposureAllocator.allocate(
+                    requested.exposureProduct, safeNs, limits.physicalBounds, resolveDefaultRawFlickerConstraint(),
+                    preferHeldFlickerShutter = false))
+                requested.copy(targetExposureNs = shorter.exposureTimeNs, targetISO = shorter.sensitivityIso,
+                    frameDurationNs = maxOf(period, shorter.frameDurationNs))
+            }
+            traceCaptureRuntime("BN_AUTO_STILL_CHECK ageNs=$age projectedAgeNs=$projectedAge fresh=$fresh focus=${evidence?.focusing} " +
+                "requestedNs=${requested.targetExposureNs} safeNs=$safeNs chosenNs=${target.targetExposureNs} iso=${target.targetISO}")
+            target
         }
-        traceCaptureRuntime("BN_AUTO_STILL_CHECK ageNs=$age projectedAgeNs=$projectedAge fresh=$fresh focus=${evidence?.focusing} " +
-            "requestedNs=${requested.targetExposureNs} safeNs=$safeNs chosenNs=${target.targetExposureNs} iso=${target.targetISO}")
         builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, target.targetExposureNs)
         builder.set(CaptureRequest.SENSOR_SENSITIVITY, target.targetISO)
         builder.set(CaptureRequest.SENSOR_FRAME_DURATION, target.frameDurationNs)
@@ -4680,6 +4745,12 @@ class BnCameraManager(private val context: Context) {
         }
         val completed = kotlinx.coroutines.CompletableDeferred<Long>()
         val callback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest,
+                                          timestamp: Long, frameNumber: Long) {
+                if (support && generation == pipelineGeneration) {
+                    if (shortSupport) shortSupportTimestamp = timestamp else longSupportTimestamp = timestamp
+                }
+            }
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 if (generation != pipelineGeneration) {
                     completed.completeExceptionally(IllegalStateException("BnC Auto pipeline changed during still"))
@@ -4694,7 +4765,7 @@ class BnCameraManager(private val context: Context) {
                 }
                 ringBuffer.addMetadata(timestamp, result, generation,
                     controlRequestEpochTracker.resolveTag(request.tag, generation).provenance, snapshot)
-                observeBnAutoRealization(request, result, generation, target)
+                if (!support) observeBnAutoRealization(request, result, generation, target)
                 completed.complete(timestamp)
             }
             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
@@ -4707,17 +4778,19 @@ class BnCameraManager(private val context: Context) {
         var lease: com.bncam.core.buffer.FrameLease? = null
         val warmCapacity = ringBuffer.currentCapacity()
         try {
-            session.stopRepeating()
+            if (!support) session.stopRepeating()
             // Release ring-owned warm images so the HAL can acquire the deliberate still. Leased
             // analysis/processing frames retain their existing deferred-close ownership contract.
-            ringBuffer.resizeBuffer(minOf(4, warmCapacity))
+            if (!support) ringBuffer.resizeBuffer(minOf(4, warmCapacity))
             check(generation == pipelineGeneration && session === captureSession && reader === imageReader)
             val submitted = submitOneShotRequestWithProvenance(session, builder, callback, backgroundHandler,
-                reason = "BN_AUTO_LONG_EXPOSURE")
+                reason = reason)
             val epoch = submitted.prepared.tag.controlRequestEpoch
             val timeoutMs = target.frameDurationNs / 1_000_000L + 4_000L
-            val timestamp = withTimeout(timeoutMs) { completed.await() }
-            lease = ringBuffer.awaitAndLeaseExactRequestFrame(timestamp, generation, epoch, activeZslFormat, 2500L)
+            val timestamp = withTimeoutOrNull(if (support) 950L else timeoutMs) { completed.await() }
+                ?: error("still_result_timeout")
+            lease = ringBuffer.awaitAndLeaseExactRequestFrame(timestamp, generation, epoch, activeZslFormat,
+                if (support) 500L else 2500L)
                 ?: error("BnC Auto exact still RAW/metadata pair unavailable")
             val frame = lease.pair
             val metadata = frame.metadata ?: error("BnC Auto still metadata missing")
@@ -4725,18 +4798,23 @@ class BnCameraManager(private val context: Context) {
             val actualTime = actual.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val actualIso = actual.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val actualFrame = actual.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
-            check(actualFrame >= actualTime && actualFrame <= (bnAutoLimits?.maxFrameDurationNs ?: 0L)) {
+            if (support) check(actual.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_OFF &&
+                actual.get(CaptureResult.SENSOR_TIMESTAMP) == timestamp &&
+                frame.requestProvenance?.snapshot?.submissionReason == reason)
+            check(actualFrame >= actualTime && actualFrame <= (supportMaxFrame ?: bnAutoLimits?.maxFrameDurationNs ?: 0L)) {
                 "BnC Auto still frame duration outside physical bounds: $actualFrame"
             }
             check(kotlin.math.abs(actualTime - target.targetExposureNs) <= maxOf(100_000L, target.targetExposureNs / 50) &&
                 kotlin.math.abs(actualIso - target.targetISO) <= maxOf(1, target.targetISO / 50)) {
                 "BnC Auto still exposure not realized: requested=${target.summary()} actualNs=$actualTime actualIso=$actualIso"
             }
-            traceCaptureRuntime("BN_AUTO_LONG_EXPOSURE_EXACT generation=$generation epoch=$epoch timestamp=$timestamp ${target.summary()}")
+            traceCaptureRuntime("${reason}_EXACT generation=$generation epoch=$epoch timestamp=$timestamp ${target.summary()}")
             return FrameRingBuffer.LeasedCandidate(frame, lease, frame.frameVersion, frame.timestamp).also { lease = null }
         } finally {
             lease?.release()
-            if (generation == pipelineGeneration && session === captureSession) {
+            // Support requests never stop repeating. The outer capture scope
+            // restores live controls once, after releasing the selection lock.
+            if (!support && generation == pipelineGeneration && session === captureSession) {
                 ringBuffer.resizeBuffer(warmCapacity)
                 runCatching { updatePreviewRepeatingRequest() }.onFailure {
                     _captureContractError.value = "BnC Auto preview restore failed: ${it.message}"
@@ -11010,6 +11088,9 @@ class BnCameraManager(private val context: Context) {
                     ) {
                         super.onCaptureCompleted(session, request, result)
                         captureAttempts.captureResultReceived()
+                        // Deliver the per-frame colour pair before optional audit work consumes
+                        // the preview's bounded image/metadata pairing window.
+                        updateAutoWhiteBalanceState(result, sessionGeneration)
 
                         val auditLogicalId = synchronized(pipelineLock) { activePipelineIdentity?.logicalCameraId } ?: camera.id
                         val auditPhysicalId = synchronized(pipelineLock) { activePipelineIdentity?.physicalCameraId }
@@ -11084,7 +11165,6 @@ class BnCameraManager(private val context: Context) {
                         updateRawFlickerAuthority(result, sessionGeneration)
                         updateDefaultRawExposureRealizationTruth(request, result, sessionGeneration)
                         validateMeteringResultEcho(result)
-                        updateAutoWhiteBalanceState(result, sessionGeneration)
                         updateLiveWhiteBalanceDisplayCompensation(result)
                         if (manualExposureAwaitingMetadata &&
                             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { it > 0 } == true &&
@@ -12743,6 +12823,19 @@ class BnCameraManager(private val context: Context) {
             if (snapshot.meteringRevision != intent.generation ||
                 snapshot.submissionType != CameraRequestSubmissionType.REPEATING ||
                 !intent.accepts(snapshot.identity.pipelineGeneration,snapshot.identity.controlRequestEpoch)) return
+            val identity = synchronized(pipelineLock) { activePipelineIdentity }
+            if (identity != null) {
+                val sensor = identity.physicalCameraId ?: identity.logicalCameraId
+                val exact = identity.physicalCameraId?.let { physicalCaptureResultOrNull(result,it) }
+                    ?: result.takeIf { identity.physicalCameraId == null }
+                if (exact != null) exposureResults.record(snapshot.identity.pipelineGeneration, sensor,
+                    snapshot.meteringRevision, snapshot.identity.controlRequestEpoch, snapshot.submittedElapsedRealtimeNs,
+                    now, exact.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
+                    exact.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L, exact.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                    exact.get(CaptureResult.CONTROL_AE_MODE), exact.get(CaptureResult.CONTROL_AE_STATE),
+                    exact.get(CaptureResult.CONTROL_AE_LOCK), exact.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
+                    result.request.get(CaptureRequest.SENSOR_EXPOSURE_TIME), result.request.get(CaptureRequest.SENSOR_SENSITIVITY))
+            }
             if (timedRevision != intent.generation && snapshot.submittedElapsedRealtimeNs >= intent.changedNs) {
                 val submitted = snapshot.submittedElapsedRealtimeNs
                 timedRevision = intent.generation
@@ -17289,6 +17382,10 @@ class BnCameraManager(private val context: Context) {
                 }
             }
 
+            val supportBias = if (rawSingle && !isTorchActive)
+                settingsRepo.supportFrameBias(activeProfile.id).first() else null
+            if (supportBias != null) _supportCaptureAttempt.value = attemptId
+
             // Preserve the exact normal Multi-Frame shutter anchor before recipe resolution,
             // readiness checks and any other suspend points can let the warm ring advance. This is
             // deliberately limited to the normal Near-ZSL route: deliberate HDR/flash owners carry
@@ -17975,8 +18072,18 @@ class BnCameraManager(private val context: Context) {
                 capabilities = capabilities,
                 sensorMetadata = diagnosticsSensorMetadata
             ).compactText()
+            val renderedFrame = stableAutoWhiteBalanceAtShutter?.preview?.frame
+            val historySensor = diagnosticsSensorMetadata?.route?.effectiveCameraId ?: activePhysicalExposureOwnerSensorId
+            val history = exposureResults.snapshot(pipelineGeneration, historySensor,
+                renderedFrame?.takeIf { it.sensor == historySensor && it.generation == pipelineGeneration }?.timestamp,
+                diagnosticsSensorMetadata?.sensorTimestampNs, diagnosticsSensorMetadata?.exposureTimeNs,
+                diagnosticsSensorMetadata?.sensitivityIso)
             val unifiedRuntimeDiagnosticsSuffix =
-                ";unifiedRuntimeDiagnostics=$unifiedRuntimeDiagnostics"
+                ";unifiedRuntimeDiagnostics=$unifiedRuntimeDiagnostics;exposureHistory=$history" +
+                    ";controller=$activePhysicalExposureOwner;authorityReason=$activePhysicalExposureOwnerReason" +
+                    ";fallbackActive=${needsDefaultRawShutterFallbackStatistics()};regionEcho=$lastMeteringEchoLogSignature" +
+                    ";postRawBoost=${diagnosticsSensorMetadata?.postRawSensitivityBoost}" +
+                    ";spatialEvidence=${if (softwareMeteringActive()) spatialDiagnostics else "HAL_unobservable"}"
 
             val singleRunnerExposurePolicySummary =
                 lastExposurePlanSummary +
@@ -18044,6 +18151,16 @@ class BnCameraManager(private val context: Context) {
                                 focusCaptureContext = focusCaptureContextAtShutter,
                                 portraitCaptureContext = portraitCaptureContextAtShutter,
                                 reservedAnchor = preleasedSingleAnchor?.lease?.takeIf { rawSingle || dedicatedFlashStill },
+                                acquireSupport = supportBias?.let { bias ->
+                                    { selected, leases ->
+                                        try {
+                                            collectSingleSupport(bias, selected, leases, recipe,
+                                                activeLens, focusCaptureContextAtShutter)
+                                        } finally {
+                                            _supportCaptureAttempt.compareAndSet(attemptId, null)
+                                        }
+                                    }
+                                },
                                 rawDecision = rawDecision,
                                 manualAuthority = manualExposureActive,
                                 physicalShutterNs = userShutterTimestampNs
@@ -18270,6 +18387,8 @@ class BnCameraManager(private val context: Context) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             null
         } finally {
+            // Also clear on a cancelled or rejected shot, without hiding a newer shot.
+            _supportCaptureAttempt.compareAndSet(attemptId, null)
             preleasedProvisionalNearZslAnchor?.let { provisional ->
                 traceCaptureRuntime(
                     "SHUTTER_ENTRY_ANCHOR_RELEASE_SCOPE attemptId=$attemptId frameVersion=${provisional.frameVersion}"

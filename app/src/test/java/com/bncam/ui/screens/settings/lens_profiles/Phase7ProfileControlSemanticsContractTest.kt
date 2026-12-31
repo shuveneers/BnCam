@@ -15,13 +15,15 @@ class Phase7ProfileControlSemanticsContractTest {
     @Test
     fun signedProfileControlsUseSignedSliderContract() {
         val src = source("src/main/java/com/bncam/ui/screens/settings/lens_profiles/ProfileTuningSubScreens.kt")
-        val signedKeys = listOf(
-            "ProfileIspKeys.SPECTRA_LUMA",
-            "ProfileIspKeys.SPECTRA_CHROMA",
-            "ProfileIspKeys.SPECTRA_DETAIL",
-            "ProfileIspKeys.SPECTRA_LOW_FREQUENCY",
-            "ProfileIspKeys.PRESENCE_SATURATION"
-        )
+        val fields = mapOf("LUMA" to "luma", "CHROMA" to "chroma",
+            "DETAIL" to "detailProtection", "LOW_FREQUENCY" to "lowFrequency")
+        val slider = src.substringAfter("private fun SpectraSlider").substringBefore("fun FusionSection")
+        assertTrue(slider.contains("valueRange = -1f..1f"))
+        for ((key, field) in fields) {
+            assertTrue(src.contains("ProfileIspKeys.SPECTRA_$key to values.$field"))
+            assertTrue(src.contains("values.copy($field = it)"))
+        }
+        val signedKeys = listOf("ProfileIspKeys.PRESENCE_SATURATION")
         signedKeys.forEach { key ->
             val keyIndex = src.indexOf("key = $key")
             assertTrue(keyIndex >= 0, "Missing profile control for $key")
@@ -55,8 +57,11 @@ class Phase7ProfileControlSemanticsContractTest {
         assertTrue(!block.contains("key = ProfileIspKeys.NEURAL_DENOISE_STRENGTH"))
         assertTrue(!block.contains("key = ProfileIspKeys.NEURAL_ADAPTIVE_RESPONSE"))
         assertTrue(!block.contains("title = \"Adaptive Response\""))
-        assertTrue(block.contains("fixed at 100%"))
-        assertTrue(block.contains("full sigma/SNR adaptation"))
+        val runtime = source("src/main/java/com/bncam/core/quality/RenderQualityConfig.kt")
+        assertTrue(runtime.contains("if (spectraEnabled) SpectraProfileDefaults.MASTER_AUTHORITY else 0f"))
+        assertTrue(runtime.contains("get() = SpectraProfileDefaults.ADAPTIVE_RESPONSE"))
+        assertTrue(com.bncam.core.quality.SpectraProfileDefaults.MASTER_AUTHORITY == 1f)
+        assertTrue(com.bncam.core.quality.SpectraProfileDefaults.ADAPTIVE_RESPONSE == 1f)
     }
 
     @Test
@@ -68,12 +73,12 @@ class Phase7ProfileControlSemanticsContractTest {
 
         assertTrue(!src.contains("fun ProfileSpectraSettingsScreen"))
         assertTrue(neuralBlock.contains("title = \"Neural Denoise\""))
-        assertTrue(neuralBlock.contains("title = \"Enabled\""))
+        assertTrue(neuralBlock.contains("title = \"Spectra\""))
         assertTrue(!neuralBlock.contains("title = \"Strength\""))
-        assertTrue(neuralBlock.contains("title = \"Luma\""))
-        assertTrue(neuralBlock.contains("title = \"Chroma\""))
-        assertTrue(neuralBlock.contains("title = \"Detail Protection\""))
-        assertTrue(neuralBlock.contains("title = \"Low Frequency Cleanup\""))
+        assertTrue(neuralBlock.contains("SpectraSlider(\"Luma\""))
+        assertTrue(neuralBlock.contains("SpectraSlider(\"Chroma\""))
+        assertTrue(neuralBlock.contains("SpectraSlider(\"Detail Protection\""))
+        assertTrue(neuralBlock.contains("SpectraSlider(\"Low Frequency Cleanup\""))
         assertTrue(!neuralBlock.contains("title = \"Adaptive Response\""))
         assertTrue(!neuralBlock.contains("Manual ISO"))
         assertTrue(!neuralBlock.contains("title = \"Dynamic ISO\""))

@@ -195,24 +195,42 @@ object SpatialMetering {
     }
     private val scratch = ThreadLocal.withInitial { Scratch() }
 
-    /** Project each channel peak at the unprotected subject target. This retains protection
+    // Max alone would classify one clipped red site (or both greens) as white.
+    // Approximate a corroborated peak using the median of R, mean G and B.
+    // Keep a small response to a single channel, full weight for neutral clipping.
+    internal fun corroboratedPeak(ch: Array<DoubleArray>, i: Int, red: Int): Double {
+        val r = ch[red][i]
+        val b = ch[red xor 3][i]
+        val g = .5 * (ch[red xor 1][i] + ch[red xor 2][i])
+        val peak = max(r, max(g,b))
+        val floor = min(r, min(g,b))
+        val second = max(min(r,g), min(max(r,g),b))
+        return .18 * peak + .64 * second + .18 * floor
+    }
+
+    /** Project the corroborated peak at the unprotected subject target. This retains protection
      * when a sky becomes unclipped, and releases it as soon as the evidence leaves the frame. */
     fun highlightEv(o: BnAutoObservation, reading: SpatialReading, ratio: Double): Double {
         val channels = o.channelSamples ?: return 0.0
         if (channels.size != 4 || channels.any { it.size != WIDTH*HEIGHT }) return 0.0
         val weights = if (reading.intent.mode == MeteringMode.SPOT) spotWeights else centerWeights
+        val tap = reading.intent.target
+        val work = scratch.get()!!
+        val tapWeights = if (tap == null) null else if (work.anchor == tap) work.localWeights else kernel(tap,false)
         val mask = o.pointSourceMask?.takeIf { it.size == weights.size }
         var area = 0.0
         var overlap = 0.0
         var overrun = 0.0
+        val red = o.cfa.takeIf { it in 0..3 } ?: 0
         for (i in weights.indices) {
-            val peak = max(max(channels[0][i],channels[1][i]),max(channels[2][i],channels[3][i]))
+            val peak = corroboratedPeak(channels, i, red)
             val projected = peak*ratio
             if (!projected.isFinite() || projected <= .74) continue
             val risk = smooth((projected-.74)/.26)
             area += risk
             val isolated = mask?.get(i) == true && reading.intent.mode == MeteringMode.AUTO_DEFAULT_AE
-            overlap += risk*weights[i]*if (isolated) .15 else 1.0
+            val relevance = if (tapWeights == null) weights[i] else .75*weights[i] + .25*tapWeights[i]
+            overlap += risk*relevance*if (isolated) .15 else 1.0
             overrun += risk*max(0.0,log2(projected/.88))
         }
         if (area <= 0) return 0.0
@@ -220,16 +238,26 @@ object SpatialMetering {
         area *= UNIFORM
         // A single display at the edge should be allowed to clip. A compact
         // connected light source contributes to area but has little subject authority.
-        val subjectArea = area+(overlap-area)*reading.centerMix
-        return protection(area,subjectArea,excess)
+        val subjectArea = area+(overlap-area)*max(reading.centerMix, if (tap != null) .25 else 0.0)
+        return protection(area,subjectArea,excess,reading.bodyConfidence)
     }
 
-    private fun protection(area: Double, overlap: Double, excess: Double): Double {
+    private fun protection(area: Double, overlap: Double, excess: Double, trust: Double): Double {
         val peripheral = .14*smooth(area/.30)
         val subject = .48*smooth(overlap/.49)
         val shoulder = max(peripheral,subject)*tanh(excess/.42)
-        val broad = smooth((area-.30)/.115)
-        return -(shoulder*(1-broad)+broad*excess)
+        // A sky can fill the upper half while the subject below is still
+        // dark. Give recoverable bright detail room, but bound the cost to
+        // the foreground until most of the sensor is genuinely at risk.
+        val mixed = smooth((area-.21)/.25)
+        val broad = smooth((area-.48)/.25)
+        // Preserve the slope for a recoverable sky. A tanh starting at
+        // zero can stall while the sky is still clipped, since a clipped
+        // measurement is only a lower bound on the incident radiance.
+        val knee = .72 + .28*trust + .24*smooth(overlap/.55)
+        val limited = min(excess,knee) + .42*tanh(max(0.0,excess-knee)/.42)
+        val balanced = shoulder + mixed*(limited-shoulder)
+        return -(balanced + broad*(excess-balanced))
     }
 
     fun reweight(o: BnAutoObservation, intent: MeteringIntent): SpatialReading? {
@@ -238,7 +266,7 @@ object SpatialMetering {
         val work = scratch.get()!!
         for (i in work.luma.indices) {
             work.luma[i] = linearLuma(channels,i,o.cfa)
-            work.peaks[i] = max(max(channels[0][i],channels[1][i]),max(channels[2][i],channels[3][i]))
+            work.peaks[i] = corroboratedPeak(channels, i, o.cfa)
         }
         val floor = sqrt(((o.noiseSlope ?: 0.0)*o.p20 + (o.noiseOffset ?: 0.0)).coerceAtLeast(0.0))
         return evaluate(intent,work.luma,work.peaks,o.pointSourceMask,floor)

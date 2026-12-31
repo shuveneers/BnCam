@@ -729,12 +729,22 @@ void renderPass() {
     float sigma = min(0.05,pc.postRawGain*sqrt(max(0.0,shot*sensor.g+readNoise)));
     rgb = vec3(y)+(rgb-vec3(y))*rawSceneColorGain(rgb.r,rgb.g,rgb.b,y,sigma,sceneSat);
     rgb = rawOutputGamut(rgb,rendered);
+    // Profile Tone must not contaminate the existing analysis buffer.
+    if (PHOTO_AT(12) != 0.0) {
+        recordDisplay(gid, srgbEncode(rgb));
+        float guide=0.0;
+        for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
+            float weight=(i==0?2.0:1.0)*(j==0?2.0:1.0);
+            guide+=weight*normalizedAt(true,int(gid.x)+i,int(gid.y)+j);
+        }
+        rgb=photoLocalBalance(rgb,guide*pc.postRawGain/16.0,sigma);
+    }
     photoRawTone(rgb.r,rgb.g,rgb.b);
     rgb = srgbEncode(rgb);
     vec2 pos=(vec2(gid)+0.5)*2.0/vec2(pc.previewWidth,pc.previewHeight)-1.0;
     // Exposure, clipping, motion and subject analysis consume the unedited view.
     // The display endpoint must never enter the exposure control loop.
-    recordDisplay(gid, rgb);
+    if (PHOTO_AT(12) == 0.0) recordDisplay(gid, rgb);
     photoControls(rgb.r,rgb.g,rgb.b,pos.x,pos.y,true);
     rgb = clamp(rgb, vec3(0.0), vec3(1.0));
     if (all(equal(gid,uvec2(0)))) {

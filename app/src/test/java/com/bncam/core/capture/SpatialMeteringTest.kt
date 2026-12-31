@@ -128,7 +128,7 @@ class SpatialMeteringTest {
             if (n>1) assertEquals(1f,p.regions.first().right,0f)
             if (n>0) {
                 val local = p.regions.last()
-                assertEquals(.125f, local.right - local.left, .0001f)
+                assertTrue(local.right - local.left >= .1579f)
                 assertTrue(edge.x in local.left..local.right && edge.y in local.top..local.bottom)
             }
         }

@@ -1127,7 +1127,8 @@ class FrameRingBuffer(private var capacity: Int = 35) {
     }
 
     private fun hasCompleteProvenance(pair: ZslFramePair): Boolean =
-        hasExactRequestProvenance(pair) && hasExactSensorAuthority(pair)
+        pair.requestProvenance?.snapshot?.submissionReason != com.bncam.core.capture.SupportFramePolicy.REQUEST &&
+            hasExactRequestProvenance(pair) && hasExactSensorAuthority(pair)
 
     private fun checkCompletion(pair: ZslFramePair) {
         if (pair.hardwareBuffer == null) {
@@ -1680,7 +1681,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
                         candidate.format == expectedFormat &&
                         candidate.hardwareBuffer != null &&
                         candidate.metadata != null &&
-                        hasCompleteProvenance(candidate)
+                        hasExactRequestProvenance(candidate) && hasExactSensorAuthority(candidate)
                 }
                 if (pair != null) {
                     return leaseFrameInternal(pair, pair.frameVersion)
@@ -1704,7 +1705,7 @@ class FrameRingBuffer(private var capacity: Int = 35) {
                     candidate.format == expectedFormat &&
                     candidate.hardwareBuffer != null &&
                     candidate.metadata != null &&
-                    hasCompleteProvenance(candidate)
+                    hasExactRequestProvenance(candidate) && hasExactSensorAuthority(candidate)
             } ?: return@synchronized null
             leaseFrameInternal(pair, pair.frameVersion)
         }

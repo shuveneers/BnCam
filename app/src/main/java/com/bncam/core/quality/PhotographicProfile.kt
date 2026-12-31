@@ -24,7 +24,7 @@ enum class PhotoControl(val page: PhotoPage, val title: String, val hint: String
     BLUE(PhotoPage.COLOR, "Blue Tone", "Adjust blue and cyan colors."),
     POP(PhotoPage.DETAIL, "Pop", "Emphasize local contrast. Sharpening and denoise remain in Original settings.", true),
     VIGNETTE(PhotoPage.EFFECTS, "Vignette", "Shade the edges of the frame.", true),
-    TONE(PhotoPage.LIGHT, "Tone", "Balance dark and bright areas.", true),
+    TONE(PhotoPage.LIGHT, "Tone", "Lift shadows and soften bright areas while keeping midtones steady.", true),
     SATURATION(PhotoPage.COLOR, "Saturation", "Shared with Original settings. Zero retains the BnCam baseline.");
 
     val key get() = if (this == SATURATION) ProfileIspKeys.PRESENCE_SATURATION else "photo_v1_" + name.lowercase()

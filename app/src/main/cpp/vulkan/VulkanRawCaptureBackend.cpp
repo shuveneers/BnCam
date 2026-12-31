@@ -15,6 +15,9 @@
 #include "RawCaptureCanonicalizeSpirv.h"
 #endif
 
+#if BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE
+#include "SingleSupportSpirv.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -220,7 +223,7 @@ bool VulkanRawCaptureBackend::ensureBufferLocked(
 void VulkanRawCaptureBackend::destroyLocked(VkDevice device) noexcept {
 #if BNCAM_VMA_HEADER_AVAILABLE
     if (allocator_ != nullptr) {
-        for (PersistentBuffer* buffer : {&staging_, &canonical_, &readback_}) {
+        for (PersistentBuffer* buffer : {&staging_, &canonical_, &readback_, &confidence_}) {
             if (buffer->buffer != VK_NULL_HANDLE && buffer->allocation != nullptr) {
                 vmaDestroyBuffer(allocator_, buffer->buffer, buffer->allocation);
             }
@@ -241,7 +244,10 @@ void VulkanRawCaptureBackend::destroyLocked(VkDevice device) noexcept {
     residentOutputWidth_ = 0u;
     residentOutputHeight_ = 0u;
     allocator_ = nullptr;
+    recoveredGeneration_ = 0;
     if (device != VK_NULL_HANDLE) {
+        if (supportPipeline_) vkDestroyPipeline(device, supportPipeline_, nullptr);
+        supportPipeline_ = VK_NULL_HANDLE;
         if (descriptorPool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
         if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline_, nullptr);
         if (shaderModule_ != VK_NULL_HANDLE) vkDestroyShaderModule(device, shaderModule_, nullptr);
@@ -280,8 +286,8 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
         return false;
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
-    for (std::uint32_t i = 0u; i < 2u; ++i) {
+    VkDescriptorSetLayoutBinding bindings[4]{};
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1u;
@@ -289,7 +295,7 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
     }
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 2u;
+    layoutInfo.bindingCount = 4u;
     layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &descriptorSetLayout_) != VK_SUCCESS) {
         failureReason = "RAW_CAPTURE_DESCRIPTOR_LAYOUT_FAILED";
@@ -300,7 +306,7 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushRange.offset = 0u;
-    pushRange.size = sizeof(PushConstants);
+    pushRange.size = 80u; // Shared with the Single Frame support pipeline.
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutInfo.setLayoutCount = 1u;
@@ -339,7 +345,7 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
 
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = 2u;
+    poolSize.descriptorCount = 4u;
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 1u;
@@ -368,6 +374,167 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
 }
 
 
+// The immutable canonical buffer and mapped readback buffer already exist for
+// DNG publication. Only the two input planes and a confidence grid need space.
+// All dispatches for a shot share one submission, with no mid-pass CPU reads.
+SingleSupportResult VulkanRawCaptureBackend::recoverSingle(
+        VkDevice device, VkQueue queue, VkCommandPool pool,
+        const SingleSupportRequest& r) noexcept try {
+    SingleSupportResult result{};
+#if BNCAM_VMA_HEADER_AVAILABLE && BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || initializedDevice_ != device || !allocator_ ||
+        !r.anchorGeneration || r.anchorGeneration != residentOutputGeneration_ ||
+        r.width != residentOutputWidth_ || r.height != residentOutputHeight_ ||
+        !r.output || !r.count || r.count > 2 || !readback_.mapped) return result;
+    struct Push {
+        int w,h,left,top,stride,step,offset,frame;
+        float black[4],dark[4],white,maxCode,gain;
+        int mode;
+    };
+    static_assert(sizeof(Push)==80);
+    Push params[2]{};
+    const auto limits=dispatch::limits();
+    const auto bytes=2ull*r.width*r.height;
+    const auto cols=(r.width+7)/8+1,rows=(r.height+7)/8+1;
+    const auto scratch=(656ull+std::uint64_t(cols)*rows)*4;
+    const auto grid=limits.plane(r.width/2,r.height/2,8,8);
+    const auto nodes=limits.plane(cols,rows,8,8);
+    result.error=2;
+    if (!grid || !nodes || limits.x<625 || !limits.local(8,8,512,sizeof(Push),4) ||
+        !limits.fits(bytes) || !limits.fits(scratch) || bytes>readback_.capacityBytes ||
+        bytes>residentOutputBytes_ || (r.width|r.height)&1u) return result;
+    std::uint64_t total=0;
+    for (unsigned i=0;i<r.count;i++) {
+        const auto& f=r.inputs[i];
+        if (!f.data || !f.levels || !f.bytes || f.bytes>INT32_MAX ||
+            !(f.levels[10]>=.15f && f.levels[10]<=3.5f) ||
+            (f.levels[10]>.75f && f.levels[10]<1.30f)) return result;
+        Push& p=params[i];
+        p.w=int(r.width); p.h=int(r.height); p.left=f.left; p.top=f.top;
+        p.stride=f.stride; p.step=f.step; p.offset=int(total/4); p.frame=i;
+        for(int j=0;j<4;j++){
+            const int phase=j^((p.left&1)+2*(p.top&1));
+            p.black[j]=f.levels[phase];
+            p.dark[j]=f.levels[4+phase];
+        }
+        p.white=f.levels[8]; p.maxCode=f.levels[9]; p.gain=f.levels[10];
+        total+=align4(f.bytes);
+    }
+    if (!limits.fits(total) || total>INT32_MAX) return result;
+    result.error=3;
+    if (!supportPipeline_) {
+        const auto& code=getSingleSupportSpirv();
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize=code.size()*sizeof(std::uint32_t); info.pCode=code.data();
+        VkShaderModule module=VK_NULL_HANDLE;
+        if(vkCreateShaderModule(device,&info,nullptr,&module)!=VK_SUCCESS)return result;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module=module;
+        ci.stage.pName="main"; ci.layout=pipelineLayout_;
+        const auto rc=VulkanPipelineCacheRegistry::createComputePipelines(device,1,&ci,nullptr,&supportPipeline_);
+        vkDestroyShaderModule(device,module,nullptr);
+        if(rc!=VK_SUCCESS)return result;
+    }
+    result.error=4;
+    auto start=Clock::now();
+    std::string reason;
+    if(!ensureBufferLocked(allocator_,total,true,staging_,reason) ||
+       !ensureBufferLocked(allocator_,scratch,true,confidence_,reason))return result;
+    for(unsigned i=0;i<r.count;i++){
+        auto* dest=static_cast<std::uint8_t*>(staging_.mapped)+4*params[i].offset;
+        std::memcpy(dest,r.inputs[i].data,r.inputs[i].bytes);
+        std::memset(dest+r.inputs[i].bytes,0,align4(r.inputs[i].bytes)-r.inputs[i].bytes);
+    }
+    if(vmaFlushAllocation(allocator_,staging_.allocation,0,total)!=VK_SUCCESS)return result;
+    result.uploadUs=int(elapsedMs(start)*1000);
+    VkDescriptorBufferInfo buffers[4]={{staging_.buffer,0,total},{canonical_.buffer,0,bytes},
+                                      {readback_.buffer,0,bytes},{confidence_.buffer,0,scratch}};
+    VkWriteDescriptorSet writes[4]{};
+    for(unsigned j=0;j<4;j++){
+        auto& m=writes[j]; m.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        m.dstSet=descriptorSet_; m.dstBinding=j; m.descriptorCount=1;
+        m.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; m.pBufferInfo=&buffers[j];
+    }
+    vkUpdateDescriptorSets(device,4,writes,0,nullptr);
+    result.error=5;
+    VkCommandBuffer cmd=VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool=pool;alloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;alloc.commandBufferCount=1;
+    if(vkAllocateCommandBuffers(device,&alloc,&cmd)!=VK_SUCCESS)return result;
+    VkFence fence=VK_NULL_HANDLE;
+    auto release=[&](){
+        if(fence)vkDestroyFence(device,fence,nullptr);
+        vkFreeCommandBuffers(device,pool,1,&cmd);
+    };
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if(vkCreateFence(device,&fi,nullptr,&fence)!=VK_SUCCESS ||
+       vkBeginCommandBuffer(cmd,&begin)!=VK_SUCCESS){release();return result;}
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,supportPipeline_);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout_,0,1,&descriptorSet_,0,nullptr);
+    constexpr auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         compute,0,1,&barrier,0,nullptr,0,nullptr);
+    barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr unsigned groups[]={81,1,25,1,25,1,625,1,81,1,1,1};
+    for(unsigned frame=0;frame<r.count;frame++){
+        auto& p=params[frame];
+        for(p.mode=0;p.mode<14;p.mode++){
+            if(frame||p.mode)vkCmdPipelineBarrier(cmd,compute,compute,0,1,&barrier,0,nullptr,0,nullptr);
+            vkCmdPushConstants(cmd,pipelineLayout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);
+            if(p.mode<12)vkCmdDispatch(cmd,groups[p.mode],1,1);
+            else if(p.mode==12)vkCmdDispatch(cmd,nodes.x,nodes.y,1);
+            else vkCmdDispatch(cmd,grid.x,grid.y,1);
+        }
+    }
+    barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT|VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,compute,compute|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+    if(vkEndCommandBuffer(cmd)!=VK_SUCCESS){release();return result;}
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
+    start=Clock::now();
+    result.error=6;
+    recoveredGeneration_=0;
+    auto status=vkQueueSubmit(queue,1,&submit,fence);
+    if(status!=VK_SUCCESS){
+        if(status==VK_ERROR_DEVICE_LOST)result.unsafe=true;
+        else release();
+        return result;
+    }
+    if(vkWaitForFences(device,1,&fence,VK_TRUE,3000000000ull)!=VK_SUCCESS){
+        result.unsafe=true;return result;
+    }
+    result.gpuUs=int(elapsedMs(start)*1000);
+    release();
+    result.error=7;
+    start=Clock::now();
+    if(vmaInvalidateAllocation(allocator_,confidence_.allocation,0,32)!=VK_SUCCESS)return result;
+    std::memcpy(result.stats,confidence_.mapped,16*r.count);
+    bool changed=false;
+    for(unsigned i=0;i<r.count;i++){
+        auto* s=result.stats+i*4;
+        if(s[3]==1 && s[2]==0)s[3]=0;
+        changed|=s[3]==1;
+    }
+    if(changed){
+        if(vmaInvalidateAllocation(allocator_,readback_.allocation,0,bytes)!=VK_SUCCESS)return result;
+        std::memcpy(r.output,readback_.mapped,bytes);
+        recoveredGeneration_=0xc000000000000000ull | ++generationCounter_;
+        result.generation=recoveredGeneration_;
+    }
+    result.readbackUs=int(elapsedMs(start)*1000);
+    result.completed=true;
+    result.error=0;
+#endif
+    return result;
+} catch (...) { return {}; }
+
 bool VulkanRawCaptureBackend::resolveResidentOutput(
         std::uint64_t generation,
         VkBuffer& buffer,
@@ -379,12 +546,12 @@ bool VulkanRawCaptureBackend::resolveResidentOutput(
     bytes = 0u;
     width = 0u;
     height = 0u;
-    if (generation == 0u || generation != residentOutputGeneration_ ||
+    if (generation == 0u || (generation != residentOutputGeneration_ && generation != recoveredGeneration_) ||
         canonical_.buffer == VK_NULL_HANDLE || residentOutputBytes_ == 0u ||
         residentOutputWidth_ == 0u || residentOutputHeight_ == 0u) {
         return false;
     }
-    buffer = canonical_.buffer;
+    buffer = generation == recoveredGeneration_ ? readback_.buffer : canonical_.buffer;
     bytes = residentOutputBytes_;
     width = residentOutputWidth_;
     height = residentOutputHeight_;
@@ -418,6 +585,7 @@ RawCaptureCanonicalizeResult VulkanRawCaptureBackend::canonicalize(
         return result;
     }
     residentOutputGeneration_=0;
+    recoveredGeneration_=0;
     const auto limits=dispatch::limits();
     auto grid=limits.linear(dispatch::divUp(std::uint64_t(request.cropWidth)*request.cropHeight,2),256);
     if(!grid || !limits.image(request.cropWidth,request.cropHeight)) {

@@ -35,7 +35,7 @@ class CameraControlPolicyTest {
     }
 
     @Test
-    fun autoGivesMostOfTheRequestedWeightToTheViewfinderCenter() {
+    fun autoIncludesContextWhileFavoringCenter() {
         for (limit in 1..5) {
             val plan = CameraMeteringPolicy.plan(MeteringMode.AUTO_DEFAULT_AE, limit)
             assertTrue(plan.supported)
@@ -59,12 +59,9 @@ class CameraControlPolicyTest {
                 if (x >= 80 && y < 10) upperRight += weight
             }
             assertTrue(total > 0)
-            assertTrue(middle >= .80 * total)
-            assertTrue(upperRight <= .005 * total)
-            if (limit > 1) {
-                assertTrue(upperRight > 0)
-                assertTrue(middle <= .90 * total)
-            }
+            assertTrue(middle.toDouble() / total in .12.. .30)
+            assertTrue(upperRight <= .012 * total)
+            if (limit > 1) assertTrue(upperRight > 0)
         }
     }
 
@@ -93,7 +90,7 @@ class CameraControlPolicyTest {
     }
 
     @Test
-    fun touchFocusOverrideOwnsAeIndependentlyOfSelectedMeteringMode() {
+    fun touchKeepsContextAndMode() {
         for (tap in listOf(NormalizedPoint(.82f, .18f), NormalizedPoint(.99f, .01f),
             NormalizedPoint(0f, 1f), NormalizedPoint(.5f, .5f))) {
             for (mode in MeteringMode.entries) for (limit in 1..3) {
@@ -101,14 +98,19 @@ class CameraControlPolicyTest {
                 assertEquals(mode, plan.mode)
                 assertEquals(minOf(2, limit), plan.regions.size)
                 val local = plan.regions.last()
-                assertEquals(.125f, local.right - local.left, .0001f)
-                assertEquals(.125f, local.bottom - local.top, .0001f)
-                assertEquals(tap.x.coerceIn(.0625f, .9375f), (local.left + local.right)/2, .0001f)
-                assertEquals(tap.y.coerceIn(.0625f, .9375f), (local.top + local.bottom)/2, .0001f)
+                val size = if (limit > 1) SpatialMetering.SPOT else when (mode) {
+                    MeteringMode.AUTO_DEFAULT_AE -> .60f
+                    MeteringMode.FRAME_AVERAGE -> .80f
+                    MeteringMode.CENTER_WEIGHTED -> .48f
+                    MeteringMode.SPOT -> .28f
+                }
+                assertEquals(size, local.right - local.left, .0001f)
+                assertEquals(size, local.bottom - local.top, .0001f)
+                assertEquals(tap.x.coerceIn(size/2,1-size/2), (local.left + local.right)/2, .0001f)
+                assertEquals(tap.y.coerceIn(size/2,1-size/2), (local.top + local.bottom)/2, .0001f)
                 if (limit > 1) {
-                    val context = plan.regions.first()
-                    val localMass = local.weight / 64f
-                    assertTrue(localMass / (localMass + context.weight) > .79f)
+                    val mass = local.weight * size * size
+                    assertTrue(mass / (mass + plan.regions.first().weight) in .19f.. .60f)
                 }
             }
         }
@@ -128,8 +130,8 @@ class CameraControlPolicyTest {
             }
             val idle = weights(null)
             val tapped = weights(highlight)
-            assertTrue(idle.first > 20 * idle.second)
-            assertTrue(tapped.second > 20 * tapped.first)
+            assertTrue(idle.first > 3 * idle.second)
+            assertTrue(if (limit == 1) tapped.second == tapped.first else tapped.second > 10 * tapped.first)
             assertEquals(idle, weights(null))
         }
     }

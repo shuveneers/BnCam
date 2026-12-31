@@ -582,6 +582,7 @@ class SingleFrameRunner(
         temporaryPreviewPath: String? = null,
         focusCaptureContext: com.bncam.core.engine.FocusCaptureContext = com.bncam.core.engine.FocusCaptureContext(),
         portraitCaptureContext: com.bncam.core.capture.PortraitCaptureContext = com.bncam.core.capture.PortraitCaptureContext(),
+        acquireSupport: (suspend (ZslFramePair, MutableList<com.bncam.core.buffer.FrameLease>) -> String)? = null,
         reservedAnchor: com.bncam.core.buffer.FrameLease? = null,
         rawDecision: RawShutterDecision? = null,
         manualAuthority: Boolean = false,
@@ -2035,60 +2036,95 @@ class SingleFrameRunner(
         val rawBuildStartedNs =
             if (isRawFrameSource) android.os.SystemClock.elapsedRealtimeNanos() else 0L
         val acquiredRawInput: Raw16RenderInput? = if (isRawFrameSource) {
+            val supportLeases = if (acquireSupport != null) mutableListOf<com.bncam.core.buffer.FrameLease>() else null
             try {
-                // DELTA 0217: Stage-A RAW column/payload auditing is diagnostics-only here.
-                // Its return value was discarded and it does not participate in frame selection,
-                // RAW-domain construction, publication integrity, DNG export, or JPEG pixels.
-                // Keep the auditor available for explicit diagnostics, but do not scan the full
-                // acquired RAW image on every shutter-critical single-frame capture.
-                withContext(rawMaterializationDispatcher) {
-                    val predictiveEstimate = ringBuffer.predictiveAfTracker
-                        ?.predictFocusDistance(anchorFrame.timestamp)
-                    val demosaicAfHints = DemosaicAfHints(
-                        focusScore = anchorFrame.focusScore,
-                        focusConfidence = anchorFrame.focusConfidence,
-                        confidenceState = anchorFrame.confidenceState,
-                        afState = anchorFrame.afState,
-                        lensState = anchorFrame.lensState,
-                        lensFocusDistance = anchorFrame.lensFocusDistance,
-                        focusVelocityDioptersPerSec = predictiveEstimate?.focusVelocityDioptersPerSec ?: 0f,
-                        predictiveConfidence = predictiveEstimate?.confidence ?: 0f
-                    )
-                    anchorFrame.rawGeometry?.let { geometry ->
-                        check(geometry.accepts(anchorBuffer.width, anchorBuffer.height, activeZslFormat,
-                            anchorFrame.generationId, anchorFrame.timestamp)) { "Stale RAW capture geometry" }
-                    }
-                    check(!anchorFrame.disposalRequested && anchorFrame.generationId == ringBuffer.currentGeneration())
-                    SpectraObserver.withObserver(ringBuffer, anchorFrame,
-                        requested = renderQualityConfig.profileNoiseTuning?.spectraEnabled == true,
-                        enabled = !requirePostShutter && renderQualityConfig.finalCalibration?.spectraProcessingEnabled == true,
-                        performanceTracker, shotLogger.takeIf { enableShotLogger }
-                    ) { observer, consumed ->
-                        SingleRaw16FrameBuilder.build(
-                            lensId = activeLens.id,
-                            buffer = anchorBuffer,
-                            geometry = anchorFrame.rawGeometry,
-                            observerBuffer = observer?.hardwareBuffer,
-                            observerConsumed = consumed,
-                            sourceFormat = activeZslFormat,
-                            width = frameWidth,
-                            height = frameHeight,
-                            characteristics = rawAuthorityCharacteristics,
-                            captureResult = rawAuthorityCaptureResult,
-                            qualityConfig = renderQualityConfig,
-                            orientationDegrees = finalJpegRotation,
-                            demosaicAfHints = demosaicAfHints,
-                            phoneAssistanceSensorsEnabled = phoneAssistanceSensorsEnabled,
-                            colorSensorReading = colorSensorReading,
-                            colorSensorContributionWeight = colorSensorContributionWeight
+                // Submit the bracket first. The anchor can be canonicalized on
+                // Vulkan while Camera2 exposes the support frames. This scope
+                // joins the capture job before finally releases any leases.
+                coroutineScope {
+                    val pending = if (supportLeases != null && acquireSupport != null) {
+                        async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                            try {
+                                acquireSupport(anchorFrame, supportLeases)
+                            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                throw cancel
+                            } catch (failure: Exception) {
+                                "unavailable=${failure.message}"
+                            }
+                        }
+                    } else null
+                    // DELTA 0217: Stage-A RAW column/payload auditing is diagnostics-only here.
+                    // Its return value was discarded and it does not participate in frame selection,
+                    // RAW-domain construction, publication integrity, DNG export, or JPEG pixels.
+                    // Keep the auditor available for explicit diagnostics, but do not scan the full
+                    // acquired RAW image on every shutter-critical single-frame capture.
+                    withContext(rawMaterializationDispatcher) {
+                        val predictiveEstimate = ringBuffer.predictiveAfTracker
+                            ?.predictFocusDistance(anchorFrame.timestamp)
+                        val demosaicAfHints = DemosaicAfHints(
+                            focusScore = anchorFrame.focusScore,
+                            focusConfidence = anchorFrame.focusConfidence,
+                            confidenceState = anchorFrame.confidenceState,
+                            afState = anchorFrame.afState,
+                            lensState = anchorFrame.lensState,
+                            lensFocusDistance = anchorFrame.lensFocusDistance,
+                            focusVelocityDioptersPerSec = predictiveEstimate?.focusVelocityDioptersPerSec ?: 0f,
+                            predictiveConfidence = predictiveEstimate?.confidence ?: 0f
                         )
-                    }.also { acquiredRawInputForCleanup = it }
+                        anchorFrame.rawGeometry?.let { geometry ->
+                            check(geometry.accepts(anchorBuffer.width, anchorBuffer.height, activeZslFormat,
+                                anchorFrame.generationId, anchorFrame.timestamp)) { "Stale RAW capture geometry" }
+                        }
+                        check(!anchorFrame.disposalRequested && anchorFrame.generationId == ringBuffer.currentGeneration())
+                        SpectraObserver.withObserver(ringBuffer, anchorFrame,
+                            requested = renderQualityConfig.profileNoiseTuning?.spectraEnabled == true,
+                            enabled = !requirePostShutter && renderQualityConfig.finalCalibration?.spectraProcessingEnabled == true,
+                            performanceTracker, shotLogger.takeIf { enableShotLogger }
+                        ) { observer, consumed ->
+                            SingleRaw16FrameBuilder.build(
+                                lensId = activeLens.id,
+                                buffer = anchorBuffer,
+                                geometry = anchorFrame.rawGeometry,
+                                awaitSupport = pending?.let { job ->
+                                    {
+                                        val mark = System.nanoTime()
+                                        val status = job.await()
+                                        val timing = "$status remainingWaitUs=${(System.nanoTime()-mark)/1000L}"
+                                        performanceTracker.setMetric("supportAcquisition",timing)
+                                        if (enableShotLogger) shotLogger.recordPipelineEvent("Support frame","Acquisition",timing)
+                                        check(!anchorFrame.disposalRequested && anchorFrame.generationId == ringBuffer.currentGeneration())
+                                        supportLeases.orEmpty()
+                                    }
+                                },
+                                supportAnchor = anchorFrame,
+                                supportReport = { result ->
+                                    performanceTracker.setMetric("supportRecovery",result)
+                                    if (enableShotLogger) shotLogger.recordPipelineEvent("Support frame","Recovery",result)
+                                },
+                                observerBuffer = observer?.hardwareBuffer,
+                                observerConsumed = consumed,
+                                sourceFormat = activeZslFormat,
+                                width = frameWidth,
+                                height = frameHeight,
+                                characteristics = rawAuthorityCharacteristics,
+                                captureResult = rawAuthorityCaptureResult,
+                                qualityConfig = renderQualityConfig,
+                                orientationDegrees = finalJpegRotation,
+                                demosaicAfHints = demosaicAfHints,
+                                phoneAssistanceSensorsEnabled = phoneAssistanceSensorsEnabled,
+                                colorSensorReading = colorSensorReading,
+                                colorSensorContributionWeight = colorSensorContributionWeight
+                            )
+                        }.also { acquiredRawInputForCleanup = it }
+                    }
                 }
             } catch (failure: Throwable) {
                 rawWorkReservation?.fail(
                     "raw16_materialization_failed:${failure.javaClass.simpleName}"
                 )
                 throw failure
+            } finally {
+                supportLeases?.forEach { it.release() }
             }
         } else {
             null
@@ -2109,6 +2145,9 @@ class SingleFrameRunner(
             val record = rawDiagnostics.bind(input,purpose,1,1,listOf(selectedFrameTimestampNs),frameWidth,frameHeight)
             rawDiagnostics.outputs(record.takeIf { jpeg },record.takeIf { dng })
         }
+        val supportRecovered = acquiredRawInput?.dngMergeStats?.contains("supportRecovered=true") == true
+        val publishedSource = if (supportRecovered) "published_dng_contains_locally_recovered_anchor_raw"
+            else "published_dng_contains_selected_anchor_raw"
         acquiredRawInput?.let { SpectraObserver.recordNative(it, performanceTracker, shotLogger.takeIf { enableShotLogger }) }
         if (qualificationScene != null && acquiredRawInput != null) {
             val evidenceStartNs = android.os.SystemClock.elapsedRealtimeNanos()
@@ -2386,7 +2425,7 @@ class SingleFrameRunner(
                         executed = com.bncam.core.capture.DngSource.ANCHOR_RAW.name,
                         result = "published_dng",
                         fallback = false,
-                        reason = "published_dng_contains_selected_anchor_raw"
+                        reason = publishedSource
                     )
                     if (enableShotLogger) {
                         shotLogger.writeCaptureTrace(captureTrace.complete(rawOnlyOutputs))
@@ -2905,7 +2944,7 @@ class SingleFrameRunner(
                                 executed = com.bncam.core.capture.DngSource.ANCHOR_RAW.name,
                                 result = "published_dng",
                                 fallback = false,
-                                reason = "published_dng_contains_selected_anchor_raw"
+                                reason = publishedSource
                             )
                             if (enableShotLogger) {
                                 shotLogger.writeCaptureTrace(
@@ -3778,7 +3817,7 @@ class SingleFrameRunner(
                     fallbackReason = "none",
                     hardFailure = finalProcessingFailure != null,
                     processingFallback = false,
-                    routeAnalysis = if (activeZslFormat == ImageFormat.RAW10 || activeZslFormat == ImageFormat.RAW_SENSOR) "$activeBufferFormatLabel -> untouched OriginalMasterRaw16 (DNG) + JPEG-only LinearFloatRaw normalization -> demosaic/render" else "$activeBufferFormatLabel single-frame HardwareBuffer pipeline delegated to native C++.",
+                    routeAnalysis = if (supportRecovered) "Single RAW anchor + selective support recovery -> shared RAW16 for DNG and JPEG" else if (activeZslFormat == ImageFormat.RAW10 || activeZslFormat == ImageFormat.RAW_SENSOR) "$activeBufferFormatLabel -> untouched OriginalMasterRaw16 (DNG) + JPEG-only LinearFloatRaw normalization -> demosaic/render" else "$activeBufferFormatLabel single-frame HardwareBuffer pipeline delegated to native C++.",
                     lensName = activeLens.name,
                     lensFacing = lensFacing,
                     sensorOrientation = sensorOrientation,
@@ -4105,7 +4144,7 @@ class SingleFrameRunner(
                 fallback = false,
                 reason =
                     if (dngPublished) {
-                        "published_dng_contains_selected_anchor_raw"
+                        publishedSource
                     } else if (plan.outputPolicy.producesRaw) {
                         "required_dng_publication_failed"
                     } else {

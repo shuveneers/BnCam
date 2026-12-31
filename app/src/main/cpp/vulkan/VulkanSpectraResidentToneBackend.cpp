@@ -16,6 +16,7 @@
 #endif
 
 #include "VulkanRuntime.h"
+#include "RawDispatch.h"
 #include "../SrgbByteLut.h"
 #include <algorithm>
 #include <chrono>
@@ -71,7 +72,7 @@ static_assert(sizeof(PushConstants) == 128u, "resident tone push constants misma
 
 [[maybe_unused]] constexpr std::uint32_t kDisplayGridWidth = 32u;
 [[maybe_unused]] constexpr std::uint32_t kDisplayGridHeight = 24u;
-[[maybe_unused]] constexpr std::uint32_t kTelemetryWords = 64u;
+[[maybe_unused]] constexpr std::uint32_t kTelemetryWords = 65u;
 constexpr std::size_t kToneLutFloats = 4096u * 2u;
 constexpr std::size_t kSrgbByteLutEntries = 4097u;
 constexpr std::size_t kToneUploadFloats = kToneLutFloats + kSrgbByteLutEntries + bncam::photo::words
@@ -177,7 +178,7 @@ bool VulkanSpectraResidentToneBackend::prepareWorkingSet(
     const std::uint32_t readAccess = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
     const bool ok =
             ensureBufferLocked(allocator_, rgbBytes, 0u, workingRgb_, reallocated, failureReason) &&
-            ensureBufferLocked(allocator_, std::max<std::uint64_t>(compactBytes, 16u), readAccess,
+            ensureBufferLocked(allocator_, std::max<std::uint64_t>(compactBytes, 10ull*sampleCount*sizeof(float)), readAccess,
                                compact_, reallocated, failureReason) &&
             ensureBufferLocked(allocator_, kToneUploadFloats * sizeof(float), writeAccess,
                                toneLut_, reallocated, failureReason) &&
@@ -505,7 +506,7 @@ SpectraResidentSceneObserverResult VulkanSpectraResidentToneBackend::executeScen
     const std::uint32_t readAccess = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
     const std::uint32_t writeAccess = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
     if (!ensureBufferLocked(allocator_, rgbBytes, 0u, workingRgb_, reallocated, failure) ||
-        !ensureBufferLocked(allocator_, std::max<std::uint64_t>(result.compactBytes, 16u), readAccess, compact_, reallocated, failure) ||
+        !ensureBufferLocked(allocator_, std::max<std::uint64_t>(result.compactBytes, 10ull*result.sampleCount*sizeof(float)), readAccess, compact_, reallocated, failure) ||
         !ensureBufferLocked(allocator_, kToneUploadFloats * sizeof(float), writeAccess, toneLut_, reallocated, failure) ||
         !ensureBufferLocked(allocator_, kTelemetryWords * sizeof(std::uint32_t), readAccess, telemetry_, reallocated, failure)) {
         result.status = "GPU_SCENE_OBSERVER_BUFFER_ALLOCATION_FAILED";
@@ -874,6 +875,69 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     }
     const std::uint64_t pixels = static_cast<std::uint64_t>(request.frameWidth) * request.frameHeight;
     const std::uint64_t rgbBytes = pixels * 3u * sizeof(float);
+    // The scene observer already owns the exact sampled pixels. Keep these
+    // resident and return only the three derivatives and midpoint per sample.
+    // No writes to workingRgb, scene generation or photo telemetry.
+    if (request.derivativeCount) {
+        const auto count=request.derivativeCount;
+        const auto bytes=std::uint64_t(count)*10*sizeof(float);
+        const auto limits=dispatch::limits();
+        const auto groups=(count+255u)/256u;
+        result.status="GPU_DERIVATIVE_FAILED";
+        if (!request.derivativeStep || !request.isRawBayer || count>100000u ||
+            (count-1ull)*request.derivativeStep>=pixels || pixels>UINT32_MAX/3u ||
+            !limits.fits(bytes) || groups>limits.x || !limits.local(16,16,0,sizeof(PushConstants),13))
+            return result;
+        if(!compact_.mapped || bytes>compact_.capacityBytes)return result;
+        try { result.derivatives.resize(10u*count); } catch(...) {return result;}
+        auto* lut=static_cast<float*>(toneLut_.mapped);
+        std::memcpy(lut,request.toneLut,kToneLutFloats*sizeof(float));
+        std::copy(request.photographic.begin(),request.photographic.end(),lut+kToneLutFloats+kSrgbByteLutEntries);
+        if(vmaFlushAllocation(allocator_,toneLut_.allocation,0,kToneUploadFloats*sizeof(float))!=VK_SUCCESS)
+            return result;
+        updateDescriptorsLocked(device,workingRgb_.buffer);
+        PushConstants push{};
+        push.frameWidth=request.frameWidth; push.frameHeight=request.frameHeight;
+        push.mode=19u; push.sampleCount=count; push.sampleStep=request.derivativeStep;
+        push.exposureGain=request.exposureGain;
+        push.profileSaturation=boundedSaturation(request.profileColorSaturation);
+        push.profileContrast=std::clamp(request.profileColorContrast,-1.f,1.f);
+        push.reservedColor=request.baselineSigma; push.highlightReserve=request.highlightReserve;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if(vkResetFences(device,1,&fence_)!=VK_SUCCESS || vkResetCommandBuffer(commandBuffer_,0)!=VK_SUCCESS ||
+           vkBeginCommandBuffer(commandBuffer_,&begin)!=VK_SUCCESS)return result;
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        memory.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        memory.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        constexpr auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        vkCmdPipelineBarrier(commandBuffer_,compute|VK_PIPELINE_STAGE_HOST_BIT,compute,0,1,&memory,0,nullptr,0,nullptr);
+        vkCmdBindPipeline(commandBuffer_,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_);
+        vkCmdBindDescriptorSets(commandBuffer_,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout_,0,1,&descriptorSet_,0,nullptr);
+        vkCmdPushConstants(commandBuffer_,pipelineLayout_,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),&push);
+        vkCmdDispatch(commandBuffer_,groups,1,1);
+        memory.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+        memory.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(commandBuffer_,compute,VK_PIPELINE_STAGE_HOST_BIT,0,1,&memory,0,nullptr,0,nullptr);
+        if(vkEndCommandBuffer(commandBuffer_)!=VK_SUCCESS)return result;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount=1; submit.pCommandBuffers=&commandBuffer_;
+        const auto status=vkQueueSubmit(computeQueue,1,&submit,fence_);
+        if(status!=VK_SUCCESS){
+            result.derivativeSubmissionUnsafe=status==VK_ERROR_DEVICE_LOST;
+            return result;
+        }
+        if(vkWaitForFences(device,1,&fence_,VK_TRUE,3000000000ull)!=VK_SUCCESS){
+            result.derivativeSubmissionUnsafe=true;
+            return result;
+        }
+        if(vmaInvalidateAllocation(allocator_,compact_.allocation,0,bytes)!=VK_SUCCESS)return result;
+        std::memcpy(result.derivatives.data(),compact_.mapped,bytes);
+        result.success=true;
+        result.status="GPU_DISPLAY_JACOBIAN";
+        result.totalMs=elapsedMs(totalStart);
+        return result;
+    }
     const auto normalizedRotation = static_cast<std::uint32_t>(
             ((request.outputRotationDegrees % 360) + 360) % 360);
     const bool supportedRotation = normalizedRotation == 0u || normalizedRotation == 90u ||
@@ -931,7 +995,7 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
             (std::abs(request.perceptualDetailAuthority) > 1.0e-4f ||
              std::abs(request.perceptualDetailRadius) > 1.0e-4f || // Phase 4 Legibility transport.
              std::abs(request.perceptualDetailEmphasis) > 1.0e-4f ||
-             std::abs(request.perceptualDetailMasking) > 1.0e-4f);
+             request.perceptualDetailMasking != 0.0f);
     result.perceptualDetailRequested = perceptualDetailRequested;
     const FllfPyramidLayout fllfLayout = buildFllfPyramidLayout(
             request.frameWidth, request.frameHeight, request.fllfPyramidLevels);
@@ -1689,6 +1753,7 @@ SpectraResidentToneResult VulkanSpectraResidentToneBackend::executeTone(
     result.linearDetailApplied = linearDetailRequested && result.linearDetailChangedPixels > 0u;
     result.perceptualDetailEvaluatedPixels = telemetry[48];
     result.perceptualDetailChangedPixels = telemetry[49];
+    result.antiZipperChangedPixels = telemetry[64];
     result.perceptualDetailEdgeSupportedPixels = telemetry[50];
     result.perceptualDetailNoiseRejectedPixels = telemetry[51];
     result.perceptualDetailHaloClampedPixels = telemetry[52];

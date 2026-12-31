@@ -44,8 +44,12 @@ def regression(d):
     if 'highlights' in d:
         h=d['highlights']
         assert all(abs(q['previewEV'])<1e-5 and abs(q['stillEV'])<1e-5 for q in h['cases'])
-        # Characterization of current behavior, explicitly review when fixing the step.
-        assert np.allclose([q['penalty'] for q in h['thresholds'] if q['area'] in (.004999,.005,.05)],[0,.35,2],atol=1e-5)
+        curve={q['area']:q for q in h['thresholds']}
+        for lo,hi in ((.004999,.005),(.049999,.05)):
+            for metric in ('penalty','step'):
+                assert abs(curve[hi][metric]-curve[lo][metric])<.01
+        assert curve[.01]['penalty']<.10 and curve[.02]['penalty']<.20
+        assert curve[.25]['step'] < -1
     if 'replay' in d:
         assert not d['replay']['failed'],d['replay']['failed'][:2]
         for x in d['replay']['rows']:
@@ -55,7 +59,7 @@ def regression(d):
 
 def run():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite',default='smoke',choices=['rendering','warm-recovery','hue-continuity','gamut-occupancy','highlight-colour','shadow-reliability','jpeg-transfer','full','smoke','sensor-profiles','colour-transform','matrices','awb','warm-colours','highlights','gamut','preview-parity','dng-replay','regression'])
+    parser.add_argument('--suite',default='smoke',choices=['exposure-control','metering','exposure-temporal','highlight-stability','exposure-noise','rendering','warm-recovery','hue-continuity','gamut-occupancy','highlight-colour','shadow-reliability','jpeg-transfer','full','smoke','sensor-profiles','colour-transform','matrices','awb','warm-colours','highlights','gamut','preview-parity','dng-replay','regression'])
     parser.add_argument('--input',action='append',type=Path,default=[],help='DNG, directory or paired ZIP. Repeat as needed.')
     parser.add_argument('--archive',action='store_true',help='Also include repository work, build and training DNGs.')
     parser.add_argument('--cpu-only',action='store_true')
@@ -69,6 +73,9 @@ def run():
     meta=manifest()
     (out/'source.json').write_text(dump(meta))
     cpu=CPU()
+    if suite in ('exposure-control','metering','exposure-temporal','highlight-stability','exposure-noise'):
+        import exposure
+        return exposure.run(cpu,out)
     gpu=None if opt.cpu_only else Vulkan(cpu)
     result=dict(suite=suite,python=platform.python_version(),libraw=c.rawpy.libraw_version,
         versions=(LAB/'requirements.txt').read_text().splitlines(),git=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),

@@ -3014,6 +3014,82 @@ jobject mergeRawToDngRaw16Internal(
 
 } // namespace
 
+#include "SupportRecovery.h"
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_bncam_core_isp_raw_SupportRecovery_recover(JNIEnv* env, jobject, jobject anchor,
+        jobject first, jobject second, jintArray layout, jfloatArray levels, jintArray stats) {
+    if(!anchor || !first || !layout || !levels || !stats || env->GetArrayLength(layout)!=16 ||
+       env->GetArrayLength(levels)!=22 || env->GetArrayLength(stats)!=12) return nullptr;
+    jint dims[16],result[12]={};
+    jfloat values[22];
+    env->GetIntArrayRegion(layout,0,16,dims);
+    env->GetFloatArrayRegion(levels,0,22,values);
+    if(env->ExceptionCheck()) return nullptr;
+    const int w=dims[0],h=dims[1];
+    if(w<128 || h<128 || w>32768 || h>32768 || (w&1) || (h&1)) return nullptr;
+    const jlong bytes=jlong(w)*h*2;
+    if(bytes>INT32_MAX || env->GetDirectBufferCapacity(anchor)<bytes) return nullptr;
+    const auto* base=static_cast<const uint16_t*>(env->GetDirectBufferAddress(anchor));
+    if(!base) return nullptr;
+    // Publish the exact GPU master to both the DNG writer and resident ISP.
+    // The fallback never inherits the generation of an uncorrected anchor.
+    bncam::vulkan::SingleSupportRequest req{};
+    req.width=w; req.height=h;
+    req.anchorGeneration=nativeRaw16ResidentGeneration(const_cast<uint16_t*>(base));
+    std::unique_ptr<uint8_t[]> data(new(std::nothrow) uint8_t[bytes]);
+    if(!data) return nullptr;
+    bool ok=false;
+    for(int k=0;k<(second?2:1);++k) {
+        auto extra=k?second:first;
+        auto l=dims+8*k;
+        auto p=values+11*k;
+        auto status=result+4*k;
+        status[3]=-2;
+        const int iw=l[2],ih=l[3],left=l[4],top=l[5],stride=l[6],step=l[7];
+        if(l[0]!=w || l[1]!=h || iw<w || ih<h || iw>32768 || ih>32768 ||
+           left<0 || top<0 || left>iw-w || top>ih-h ||
+           (step!=0 && step!=2) || (step==0 && iw%4)) continue;
+        const int row=step==0?iw/4*5:iw*2;
+        if(stride<row || env->GetDirectBufferCapacity(extra)<jlong(ih-1)*stride+row) continue;
+        const auto* src=static_cast<const uint8_t*>(env->GetDirectBufferAddress(extra));
+        if(!src || !(p[8]<=65535 && p[9]<=65535)) continue;
+        bool valid=true;
+        for(int i=0;i<4;i++) valid &= p[i]>=0 && p[i]<p[8] && p[i+4]>=0 && p[i+4]<p[9];
+        if(!valid) continue;
+        req.inputs[k]={src,std::uint64_t(ih-1)*stride+row,left,top,stride,step,p};
+        ++req.count;
+    }
+    req.output=data.get();
+    bncam::vulkan::SingleSupportResult gpu{};
+    if(req.count==(second?2u:1u) && req.anchorGeneration)
+        gpu=bncam::vulkan::VulkanRuntime::instance().executeSingleSupport(req);
+    result[8]=gpu.error;
+    result[9]=gpu.uploadUs;
+    result[10]=gpu.gpuUs;
+    result[11]=gpu.readbackUs;
+    if(gpu.completed){
+        std::copy_n(gpu.stats,8,result);
+        ok=gpu.generation!=0;
+    }else{
+        for(int k=0;k<(second?2:1);++k){
+            const auto& f=req.inputs[k];
+            if(!f.data)continue;
+            ok |= bncam::support::recover({base,f.data,w,h,f.left,f.top,f.stride,f.step,f.levels},
+                reinterpret_cast<uint16_t*>(data.get()),result+4*k,!ok);
+        }
+    }
+    env->SetIntArrayRegion(stats,0,12,result);
+    if(!ok || env->ExceptionCheck()) return nullptr;
+    auto buffer=env->NewDirectByteBuffer(data.get(),bytes);
+    if(!buffer) return nullptr;
+    try {
+        if(!trackNativeRaw16Allocation(data.get(),gpu.generation)) return nullptr;
+    } catch(...) { return nullptr; }
+    data.release();
+    return buffer;
+}
+
 bool releaseNativeRaw16Allocation(void* address) {
     return releaseTrackedNativeRaw16Allocation(address);
 }

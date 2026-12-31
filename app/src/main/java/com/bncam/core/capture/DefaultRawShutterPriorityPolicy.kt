@@ -125,12 +125,8 @@ object DefaultRawShutterPriorityPolicy {
         val referenceIso = measuredIso.coerceIn(bounds.minIso, bounds.maxIso)
         val referenceExposure = measuredExposureNs.coerceIn(bounds.minExposureNs, bounds.maxExposureNs)
         val baseProduct = referenceIso.toDouble() * referenceExposure.toDouble()
-        val targetProduct = if (rawNearClipFraction != null && rawNearClipFraction > 0.005f) {
-            val clipPenaltyEv = ((rawNearClipFraction - 0.005f) * 10f).coerceIn(0.1f, 2.0f)
-            baseProduct / 2.0.pow(clipPenaltyEv.toDouble())
-        } else {
-            baseProduct
-        }
+        val penalty = DefaultRawExposureTargetModel.highlightPenaltyEv(rawNearClipFraction)
+        val targetProduct = baseProduct / 2.0.pow(penalty.toDouble())
 
         val constraints = ceilings.validValues(bounds)
         if (constraints.isEmpty()) {

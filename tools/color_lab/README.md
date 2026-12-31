@@ -63,3 +63,15 @@ The entry points warm-recovery, hue-continuity, gamut-occupancy, highlight-colou
 These four postprocessing commands describe this particular paired release. Run them after the full lab, the arm64 debug build and the focused JVM tests. The visual comparison needs the original private captures, image pairs and cache. The GPU timing needs the two 5E SPIR-V files under pre5f. The report checks all 912 paired hashes, calibration and render inputs against pre5f/results.json, reads the JVM XML and checks compiled shader inclusion in the APK. The ordinary regression suite needs none of those private captures or previous build outputs. The optional near5f host binary records the discarded narrower pale-highlight blend for the comparison only. Rebuild that binary from the same host adapter with the shoulder's evidence ramp at 0.14 to 0.30. It never replaces the 5E reference.
 
 Inspect phase5f.colouredNoise as well as phase5f.noise. Recovered bright signal can have much higher absolute opponent RMS than the desaturated baseline. The additional test records the absolute cost, signal and normalized noise separately. A pass of the regression checks alone does not establish a universal 5% bound. The fixture at white lacks a stable opponent signal for normalization.
+
+## 5G exposure, metering and local recovery
+
+Run from the root using the lab environment. The metering, exposure-temporal, highlight-stability and exposure-noise suite names run the same integrated exposure-control suite.
+
+    python tools/color_lab/run.py --suite exposure-control --out build/color_lab/5g
+    python tools/color_lab/run.py --suite regression --out build/color_lab/5g/regression
+    python tools/color_lab/support_check.py path/to/photos.zip
+
+ExposureProbe.kt compiles with production Kotlin. The output probe.csv uses S for the legacy scalar fallback sweep, M for rectangles, F for flicker allocations and T for time series. T fields are scene, closed, fps, delay in frames, index, ns, ISO, request product, target product, highlight EV, spatial EV, near clip, subject signal, predicted subject and shadow SNR, and shadow channel-difference deviation. The 8-second simulations use a fixed radiance scene with an event between seconds 2 and 5. The closed loop regenerates sensor data at delayed exposure. It cannot model vendor HAL metering. results.json includes measured steps, settled response, guide isolation, full FLLF response and control interactions. Historical formulas are specific to the original 5D threshold fixture.
+
+The native regression covers synthetic shadow noise, full saturation, motion and packed RAW10. support_check.py reads local DNG anchors from one or more ZIPs and prints JSON for simulated short and long exposures. The simulated frames cannot restore information absent in the source. Real device captures remain necessary to measure alignment, latency and visual quality.

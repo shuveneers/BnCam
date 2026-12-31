@@ -25,19 +25,22 @@ PINLINE float photoEnds(PARGS float x){
     if(PHOTO_AT(5)!=0.0f)x+=photoDelta(PVAL 5,x);
     return x;
 }
-// A cubic B-spline of the monotone measured response gives a C2 slope
-// transition across the 8-bit knots. Linear extension pins both endpoints.
+// Separate overlapping tonal ranges without a whole-frame gain. Endpoints
+// are fixed, the toe fades quadratically into black and diffuse grey stays put.
+// No histogram dependency: a changing sky cannot modulate the ground.
 PINLINE float photoToneLinear(PARGS float x) {
-    float z=x<=0.0031308f ? 12.92f*x : 1.055f*pow(x,1.0f/2.4f)-0.055f;
-    z=clamp(z,0.0f,1.0f)*32.0f;
-    int i=min(31,int(z)), j=16+6*33+i;
-    float t=z-float(i);
-    float a=PHOTO_AT(j)+float(i)/32.0f, b=PHOTO_AT(j+1)+float(i+1)/32.0f;
-    float prev=i==0 ? 2.0f*a-b : PHOTO_AT(j-1)+float(i-1)/32.0f;
-    float next=i==31 ? 2.0f*b-a : PHOTO_AT(j+2)+float(i+2)/32.0f;
-    float v=(prev+4.0f*a+b+t*(3.0f*(b-prev)+t*(3.0f*(prev-2.0f*a+b)+
-            t*(next-prev+3.0f*(a-b)))))/6.0f;
-    return v<=0.04045f ? v/12.92f : pow((v+0.055f)/1.055f,2.4f);
+    float xx=x*x;
+    float shadows=0.044f*xx/(xx+0.0016f)*
+            (1.0f-photoGate((x-0.04f)/0.14f));
+    float lights=0.055f*photoGate((x-0.24f)/0.46f)*
+            (1.0f-photoGate((x-0.70f)/0.30f));
+    return x+PHOTO_AT(12)*(shadows-lights);
+}
+PINLINE float photoDecodeTone(float x) {
+    return x<=0.04045f ? x/12.92f : pow((x+0.055f)/1.055f,2.4f);
+}
+PINLINE float photoEncodeTone(float x) {
+    return x<=0.0031308f ? 12.92f*x : 1.055f*pow(x,1.0f/2.4f)-0.055f;
 }
 PINLINE void photoRawTone(PARGS PF r,PF g,PF b) {
     if (PHOTO_AT(12)==0.0f) return;
@@ -55,6 +58,11 @@ PINLINE float photoOccupancy(float r,float g,float b,float y) {
 }
 PINLINE void photoControls(PARGS PF r,PF g,PF b,float u,float v,bool raw) {
     if(PHOTO_AT((raw?14:13))==0.0f)return;
+    if (!raw && PHOTO_AT(12)>0.0f) {
+        r=photoDecodeTone(r); g=photoDecodeTone(g); b=photoDecodeTone(b);
+        photoRawTone(PVAL r,g,b);
+        r=photoEncodeTone(r); g=photoEncodeTone(g); b=photoEncodeTone(b);
+    }
     float y=photoY(r,g,b);
     float prior=raw ? photoOccupancy(r,g,b,y) : 0.0f;
     if(PHOTO_AT(0)!=0.0f){
@@ -68,7 +76,6 @@ PINLINE void photoControls(PARGS PF r,PF g,PF b,float u,float v,bool raw) {
         r*=ratio;g*=ratio;b*=ratio;y*=ratio;
     }
     float shift=photoDelta(PVAL 2,y)+photoDelta(PVAL 3,y);
-    if (!raw) shift+=photoDelta(PVAL 6,y+shift);
     r=photoEnds(PVAL r+shift);g=photoEnds(PVAL g+shift);b=photoEnds(PVAL b+shift);
     y=photoY(r,g,b);
     r+=photoDelta(PVAL 7,y)+photoDelta(PVAL 10,y);
@@ -108,6 +115,20 @@ PINLINE void photoApply(PARGS PF r,PF g,PF b,float u,float v) {
 #undef PINLINE
 #undef PF
 #ifndef PHOTO_CPP
+// A common multiplier transports texture and chromaticity. Base luminance
+// comes from the existing spatial pyramid or the preview workgroup tile.
+// Disagreement at hard edges releases the guide instead of dragging
+// brightness from the other side. Near black, require usable local SNR.
+vec3 photoLocalBalance(vec3 rgb, float baseY, float sigma) {
+    float y=max(0.0,photoY(rgb.r,rgb.g,rgb.b));
+    float edge=abs(y-baseY)/max(0.003,y+baseY);
+    float base=mix(baseY,y,smoothstep(0.12,0.52,edge));
+    float confidence=smoothstep(0.0015,0.010,base)*
+        smoothstep(0.6,2.4,base/max(0.0001,sigma));
+    float lift=0.46*confidence*(1.0-smoothstep(0.010,0.095,base));
+    float headroom=1.0-smoothstep(0.32,0.68,max(rgb.r,max(rgb.g,rgb.b)));
+    return rgb*exp2(PHOTO_AT(12)*lift*headroom);
+}
 vec3 photoDisplay(vec3 rgb,vec2 uv){
     vec2 pos=uv*2.0-1.0;
     photoApply(rgb.r,rgb.g,rgb.b,pos.x,pos.y);

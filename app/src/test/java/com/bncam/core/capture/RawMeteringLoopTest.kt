@@ -142,8 +142,8 @@ class RawMeteringLoopTest {
         assertEquals(.158f,single.right-single.left,.001f)
         assertEquals(.158f,single.bottom-single.top,.001f)
         val middle = CameraMeteringPolicy.plan(auto,1).regions.single()
-        assertEquals(.30f,middle.right-middle.left,.001f)
-        assertEquals(.30f,middle.bottom-middle.top,.001f)
+        assertEquals(.74f,middle.right-middle.left,.001f)
+        assertEquals(.74f,middle.bottom-middle.top,.001f)
         assertTrue(CameraMeteringPolicy.plan(auto,0).restoreInitialAeRegions)
         assertFalse(CameraMeteringPolicy.plan(spot,0).supported)
     }

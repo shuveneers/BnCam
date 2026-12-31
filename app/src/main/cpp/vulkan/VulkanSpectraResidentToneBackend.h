@@ -107,6 +107,8 @@ struct SpectraResidentSceneObserverResult {
 };
 
 struct SpectraResidentToneRequest {
+    // Nonzero only for the read-only, pre-render noise propagation pass.
+    std::uint32_t derivativeCount = 0, derivativeStep = 0;
     std::uint32_t frameWidth = 0;
     std::uint32_t frameHeight = 0;
     std::uint64_t residentSceneGeneration = 0u;
@@ -191,6 +193,8 @@ struct SpectraResidentToneRequest {
 };
 
 struct SpectraResidentToneResult {
+    std::vector<float> derivatives;
+    bool derivativeSubmissionUnsafe = false;
     float baselineGain=1.f, sceneChroma=0.f, toneChroma=0.f, gamutChroma=0.f, renderedChroma=0.f;
     std::uint64_t defaultRawKhronosHighlightPixels = 0u;
     float defaultRawKhronosMaxLumaCompression = 0.0f;
@@ -234,6 +238,7 @@ struct SpectraResidentToneResult {
     bool perceptualDetailApplied = false;
     std::uint64_t perceptualDetailEvaluatedPixels = 0u;
     std::uint64_t perceptualDetailChangedPixels = 0u;
+    std::uint64_t antiZipperChangedPixels = 0u;
     std::uint64_t perceptualDetailEdgeSupportedPixels = 0u;
     std::uint64_t perceptualDetailNoiseRejectedPixels = 0u;
     std::uint64_t perceptualDetailHaloClampedPixels = 0u;

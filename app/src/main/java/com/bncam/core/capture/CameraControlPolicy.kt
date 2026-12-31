@@ -89,29 +89,42 @@ object CameraMeteringPolicy {
         }
 
         if (touchOverridePoint != null) {
-            // Use the same visible coordinates, extent and edge clamp as tap AF. The small
-            // full-frame contribution, when available, leaves ~80% of the weight on the tap.
-            val local = regionAt(touchOverridePoint, BnTouchFocusPolicy.REGION_FRACTION,
-                if (maxAeRegions == 1) 1000 else 996)
-            val regions = if (maxAeRegions == 1) listOf(local) else listOf(regionAt(CENTER, 1f, 4), local)
-            return MeteringPlan(mode, regions, "touch_af_ae", supported = true)
+            // AF remains precise. With one AE rectangle the only portable way to
+            // retain context is to include it in that rectangle. Keep the tap inside
+            // even near crop edges. Multi-region weights are per pixel, not per box.
+            val size = when (mode) {
+                MeteringMode.AUTO_DEFAULT_AE -> .60f
+                MeteringMode.CENTER_WEIGHTED -> .48f
+                MeteringMode.FRAME_AVERAGE -> .80f
+                MeteringMode.SPOT -> .28f
+            }
+            val regions = if (maxAeRegions == 1) {
+                listOf(regionAt(touchOverridePoint, size, 1000))
+            } else {
+                val local = regionAt(touchOverridePoint, SpatialMetering.SPOT, 1000)
+                val context = when (mode) {
+                    MeteringMode.AUTO_DEFAULT_AE -> 60
+                    MeteringMode.CENTER_WEIGHTED -> 42
+                    MeteringMode.FRAME_AVERAGE -> 100
+                    MeteringMode.SPOT -> 18
+                }
+                listOf(regionAt(CENTER, 1f, context), local)
+            }
+            return MeteringPlan(mode, regions, "touch_with_context", supported = true)
         }
 
         return when (mode) {
             MeteringMode.AUTO_DEFAULT_AE -> {
-                // In the visible crop, meter a neighborhood around the viewfinder center.
-                // Per-pixel weights add in overlaps. The inner 30% x 30% receives about
-                // 83% (two regions) or 81% (three regions) of the requested total weight.
                 val regions = when (maxAeRegions) {
-                    1 -> listOf(regionAt(CENTER, .30f, 1000))
-                    2 -> listOf(regionAt(CENTER, 1f, 20), regionAt(CENTER, .30f, 980))
+                    1 -> listOf(regionAt(CENTER, .74f, 1000))
+                    2 -> listOf(regionAt(CENTER, 1f, 200), regionAt(CENTER, .60f, 520))
                     else -> listOf(
-                        regionAt(CENTER, 1f, 10),
-                        regionAt(CENTER, .56f, 54),
-                        regionAt(CENTER, .30f, 936)
+                        regionAt(CENTER, 1f, 200),
+                        regionAt(CENTER, .68f, 350),
+                        regionAt(CENTER, .30f, 440)
                     )
                 }
-                MeteringPlan(mode, regions, "auto_viewfinder_center", supported = true)
+                MeteringPlan(mode, regions, "auto_context", supported = true)
             }
 
             MeteringMode.CENTER_WEIGHTED -> {

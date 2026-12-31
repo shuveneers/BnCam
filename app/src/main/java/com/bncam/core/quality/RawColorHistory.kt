@@ -36,7 +36,8 @@ class RawColorHistory {
     data class Preview(
         val frame: Frame, val profile: String, val owner: String, val previous: String,
         val gains: FloatArray, val whitePoint: Float, val revision: Long, val colorTimestamp: Long, val midProbe: Float,
-        val sceneFallback: FloatArray? = null
+        val sceneFallback: FloatArray? = null,
+        val startupTrace: String? = null
     )
     data class Snapshot(val generation: Int, val pairs: List<Pair>, val preview: Preview?, val selectedTimestamp: Long? = null) {
         fun forAnchor(generation: Int, timestamp: Long) =

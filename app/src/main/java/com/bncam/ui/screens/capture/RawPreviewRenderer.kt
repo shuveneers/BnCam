@@ -308,6 +308,7 @@ class RawPreviewRenderer(
     // System-AWB RAW preview must consume WB + CCM from the same sensor timestamp. A WB-only
     // convergence override can otherwise pair one frame's gains with another frame's matrix.
     val colorHistory = RawColorHistory()
+    private val previewColors = RawPreviewColorWindow()
     private class Observation(val frame: RawColorHistory.Frame, val gains: FloatArray?, val matrix: FloatArray?)
     private val exactFrameColorPairs = ConcurrentHashMap<RawPreviewFrameMetadataCache.Key, Observation>()
     private val frameMetadata = RawPreviewFrameMetadataCache()
@@ -782,6 +783,7 @@ class RawPreviewRenderer(
         colorHistory.observe(frame, gains, matrix, trusted)
         if (closed || frame.timestamp <= 0L) return
         val key = RawPreviewFrameMetadataCache.Key(frame.generation, frame.sensor, source, frame.timestamp)
+        previewColors.record(frame, source, gains, matrix, trusted)
         exactFrameColorPairs[key] = Observation(frame, gains, matrix)
         if (hasPendingRequest()) scheduleDrain()
         if (exactFrameColorPairs.size > 24) {
@@ -852,7 +854,10 @@ class RawPreviewRenderer(
             // already keyed to the new route, even when replacing a bootstrap configuration.
             exactFrameColorPairs.keys.removeAll { key -> config == null || key.generation != config.pipelineGeneration ||
                 key.sensorId != config.calibrationSensorId || key.source != config.source }
-            if (config == null) frameMetadata.clear()
+            if (config == null) {
+                frameMetadata.clear()
+                previewColors.clear()
+            }
             configRevision.incrementAndGet()
             latestOfferedSensorTimestampNs.set(Long.MIN_VALUE)
             clearPendingRequests()
@@ -1100,7 +1105,12 @@ class RawPreviewRenderer(
                     config.pipelineGeneration, request.sensorTimestampNs, calibration.iso ?: 0,
                     calibration.exposureNs ?: 0L)
                 val camera = colorHistory.recent(frame, input?.gains, input?.matrix)
-                val display = colorHistory.forDisplay(camera, config.wbGains, config.colorMatrix,
+                // Only auto display can use a short-lived colour pair. Shutter selection,
+                // manual Kelvin, calibrated profiles and the raw observer keep their own inputs.
+                val selected = if (liveWb == null && config.calibrate == null &&
+                    config.manualMatrix == null && config.preserveExactCamera2Pair)
+                    previewColors.select(frame, config.source, input != null, camera) else camera
+                val display = if (selected !== camera) selected else colorHistory.forDisplay(camera, config.wbGains, config.colorMatrix,
                     if (camera.paired || input == null) null else config.colorBinding?.staticForGains(camera.gains),
                     config.manualMatrix, input != null)
                 val prior = camera.gains ?: floatArrayOf(1f, 1f, 1f, 1f)
@@ -1117,9 +1127,9 @@ class RawPreviewRenderer(
                 ResolvedColors(
                     renderWb = liveWb ?: calibrated ?: display.gains ?: scene ?: prior,
                     renderMatrix = config.manualMatrix ?: liveColorPair?.colorMatrix ?: matrix,
-                    camera2PriorWb = prior, camera2PriorMatrix = matrix, frame = frame,
+                    camera2PriorWb = prior, camera2PriorMatrix = camera.matrix ?: matrix, frame = frame,
                     owner = owner, timestamp = display.timestamp,
-                    preserveScale = camera.gains != null && display.owner != "DISPLAY_CONFIG" && liveWb == null && calibrated == null
+                    preserveScale = display.gains != null && display.owner != "DISPLAY_CONFIG" && liveWb == null && calibrated == null
                 ).also { request.resolvedColors = it }
             }
             val effectiveWbGains = colors.renderWb
@@ -1198,7 +1208,8 @@ class RawPreviewRenderer(
                 preserveExactWb = colors.preserveScale,
                 colorBindingKey = request.config.colorBinding?.takeIf { it.sensorAuthorityId == colors.frame.sensor }
                     ?.nativeColorKey.orEmpty(),
-                pairedColor = colors.owner == "CAMERA2_EXACT" || colors.owner == "CAMERA2_RECENT",
+                pairedColor = colors.owner == "CAMERA2_EXACT" || colors.owner == "CAMERA2_RECENT" ||
+                    colors.owner == RawPreviewColorWindow.RECENT || colors.owner == RawPreviewColorWindow.SETTLING,
                 manualMatrix = request.config.manualMatrix != null || colors.owner == "LIVE_MANUAL",
                 captureSensitivityIso = calibration.iso ?: request.config.captureSensitivityIso,
                 captureExposureTimeNs = calibration.exposureNs ?: request.config.captureExposureTimeNs,
@@ -1511,7 +1522,10 @@ class RawPreviewRenderer(
                 effectiveWbGains, result.getOrElse(625) { 0 } / 1e6f, config.photoRevision, colors.timestamp,
                 result.getOrElse(626) { 0 } / 1e6f,
                 if (colors.owner == "SCENE_FALLBACK" && frame.physicalAwbDataReady && frame.physicalAwbDataAuthority > 0f)
-                    floatArrayOf(frame.physicalAwbFinalRgb[0], 1f, 1f, frame.physicalAwbFinalRgb[2]) else null)
+                    floatArrayOf(frame.physicalAwbFinalRgb[0], 1f, 1f, frame.physicalAwbFinalRgb[2]) else null,
+                startupTrace = if (com.bncam.BuildConfig.DEBUG) previewColors.startup(
+                    colors.frame, config.source, colors.owner, colors.timestamp, effectiveWbGains
+                ) else null)
             colorHistory.published(preview)
             val auditNow = SystemClock.elapsedRealtime()
             if (com.bncam.BuildConfig.DEBUG && auditNow - lastColorAuditMs >= 1500L) {
@@ -1884,6 +1898,7 @@ class RawPreviewRenderer(
         clearPendingRequests()
         frameMetadata.clear()
         exactFrameColorPairs.clear()
+        previewColors.clear()
         // A native submit may still hold a slot after pauseAndAwaitIdle times out. Let the
         // single worker finish before touching its output backing or polling queue.
         executor.shutdown()

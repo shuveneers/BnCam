@@ -58,6 +58,26 @@ struct RawCaptureCanonicalizeResult {
     std::vector<std::uint16_t> outputRaw16;
 };
 
+struct SingleSupportInput {
+    const std::uint8_t* data = nullptr;
+    std::uint64_t bytes = 0;
+    int left = 0, top = 0, stride = 0, step = 0;
+    const float* levels = nullptr;
+};
+struct SingleSupportRequest {
+    std::uint64_t anchorGeneration = 0;
+    std::uint32_t width = 0, height = 0, count = 0;
+    SingleSupportInput inputs[2]{};
+    void* output = nullptr;
+};
+struct SingleSupportResult {
+    bool completed = false, unsafe = false;
+    int stats[8]{};
+    std::uint64_t generation = 0;
+    int uploadUs = 0, gpuUs = 0, readbackUs = 0;
+    int error = 1;
+};
+
 class VulkanRawCaptureBackend final {
 public:
     VulkanRawCaptureBackend() = default;
@@ -73,6 +93,9 @@ public:
             VkCommandPool commandPool,
             VulkanAllocatorOwner& allocatorOwner,
             const RawCaptureCanonicalizeRequest& request) noexcept;
+
+    SingleSupportResult recoverSingle(VkDevice device, VkQueue queue, VkCommandPool pool,
+            const SingleSupportRequest& request) noexcept;
 
     bool resolveResidentOutput(
             std::uint64_t generation,
@@ -110,6 +133,9 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
+    VkPipeline supportPipeline_ = VK_NULL_HANDLE;
+    PersistentBuffer confidence_{};
+    std::uint64_t recoveredGeneration_ = 0;
     PersistentBuffer staging_{};
     PersistentBuffer canonical_{};
     PersistentBuffer readback_{};

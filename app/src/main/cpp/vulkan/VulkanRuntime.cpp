@@ -874,6 +874,29 @@ std::uint64_t VulkanRuntime::rawPreviewOutputHardwareBufferUsage() const noexcep
     return ahbUsage.androidHardwareBufferUsage;
 }
 
+SingleSupportResult VulkanRuntime::executeSingleSupport(const SingleSupportRequest& request) noexcept {
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
+    VkDevice device;
+    VkQueue queue;
+    VkCommandPool pool;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != RuntimeState::READY || !handles_.complete()) return {};
+        inFlightSubmissionCount_.fetch_add(1, std::memory_order_acq_rel);
+        device = handles_.device;
+        queue = handles_.computeQueue;
+        pool = handles_.commandPool;
+    }
+    SingleSupportResult result{};
+    {
+        std::lock_guard<std::mutex> submitLock(submissionMutex_);
+        result = rawCaptureBackend_.recoverSingle(device, queue, pool, request);
+    }
+    if (result.unsafe) markGpuStalled("SINGLE_RAW_SUPPORT");
+    else completeSubmission();
+    return result;
+}
+
 RawCaptureCanonicalizeResult VulkanRuntime::executeRawCaptureCanonicalize(
         const RawCaptureCanonicalizeRequest& request
 ) noexcept {
@@ -1997,7 +2020,8 @@ SpectraResidentToneResult VulkanRuntime::executeSpectraResidentTone(
         result = spectraResidentToneBackend_.executeTone(
                 physicalDevice, device, queue, commandPool, *allocator, request);
     }
-    completeSubmission();
+    if (result.derivativeSubmissionUnsafe) markGpuStalled("RAW_DISPLAY_JACOBIAN");
+    else completeSubmission();
     return result;
 }
 

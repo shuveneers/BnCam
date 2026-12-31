@@ -41,7 +41,7 @@ def build():
     exe=BIN/('RawColorTest.exe' if os.name=='nt' else 'RawColorTest')
     cached(exe,deps+[TEST/'RawColorTest.cpp'],cc+flags+[TEST/'RawColorTest.cpp','-o',exe])
     (BIN/'test.log').write_bytes(sp.check_output([exe,BIN/'test.bin']))
-    for name in ('SoftHighlightToneTest','RawColourContinuityTest','RawPrimaryRampTest','GradientHighlightRecoveryTest'):
+    for name in ('SupportRecoveryTest','SoftHighlightToneTest','RawColourContinuityTest','RawPrimaryRampTest','GradientHighlightRecoveryTest'):
         test=TEST/(name+'.cpp')
         target=BIN/(name+('.exe' if os.name=='nt' else ''))
         cached(target,deps+[test],cc+flags+[test,'-o',target])
@@ -76,7 +76,7 @@ def shader_build():
     cached(out,[source,*SH.glob('*.glsl')],[gl,'--target-env=vulkan1.1','-O','-I',SH,'-DBNCAM_RAW_PREVIEW_BUFFER_OUTPUT=1',source,'-o',out])
     return sp.check_output([gl,'--version'],text=True).strip()
 
-def kotlin(rows=()):
+def compiler():
     java=os.getenv('JAVA_LAB') or shutil.which('java') or 'C:/Program Files/Android/Android Studio/jbr/bin/java.exe'
     modules=Path(os.environ.get("GRADLE_USER_HOME", Path.home()/'.gradle'))/'caches/modules-2/files-2.1'
     def jar(mod,ver='*'):
@@ -85,6 +85,10 @@ def kotlin(rows=()):
     jars=[jar('kotlin-compiler-embeddable','2.2.10'),std,jar('kotlin-reflect','2.2.10'),jar('kotlin-script-runtime','2.2.10'),*[jar(i) for i in ['kotlinx-coroutines-core-jvm','annotations']]]
     cp=os.pathsep.join(map(str,jars))
     android=sorted(SDK.glob('platforms/android-*/android.jar'))[-1]
+    return java,std,cp,android
+
+def kotlin(rows=()):
+    java,std,cp,android=compiler()
     sources=[KT/'quality/RawColorTransformEngine.kt',KT/'quality/RawColorHistory.kt',KT/'capture/DefaultRawMeteringArchitecture.kt',LAB/'Probe.kt']
     bounds=(KT/'capture/CameraControlPolicy.kt').read_text().split('data class ExposureBounds(')[1].split(')')[0]
     (BIN/'Bounds.kt').write_text('package com.bncam.core.capture\ndata class ExposureBounds('+bounds+')')
@@ -101,9 +105,9 @@ def kotlin(rows=()):
         answer.setdefault(k,[]).append(a[0] if k=='owner' or a[0]=='rejected' else list(map(float,a)))
     return answer
 
-def params(wp=0,bp=0,photo_contrast=0,**kw):
+def params(wp=0,bp=0,photo_contrast=0,tone=0,**kw):
     p=np.zeros(13,'f')
-    p[[1,4,5]]=[photo_contrast,wp,bp]
+    p[[1,4,5,12]]=[photo_contrast,wp,bp,tone]
     return p
 
 def fp(a):return a.ctypes.data_as(ct.POINTER(ct.c_float))

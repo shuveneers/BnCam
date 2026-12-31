@@ -142,9 +142,13 @@ object ProfileExposurePriorityPlanner {
         val currentLuma = observedLuma.takeIf { it.isFinite() }?.coerceIn(0.005f, 1.0f) ?: return previous
         val desiredLuma = targetLuma.takeIf { it.isFinite() }?.coerceIn(0.02f, 0.90f) ?: return previous
         val rawCorrectionEv = log2(desiredLuma.toDouble() / currentLuma.toDouble())
-        var correctionEv = (rawCorrectionEv * 0.35).coerceIn(-0.50, 0.50)
-        val clip = clippingFraction.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-        if (clip > 0.010f) correctionEv = minOf(correctionEv, -0.20 - (clip.coerceAtMost(0.08f) * 3.0))
+        val penalty = DefaultRawExposureTargetModel.highlightPenaltyEv(clippingFraction)
+        // Suppress positive demand gradually as clipping spreads. At 4%
+        // there is no remaining headroom for a positive legacy luma request.
+        val t = ((clippingFraction.takeIf { it.isFinite() } ?: 0f) / .04f).coerceIn(0f,1f)
+        val headroom = 1 - t*t*(3 - 2*t)
+        val demand = minOf(rawCorrectionEv,0.0) + maxOf(rawCorrectionEv,0.0)*headroom
+        val correctionEv = ((demand - penalty) * 0.35).coerceIn(-0.50, 0.50)
 
         val currentProduct = previous.exposureTimeNs.toDouble() * previous.sensitivityIso.toDouble()
         val requestedProduct = currentProduct * 2.0.pow(correctionEv)

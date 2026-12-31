@@ -36,6 +36,21 @@ int main() {
     assert(near(visibleNatural.lowFrequencyCleanup, preset.lowFrequencyCleanup));
     assert(near(visibleNatural.adaptiveResponse, 1.0f));
 
+    // Visible 5F review setpoints, exercising the same mapping as IspCore.
+    const auto verify = [](NeuralCharacterPreset id, float y, float c, float d, float lf) {
+        const auto expected = neuralCharacterControls(id);
+        const auto actual = projectVisibleProfileControlsToNeural(
+                NeuralProductionMutationMode::Auto, y, c, d, lf, 1.0f);
+        assert(actual.enabled && actual.valid());
+        assert(near(actual.lumaNoise, expected.lumaNoise));
+        assert(near(actual.chromaNoise, expected.chromaNoise));
+        assert(near(actual.detailProtection, expected.detailProtection));
+        assert(near(actual.lowFrequencyCleanup, expected.lowFrequencyCleanup));
+        assert(near(actual.noiseReduction, 1.0f) && near(actual.adaptiveResponse, 1.0f));
+    };
+    verify(NeuralCharacterPreset::Base, 0, 0, 0, 0);
+    verify(NeuralCharacterPreset::Detail, -.24f, .40f, .80f, .30f);
+    verify(NeuralCharacterPreset::Night, .30f, .90f, .40f, .92f);
     // Legacy profile master values are ignored. The On/Off mutation mode is the sole global gate.
     const auto legacyWeak = projectProfileControlsToNeural(
             NeuralProductionMutationMode::Auto,

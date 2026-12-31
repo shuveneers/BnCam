@@ -1,0 +1,227 @@
+#version 450
+// One thread per Bayer cell for recovery. Registration assigns a full group
+// to one shift. The anchor stays immutable across both support exposures.
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=0) readonly buffer Exposures {uint src[];};
+layout(std430,binding=1) readonly buffer Master {uint raw[];};
+layout(std430,binding=2) buffer Result {uint dst[];};
+layout(std430,binding=3) buffer Scratch {int v[];};
+// v[0..7] = shift, changed count, fit per frame. v[8..15] = search state.
+// v[16..640] = candidate costs, v[656..] = overlapping confidence nodes.
+layout(push_constant) uniform Params {
+    ivec2 size; ivec2 crop;
+    int stride; int step; int offset; int frame;
+    vec4 black; vec4 dark;
+    float white; float maxCode; float gain; int mode;
+} pc;
+shared float loss[64];
+shared uint votes[64];
+const ivec2 axes[4]=ivec2[4](ivec2(-2,0),ivec2(2,0),ivec2(0,-2),ivec2(0,2));
+float peak(vec4 a){return max(max(a.x,a.y),max(a.z,a.w));}
+float avg(vec4 a){return dot(a,vec4(.25));}
+float gate(float x){return smoothstep(0.,1.,x);}
+bool inside(ivec2 p){return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,pc.size-1));}
+int indexOf(ivec2 p){return (p.y*pc.size.x+p.x)/2;}
+vec4 anchor(ivec2 p) {
+    int i=indexOf(p);
+    uvec2 ab=uvec2(raw[i],raw[i+pc.size.x/2]);
+    return vec4(ab.x&65535u,ab.x>>16,ab.y&65535u,ab.y>>16);
+}
+vec4 base(ivec2 p){return (anchor(p)-pc.black)/(pc.white-pc.black);}
+uint octet(int i){return (src[pc.offset+(i>>2)]>>(8*(i&3)))&255u;}
+uint code(int y,int x) {
+    if(pc.step==2)return octet(y+2*x)|(octet(y+2*x+1)<<8);
+    int q=y+(x>>2)*5;
+    return (octet(q+(x&3))<<2)|((octet(q+4)>>(2*(x&3)))&3u);
+}
+vec4 aux(ivec2 p){
+    p+=pc.crop;
+    int y=p.y*pc.stride,z=y+pc.stride;
+    vec4 codes;
+    if(pc.step==2 && ((y|pc.stride|(p.x*2))&3)==0){
+        uvec2 ab=uvec2(src[pc.offset+(y+2*p.x)/4],src[pc.offset+(z+2*p.x)/4]);
+        codes=vec4(ab.x&65535u,ab.x>>16,ab.y&65535u,ab.y>>16);
+    }else codes=vec4(code(y,p.x),code(y,p.x+1),code(z,p.x),code(z,p.x+1));
+    return (codes-pc.dark)/((pc.maxCode-pc.dark)*pc.gain);
+}
+void vote(ivec2 p,ivec2 shift,inout float sum,inout uint n){
+    if(!inside(p+shift))return;
+    vec4 a=base(p);
+    float y=avg(a);
+    if(y<(pc.gain>1.?.0015:.006) || peak(a)>.94)return;
+    vec4 s=aux(p+shift);
+    if(peak(s)*pc.gain>.95)return;
+    sum+=min(.6,abs(y-avg(s))/(.009+y)); ++n;
+}
+ivec2 candidate(int id,int roundId){
+    int width=roundId==3?25:(roundId==0||roundId==4?9:5);
+    int stepSize=roundId==0||roundId==3?8:(roundId==1?4:2);
+    ivec2 origin=roundId==0||roundId==3?ivec2(0):ivec2(v[8],v[9]);
+    if(roundId==5)return origin;
+    return origin+(ivec2(id%width,id/width)-width/2)*stepSize;
+}
+void score(int roundId){
+    uint lane=gl_LocalInvocationIndex;
+    int id=int(gl_WorkGroupID.x);
+    ivec2 d=candidate(id,roundId);
+    int hop=max(4,2*(min(pc.size.x,pc.size.y)/88));
+    if(roundId==3)hop=hop*2+2;
+    if(roundId==4)hop+=2;
+    int start=roundId==5?6:4;
+    float sum=0.; uint n=0u;
+    for(int y=start+int(gl_LocalInvocationID.y)*hop;y<pc.size.y-2;y+=8*hop)
+        for(int x=start+int(gl_LocalInvocationID.x)*hop;x<pc.size.x-2;x+=8*hop)
+            vote(ivec2(x,y),d,sum,n);
+    loss[lane]=sum;votes[lane]=n;
+    for(uint i=32u;i>0u;i>>=1){
+        barrier();
+        if(lane<i){loss[lane]+=loss[lane+i];votes[lane]+=votes[lane+i];}
+    }
+    if(lane==0u){
+        float penalty=roundId==5?0.:.0001*float(abs(d.x)+abs(d.y));
+        v[16+id]=floatBitsToInt(votes[0]>=96u?loss[0]/float(votes[0])+penalty:1.);
+    }
+}
+void selectShift(int roundId){
+    if(gl_LocalInvocationIndex!=0u)return;
+    int count=roundId==3?625:(roundId==0||roundId==4?81:25);
+    float best=roundId==0||roundId>=3?1.:intBitsToFloat(v[10]);
+    ivec2 d=roundId==0?ivec2(0):ivec2(v[8],v[9]);
+    if(roundId<5){
+        for(int i=0;i<count;i++){
+            float cost=intBitsToFloat(v[16+i]);
+            if(cost<best){best=cost;d=candidate(i,roundId);}
+        }
+    }else{
+        float validation=intBitsToFloat(v[16]);
+        best=intBitsToFloat(v[10]);
+        if(validation>.18 || best>.9*intBitsToFloat(v[14]) || all(equal(d,ivec2(v[12],v[13])))){
+            best=intBitsToFloat(v[14]);d=ivec2(v[12],v[13]);
+        }else best=max(best,validation);
+    }
+    v[8]=d.x;v[9]=d.y;v[10]=floatBitsToInt(best);
+    if(roundId==2){
+        v[11]=(min(pc.size.x,pc.size.y)>=384 && (best>.2||max(abs(d.x),abs(d.y))>=40))?1:0;
+        v[12]=d.x;v[13]=d.y;v[14]=v[10];
+    }
+    if(roundId==2||roundId==5){
+        int k=pc.frame*4;
+        v[k]=d.x;v[k+1]=d.y;v[k+2]=0;v[k+3]=best>.2?-1:1;
+    }
+}
+float confidence(ivec2 p,ivec2 d,int pitch){
+    ivec2 lo=max(max(ivec2(0),-d),p-pitch),hi=min(min(pc.size,pc.size-d),p+pitch);
+    if(any(greaterThanEqual(lo,hi)))return 0.;
+    float sum=0.,bias=0.,signal=0.; uint n=0u;
+    if(pc.gain<1.){
+        for(int y=lo.y;y<hi.y;y+=6)for(int x=lo.x;x<hi.x;x+=6)vote(ivec2(x,y),d,sum,n);
+        float interior=1.-gate((intBitsToFloat(v[10])-.045)/.055);
+        return mix(interior,gate((.25-sum/max(1.,float(n)))/.12),gate(float(n)/6.));
+    }
+    for(int y=lo.y;y<hi.y;y+=4)for(int x=lo.x;x<hi.x;x+=4){
+        ivec2 q=ivec2(x,y);
+        float a=max(0.,avg(base(q))),s=max(0.,avg(aux(q+d)));
+        if(a>.19 && s>.19)continue;
+        float delta=clamp(s-a,-.08,.08);
+        sum+=abs(delta);bias+=delta;signal+=min(.12,.5*(a+s));++n;
+    }
+    if(n==0u)return 0.;
+    float m=float(n);
+    return gate(m/5.)*gate((.26-sum/(.009*m+signal))/.14)*gate((.175-abs(bias)/(.014*m+signal))/.11);
+}
+float node(int k){return intBitsToFloat(v[656+k]);}
+vec4 repair(ivec2 p,ivec2 d,int pitch,int cols,vec4 original){
+    ivec2 q=p+d;
+    if(v[pc.frame*4+3]<0||!inside(q))return original;
+    bool shadow=pc.gain>1.;
+    vec4 a=(original-pc.black)/(pc.white-pc.black);
+    float high=peak(a);
+    if(shadow?high>=.14:high<=.70)return original;
+    ivec2 cell=p/pitch;
+    int k=cell.y*cols+cell.x;
+    vec2 f=vec2(p+1-cell*pitch)/float(pitch);
+    float trust=mix(mix(node(k),node(k+1),f.x),mix(node(k+cols),node(k+cols+1),f.x),f.y);
+    int border=min(min(q.x,q.y),min(pc.size.x-2-q.x,pc.size.y-2-q.y));
+    trust*=gate(float(border+1)*.0625);
+    if(trust<=.01)return original;
+    vec4 s=aux(q);
+    float sp=peak(s),ceiling=.975/pc.gain;
+    if(sp>=ceiling||(shadow?sp<=.001:sp<=.70))return original;
+    float mismatch=0.;
+    if(shadow){
+        float av=avg(a),sv=avg(s),res=peak(abs(a-s));
+        trust*=gate((.14-high)/.09)*gate((sv-.0006)/.0035)
+            *gate((.55-abs(sv-av)/(.007+max(av,0.)))/.30)*gate((.64-res/(.015+high))/.34);
+        if(trust<=.01)return original;
+        if(res>.003){
+            float detail=0.,other=0.;
+            for(int j=0;j<4;j++){
+                if(!inside(p+axes[j])||!inside(q+axes[j]))continue;
+                vec4 ss=aux(q+axes[j]);
+                if(peak(ss)>=ceiling)continue;
+                float da=av-avg(base(p+axes[j])),ds=sv-avg(ss);
+                mismatch=max(mismatch,abs(da-ds));
+                if(abs(da)>detail){detail=abs(da);other=abs(ds);}
+            }
+            trust*=1.-gate((.75*detail-other-.003)/.005);
+            trust*=1.-gate((mismatch-.003-.035*high)/(.006+.06*high));
+        }
+    }else{
+        if(any(lessThan(mix(vec4(1.),s,greaterThanEqual(a,vec4(.97))),vec4(.92))))return original;
+        float err=peak(abs(a-min(vec4(1.),s))/(.045+max(vec4(0.),a)));
+        trust*=gate((.48-err)/.31)*gate((high-.70)/.24);
+        if(trust<=.01)return original;
+        bool interior=inside(p-2)&&inside(p+2);
+        float agreement=interior?1.:0.;
+        if(interior)for(int j=0;j<4;j++){
+            vec4 nearA=base(p+axes[j]);
+            if(border>=2)mismatch=max(mismatch,peak(abs(nearA-min(vec4(1.),aux(q+axes[j])))));
+            agreement=min(agreement,1.-gate((peak(abs(a-nearA))-.08)/.22));
+        }
+        if(-peak(-a)>=.85)agreement=1.;
+        trust*=1.-gate((mismatch-.065)/.14);
+        s=mix(a,s,smoothstep(.86,.98,a));
+        float m=peak(s),ex=max(0.,m-.70);
+        float scale=(.70+ex/(1.+ex/.30))/max(.70,m);
+        vec4 excess=max(vec4(0.),s-.70);
+        s=mix(s-excess+excess/(1.+excess/.30),s*scale,agreement);
+    }
+    if(trust<=.01)return original;
+    return floor(clamp(pc.black+mix(a,s,trust)*(pc.white-pc.black)+.5,0.,pc.white));
+}
+void main(){
+    if(pc.mode<12){
+        if(pc.mode>=6 && v[11]==0)return;
+        if((pc.mode&1)==0)score(pc.mode/2);else selectShift(pc.mode/2);
+        return;
+    }
+    ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 d=ivec2(v[8],v[9]);
+    int pitch=pc.gain>1.?8:16;
+    ivec2 nodes=(pc.size+pitch-1)/pitch+1;
+    if(pc.mode==12){
+        if(v[pc.frame*4+3]>0 && all(lessThan(id,nodes)))
+            v[656+id.y*nodes.x+id.x]=floatBitsToInt(confidence(id*pitch,d,pitch));
+        return;
+    }
+    uint lane=gl_LocalInvocationIndex;
+    uint changed=0u;
+    ivec2 p=id*2;
+    if(inside(p)){
+        vec4 original=anchor(p);
+        vec4 value=repair(p,d,pitch,nodes.x,original);
+        changed=any(notEqual(original,value))?1u:0u;
+        if(pc.frame==0||changed!=0u){
+            uvec4 a=uvec4(value);
+            int i=indexOf(p);
+            dst[i]=a.x|(a.y<<16);
+            dst[i+pc.size.x/2]=a.z|(a.w<<16);
+        }
+    }
+    votes[lane]=changed;
+    for(uint i=32u;i>0u;i>>=1){
+        barrier();
+        if(lane<i)votes[lane]+=votes[lane+i];
+    }
+    if(lane==0u&&votes[0]!=0u)atomicAdd(v[pc.frame*4+2],int(votes[0]));
+}

@@ -93,10 +93,10 @@ def findings(d):
     if 'highlights' in d:
         h=d['highlights']
         t={q['area']:q for q in h['thresholds']}
-        add('1 · High','Manual fallback has two discontinuities','All sensors on manual RAW fallback only · DefaultRawMeteringArchitecture.kt / highlightPenaltyEv and DefaultRawShutterManualFallbackPolicy.kt / adapt',
-            'The target incurs a minimum 0.35 EV penalty at 0.5% near-clipping. At 5%, the controller changes gain and step limit even when median luminance is on target.',
+        add('1 · Review','Manual fallback response at historical thresholds','All sensors on manual RAW fallback only · DefaultRawMeteringArchitecture.kt / highlightPenaltyEv and DefaultRawShutterManualFallbackPolicy.kt / adapt',
+            'The 5D fixture showed discontinuities at 0.5% and 5%. The values below come from the tested build.',
             f"First correction at 4.9999% and 5% was {t[.049999]['step']:.3f} and {t[.05]['step']:.3f} EV. At the 0.5% target, a 4.5% grey patch changed by {t[.005]['neutralEV']:.2f} EV and by {t[.005]['blackEV']:.2f} EV with Black Point +0.60.",
-            '5E · Verify route telemetry first. Test a continuous penalty onset and a continuous attack limit with exposure-product and flicker constraints.',
+            'Verify route telemetry before attributing a device exposure change to this controller.',
             'highlights · bracket both cutoffs with constant meter input. Retain the unchanged-background check.')
     if 'matrices' in d:
         rows=[x for x in d['matrices']['fallback'] if not x.get('rejected')]

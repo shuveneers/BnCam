@@ -41,27 +41,18 @@ data class DefaultRawManualFallbackPlan(
 
 object DefaultRawShutterManualFallbackPolicy {
     private const val LARGE_ERROR_EV = 1.0f
-    private const val VERY_LARGE_ERROR_EV = 2.0f
-    private const val MEDIUM_ERROR_EV = 0.35f
-
-    private const val VERY_LARGE_GAIN = 0.80f
-    private const val VERY_LARGE_MAX_STEP_EV = 2.50f
-    private const val LARGE_GAIN = 0.72f
-    private const val LARGE_MAX_STEP_EV = 1.50f
-    private const val MEDIUM_GAIN = 0.58f
-    private const val MEDIUM_MAX_STEP_EV = 0.75f
-    private const val SMALL_GAIN = 0.35f
-    private const val SMALL_MAX_STEP_EV = 0.18f
-
     private const val NORMAL_DEADBAND_EV = 0.04f
     private const val FLICKER_DEADBAND_EV = 0.06f
 
-    private const val LARGE_UPDATE_INTERVAL_NS = 50_000_000L
-    private const val MEDIUM_UPDATE_INTERVAL_NS = 100_000_000L
-    private const val SMALL_UPDATE_INTERVAL_NS = 180_000_000L
+    private fun smooth(x: Float): Float {
+        val t = x.coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
 
-    private const val CLIP_ATTACK_THRESHOLD = 0.005f
-    private const val SEVERE_CLIP_THRESHOLD = 0.05f
+    internal fun gain(magnitude: Float) = .35f + .37f * smooth(magnitude) +
+        .08f * smooth(magnitude - 1f)
+
+    internal fun maxStep(magnitude: Float) = .18f + 2.32f * smooth(magnitude / 2f)
 
     fun initial(
         referenceExposureProduct: Double,
@@ -104,12 +95,8 @@ object DefaultRawShutterManualFallbackPolicy {
         rawNearClipFraction: Float?
     ): Long {
         val error = exposureErrorEv(previous.targetLuma, observedLuma)?.let { kotlin.math.abs(it) } ?: 0f
-        val clip = rawNearClipFraction?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-        return when {
-            clip >= CLIP_ATTACK_THRESHOLD || error >= LARGE_ERROR_EV -> LARGE_UPDATE_INTERVAL_NS
-            error >= MEDIUM_ERROR_EV -> MEDIUM_UPDATE_INTERVAL_NS
-            else -> SMALL_UPDATE_INTERVAL_NS
-        }
+        val pressure = DefaultRawExposureTargetModel.highlightPenaltyEv(rawNearClipFraction)
+        return 180_000_000L - (130_000_000 * smooth(maxOf(error, pressure))).toLong()
     }
 
     /**
@@ -161,31 +148,12 @@ object DefaultRawShutterManualFallbackPolicy {
         val requestedDeltaEv = log2(
             desiredTarget.finalExposureProduct / previous.exposureProduct.coerceAtLeast(1.0)
         ).toFloat()
-        val absErrorEv = kotlin.math.abs(controllerErrorEv)
-        val deadbandEv = if (flickerConstraint.frequency != RawFlickerFrequency.NONE) {
-            FLICKER_DEADBAND_EV
-        } else {
-            NORMAL_DEADBAND_EV
-        }
-
-        val correctionEv = if (kotlin.math.abs(requestedDeltaEv) < deadbandEv &&
-            desiredTarget.highlightProtectionEv <= 0f
-        ) {
-            0f
-        } else {
-            val (gain, maxStep) = when {
-                absErrorEv >= VERY_LARGE_ERROR_EV -> VERY_LARGE_GAIN to VERY_LARGE_MAX_STEP_EV
-                // Midtone luma can be on target while a broad region is
-                // clipped. Use the bounded highlight target for attack.
-                (rawNearClipFraction ?: 0f) >= SEVERE_CLIP_THRESHOLD &&
-                    desiredTarget.highlightProtectionEv > 0f && requestedDeltaEv <= -LARGE_ERROR_EV ->
-                    LARGE_GAIN to LARGE_MAX_STEP_EV
-                absErrorEv >= LARGE_ERROR_EV -> LARGE_GAIN to LARGE_MAX_STEP_EV
-                absErrorEv >= MEDIUM_ERROR_EV -> MEDIUM_GAIN to MEDIUM_MAX_STEP_EV
-                else -> SMALL_GAIN to SMALL_MAX_STEP_EV
-            }
-            (gain * requestedDeltaEv).coerceIn(-maxStep, maxStep)
-        }
+        val magnitude = kotlin.math.abs(requestedDeltaEv)
+        val deadband = if (flickerConstraint.frequency == RawFlickerFrequency.NONE)
+            NORMAL_DEADBAND_EV else FLICKER_DEADBAND_EV
+        val limit = maxStep(magnitude)
+        val correctionEv = (gain(magnitude) * requestedDeltaEv *
+            smooth((magnitude - deadband) / deadband)).coerceIn(-limit, limit)
 
         val nextProduct = previous.exposureProduct * 2.0.pow(correctionEv.toDouble())
         return reallocate(
@@ -200,7 +168,7 @@ object DefaultRawShutterManualFallbackPolicy {
                 correctionEv == 0f && desiredTarget.productBoundApplied -> "product_bounded_to_sensor_authority"
                 correctionEv == 0f -> "ideal_final_target_hold"
                 desiredTarget.highlightProtectionEv > 0f -> "ideal_final_target_highlight_attack"
-                absErrorEv >= LARGE_ERROR_EV -> "ideal_final_target_fast_attack_iso_first"
+                kotlin.math.abs(controllerErrorEv) >= LARGE_ERROR_EV -> "ideal_final_target_fast_attack_iso_first"
                 else -> "ideal_final_target_damped_settle_iso_first"
             },
             previous.exposureTimeNs
@@ -266,7 +234,7 @@ object DefaultRawShutterManualFallbackPolicy {
             0f
         }
         return DefaultRawManualFallbackPlan(
-            exposureProduct = allocation.boundedExposureProduct,
+            exposureProduct = allocation.realizedExposureProduct,
             exposureTimeNs = allocation.exposureTimeNs,
             sensitivityIso = allocation.sensitivityIso,
             frameDurationNs = allocation.frameDurationNs,
