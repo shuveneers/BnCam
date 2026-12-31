@@ -43,10 +43,10 @@ layout(push_constant) uniform Params {
     vec4 cfaEvidence1;
 } pc;
 
-shared vec4 lumaStats0[256];
-shared vec4 lumaStats1[256]; // xy=max chroma error, zw=mean adaptive pressures; total shared=32 KiB
-shared vec4 chromaStats0[256];
-shared vec4 chromaStats1[256];
+// Mode 3 first caches the immutable 20x20 halo, then reuses exactly the
+// same shared storage as two pairs of 256-lane telemetry arrays.
+shared vec4 tileNoise[512];
+shared vec4 tileOpponent[512];
 shared vec4 chromaStats2[256];
 shared float sumRawR[256]; shared float sumRawG[256]; shared float sumRawB[256];
 shared float sumWbR[256];  shared float sumWbG[256];  shared float sumWbB[256];
@@ -55,15 +55,11 @@ shared float sumCloudAbsRG[256]; shared float sumCloudAbsBG[256]; shared float s
 
 int safeCoord(int v, int n) { return clamp(v, 0, n - 1); }
 
-int reflectIndexHalfSample(int value, int length) {
+// One tap past an edge for bilinear. Reflect around a sample so the
+// Bayer phase survives, even on odd frame dimensions.
+int reflectCfaNeighbour(int value, int length) {
     if (length <= 1) return 0;
-    int v = value;
-    // The kernels only reach two pixels outside the frame, but keeping this generic mirrors
-    // OpenCV BORDER_REFLECT (half-sample symmetric) used by the CPU bilinear oracle.
-    for (int i = 0; i < 8 && (v < 0 || v >= length); ++i) {
-        v = v < 0 ? -v - 1 : 2 * length - v - 1;
-    }
-    return clamp(v, 0, length - 1);
+    return value < 0 ? 1 : value >= length ? length-2 : value;
 }
 
 uint cfaColorAt(uint pattern, int x, int y) {
@@ -83,8 +79,8 @@ float sampleClamped(int x, int y) {
 }
 
 float sampleBilinearChannelReflect(int x, int y, uint channel) {
-    int sx = reflectIndexHalfSample(x, int(pc.frameWidth));
-    int sy = reflectIndexHalfSample(y, int(pc.frameHeight));
+    int sx = reflectCfaNeighbour(x, int(pc.frameWidth));
+    int sy = reflectCfaNeighbour(y, int(pc.frameHeight));
     if (cfaColorAt(pc.cfaPattern, sx, sy) != channel) return 0.0;
     return inputMosaic[uint(sy) * pc.frameWidth + uint(sx)];
 }
@@ -199,14 +195,14 @@ vec3 malvarAt(int x, int y, CfaPatch p) {
     return vec3(finiteLinear(r), finiteLinear(g), finiteLinear(b));
 }
 
-CfaPatch cfaPatchAt(int x, int y, bool mirror) {
+CfaPatch cfaPatchAt(int x, int y) {
     int w = int(pc.frameWidth), h = int(pc.frameHeight);
-    // MHC uses the reference clamped border. Only support needs reflect-101.
-    int l = mirror ? abs(x-1) : x-1, u = mirror ? abs(y-1) : y-1;
-    int ll = mirror ? abs(x-2) : x-2, uu = mirror ? abs(y-2) : y-2;
-    int r = mirror && x+1 >= w ? w-2 : x+1, d = mirror && y+1 >= h ? h-2 : y+1;
-    int rr = mirror && x+2 >= w ? abs(2*w-4-x) : x+2;
-    int dd = mirror && y+2 >= h ? abs(2*h-4-y) : y+2;
+    // MHC and its CFA support share phase-preserving REFLECT_101.
+    int l = abs(x-1), u = abs(y-1);
+    int ll = abs(x-2), uu = abs(y-2);
+    int r = x+1 >= w ? w-2 : x+1, d = y+1 >= h ? h-2 : y+1;
+    int rr = x+2 >= w ? abs(2*w-4-x) : x+2;
+    int dd = y+2 >= h ? abs(2*h-4-y) : y+2;
     return CfaPatch(sampleClamped(x,y),sampleClamped(l,y),sampleClamped(r,y),
             sampleClamped(x,u),sampleClamped(x,d),sampleClamped(ll,y),sampleClamped(rr,y),
             sampleClamped(x,uu),sampleClamped(x,dd),sampleClamped(l,u),sampleClamped(r,u),
@@ -230,8 +226,6 @@ void recordCfaWeights(int x, int y, vec3 weights) {
 
 vec3 protectedRgb(int x, int y, CfaPatch p, vec3 m, vec3 a, float pm, float pa) {
     if (pc.padding0 < 0.5 || pc.frameWidth < 2u || pc.frameHeight < 2u) return pm*m + pa*a;
-    if (x < 2 || y < 2 || x+2 >= int(pc.frameWidth) || y+2 >= int(pc.frameHeight))
-        p = cfaPatchAt(x,y,true);
     uint center = cfaColorAt(pc.cfaPattern,x,y);
     uint k = center == 1u ? cfaColorAt(pc.cfaPattern,x^1,y) : 1u;
     uint j = 3u-center-k;
@@ -859,7 +853,7 @@ void main() {
         } else {
             // One copy of the protection kernel after route selection.
             vec3 m = vec3(0.0), a = vec3(0.0);
-            CfaPatch patchData = cfaPatchAt(x,y,false);
+            CfaPatch patchData = cfaPatchAt(x,y);
             if (pc.mode != 6u) m = malvarAt(x,y,patchData);
             if (pc.mode >= 6u) a = amazeReconstructAt(x,y);
             vec2 prior = pc.mode == 6u ? vec2(0,1) : vec2(1,0);
@@ -878,13 +872,30 @@ void main() {
     vec3 wb = vec3(0.0);
     vec3 ccm = vec3(0.0);
     vec2 cloudAppliedOpponent = vec2(0.0);
-    lumaStats0[localIndex]=vec4(0);lumaStats1[localIndex]=vec4(0);
-    chromaStats0[localIndex]=vec4(0);
-    chromaStats1[localIndex]=vec4(0);
+    // Every invocation participates in both barriers, including padding
+    // lanes of the last group. Never read a neighbouring workgroup's tile.
+    bool useTile=pc.cfaEvidence1.w>0.0;
+    if(useTile){
+        ivec2 origin=ivec2(gl_WorkGroupID.xy)*16-2;
+        mat3 analysis=physicalChromaTransform();
+        for(uint k=localIndex;k<400u;k+=256u){
+            ivec2 pos=origin+ivec2(k%20u,k/20u);
+            tileOpponent[k]=vec4(opponentAtRgb(analysis*physicalChromaRead(pos)),0.0);
+            tileNoise[k]=chromaNoise(pos);
+        }
+        barrier();
+    }
+    vec2 chromaAuthority,retainedChroma,innovation,structureEvidence;
+    vec3 rawInput=inside?physicalChromaRead(ivec2(gid)):vec3(0);
+    vec3 rawForWb = physicalChromaDenoise(ivec2(gid),rawInput,chromaAuthority,
+            retainedChroma,innovation,structureEvidence);
+    if(useTile)barrier();
+    tileNoise[localIndex]=vec4(0);tileNoise[256u+localIndex]=vec4(0);
+    tileOpponent[localIndex]=vec4(0);
+    tileOpponent[256u+localIndex]=vec4(0);
     chromaStats2[localIndex]=vec4(0);
     if (inside) {
         uint index = (gid.y * pc.frameWidth + gid.x) * 3u;
-        vec3 rawInput = vec3(outputRgb[index + 0u], outputRgb[index + 1u], outputRgb[index + 2u]);
         if(!physicalChromaFinite(rawInput))atomicAdd(colorTelemetry[18],1u);
         raw = rawInput; // Immutable pre-WB sensor-domain/demosaic RGB for classification and stats.
         uint sensorClipMask = phase9SensorClipMask(rawInput);
@@ -925,16 +936,12 @@ void main() {
             atomicMax(colorTelemetry[17], floatBitsToUint(1.0-colorConfidence));
         }
 
-        // One baseline chroma pass after the final demosaic, fused with colour dispatch.
-        vec2 chromaAuthority;
-        vec2 retainedChroma;
-        vec3 rawForWb = physicalChromaDenoise(ivec2(gid),rawInput,chromaAuthority,retainedChroma);
         vec3 ci=opponentAtRgb(rawInput), co=opponentAtRgb(rawForWb);
         mat3 chromaAnalysisTransform=physicalChromaTransform();
         float ye=abs(opponentAtRgb(chromaAnalysisTransform*rawInput).x-
                      opponentAtRgb(chromaAnalysisTransform*rawForWb).x);
-        chromaStats0[localIndex]=vec4(chromaAuthority,any(notEqual(rawForWb,rawInput))?1.0:0.0,ye);
-        chromaStats1[localIndex]=vec4(ye,ye*ye,ci.yz);
+        tileOpponent[localIndex]=vec4(chromaAuthority,any(notEqual(rawForWb,rawInput))?1.0:0.0,ye);
+        tileOpponent[256u+localIndex]=vec4(ye,ye*ye,ci.yz);
         chromaStats2[localIndex]=vec4(dot(ci.yz,ci.yz),co.yz,dot(co.yz,co.yz));
         vec3 lumaTelemetry; vec4 detail;
         vec3 postChroma=rawForWb;
@@ -942,40 +949,58 @@ void main() {
         vec3 fineResult=rawForWb;
         vec3 lift=vec3(0);
         vec4 localModel=chromaNoise(ivec2(gid));
+        vec2 fineDelta=opponentAtRgb(chromaAnalysisTransform*(postChroma-rawInput)).yz;
         if((pc.residualStride&16u)!=0u){
             vec3 evidence=vec3(ci.x,opponentAtRgb(chromaAnalysisTransform*rawInput).yz);
             float protect;
-            lift=liftBand(int(gid.x),int(gid.y),evidence,vec4(cameraVariance(ivec2(gid)),localModel.yzw),protect);
+            lift=liftBand(int(gid.x),int(gid.y),evidence,vec4(cameraVariance(ivec2(gid)),localModel.yzw),protect,
+                vec3(0,fineDelta),vec3(0,retainedChroma));
             rawForWb=mix(rawForWb,postChroma,protect);
             fineResult=rawForWb;
             lumaTelemetry.xy*=1.0-protect;
             detail.zw*=1.0-protect;
             if(!physicalChromaFinite(lift))lift=vec3(0);
-            float green=-.2126*lift.y-.0722*lift.z;
-            rawForWb+=vec3(lift.x)+inverse(chromaAnalysisTransform)*vec3(green+lift.y,green,green+lift.z);
+        }
+        // A camera-space grey shift acquires colour under nonuniform gains.
+        // Keep the exact projected Y response of the luma filters and suppress
+        // only their opponent components, before the single real WB and CCM.
+        if(pc.padding3>0.5 && pc.cfaEvidence1.w>0.0){
+            vec3 change=(rawForWb-postChroma)+vec3(lift.x);
+            float dy=opponentAtRgb(chromaAnalysisTransform*change).x;
+            float green=dy-.2126*lift.y-.0722*lift.z;
+            vec3 corrected=postChroma+inverse(chromaAnalysisTransform)*vec3(green+lift.y,green,green+lift.z);
+            if(physicalChromaFinite(corrected))rawForWb=corrected;
+        }else{
+            float green=lift.x-.2126*lift.y-.0722*lift.z;
+            rawForWb+=vec3(green+lift.y,green,green+lift.z);
+        }
+        if(mappedNoise() && pc.cfaEvidence1.w>0.0){
+            float edge=1.0-transfer(vec3(0),vec3(0,innovation),localModel,1);
+            chromaRecord(int(gid.x),int(gid.y),1,0,localModel,innovation,fineDelta,
+                         retainedChroma,structureEvidence.x,edge,structureEvidence.y,fineDelta+lift.yz);
         }
         if(detailSample()){
             uint base=detailBase();
             for(uint k=0u;k<4u;k++)colorStats[base+32u+k]=detail[k];
             colorStats[base+36u]=lumaTelemetry.x+lumaTelemetry.y;
             colorStats[base+37u]=lumaTelemetry.z;
-            vec2 change=abs(opponentAtRgb(chromaAnalysisTransform*(postChroma-rawInput)).yz);
+            vec2 change=abs(fineDelta);
             colorStats[base+38u]=change.x;
             colorStats[base+39u]=change.y;
             colorStats[base+40u]=abs(lift.y);colorStats[base+41u]=abs(lift.z);
             colorStats[base+42u]=length(lift.yz)>1e-7?1.0:0.0;
-            colorStats[base+43u]=(length(ci.yz+lift.yz)+1e-5)/(length(ci.yz)+1e-5);
+            colorStats[base+43u]=0.0;
             colorStats[base+44u]=lumaTelemetry.x+lumaTelemetry.y;
             colorStats[base+45u]=retainedChroma.x;
             colorStats[base+46u]=retainedChroma.y;
             if((pc.residualStride&16u)==0u || any(greaterThan((gl_WorkGroupID.xy+1u)*16u,uvec2(pc.frameWidth,pc.frameHeight))))
                 for(uint k=47u;k<56u;k++)colorStats[base+k]=0.0;
         }
-        lumaStats0[localIndex]=vec4(lumaTelemetry,any(notEqual(fineResult,postChroma))||abs(lift.x)>0.0?1.0:0.0);
-        lumaStats1[localIndex].xy=abs(opponentAtRgb(fineResult).yz-co.yz);
-        lumaStats1[localIndex].z=pc.cfaEvidence1.y>0.0 ?
+        tileNoise[localIndex]=vec4(lumaTelemetry,any(notEqual(fineResult,postChroma))||abs(lift.x)>0.0?1.0:0.0);
+        tileNoise[256u+localIndex].xy=abs(opponentAtRgb(chromaAnalysisTransform*(rawForWb-postChroma)).yz-lift.yz);
+        tileNoise[256u+localIndex].z=pc.cfaEvidence1.y>0.0 ?
             physicalNoisePressure(cameraVariance(ivec2(gid)),ci.x) : 0.0;
-        lumaStats1[localIndex].w=pc.cfaEvidence1.w>0.0 ?
+        tileNoise[256u+localIndex].w=pc.cfaEvidence1.w>0.0 ?
             physicalNoisePressure(0.5*(localModel.y+localModel.z),ci.x) : 0.0;
         // Keep noise estimators and their diagnostics on their original domains.
         // Recovery adds only the censored-channel delta from immutable demosaic RGB.
@@ -1052,12 +1077,12 @@ void main() {
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (localIndex < stride) {
             uint other = localIndex + stride;
-            lumaStats0[localIndex]+=lumaStats0[other];
-            lumaStats1[localIndex].xy=max(lumaStats1[localIndex].xy,lumaStats1[other].xy);
-            lumaStats1[localIndex].zw+=lumaStats1[other].zw;
-            chromaStats0[localIndex].xyz+=chromaStats0[other].xyz;
-            chromaStats0[localIndex].w=max(chromaStats0[localIndex].w,chromaStats0[other].w);
-            chromaStats1[localIndex]+=chromaStats1[other];
+            tileNoise[localIndex]+=tileNoise[other];
+            tileNoise[256u+localIndex].xy=max(tileNoise[256u+localIndex].xy,tileNoise[256u+other].xy);
+            tileNoise[256u+localIndex].zw+=tileNoise[256u+other].zw;
+            tileOpponent[localIndex].xyz+=tileOpponent[other].xyz;
+            tileOpponent[localIndex].w=max(tileOpponent[localIndex].w,tileOpponent[other].w);
+            tileOpponent[256u+localIndex]+=tileOpponent[256u+other];
             chromaStats2[localIndex]+=chromaStats2[other];
             sumRawR[localIndex] += sumRawR[other];
             sumRawG[localIndex] += sumRawG[other];
@@ -1078,9 +1103,9 @@ void main() {
         uint groupsX = (pc.frameWidth + 15u) / 16u;
         uint groupIndex = gl_WorkGroupID.y * groupsX + gl_WorkGroupID.x;
         uint base = groupIndex * 56u;
-        for(uint k=0u;k<4u;++k)colorStats[base+24u+k]=lumaStats0[0][k];
-        colorStats[base+28u]=lumaStats1[0].x;colorStats[base+29u]=lumaStats1[0].y;
-        colorStats[base+30u]=lumaStats1[0].z;colorStats[base+31u]=lumaStats1[0].w;
+        for(uint k=0u;k<4u;++k)colorStats[base+24u+k]=tileNoise[0][k];
+        colorStats[base+28u]=tileNoise[256u].x;colorStats[base+29u]=tileNoise[256u].y;
+        colorStats[base+30u]=tileNoise[256u].z;colorStats[base+31u]=tileNoise[256u].w;
         colorStats[base + 0u] = sumRawR[0];
         colorStats[base + 1u] = sumRawG[0];
         colorStats[base + 2u] = sumRawB[0];
@@ -1094,8 +1119,8 @@ void main() {
         colorStats[base + 10u] = sumCloudAbsBG[0];
         colorStats[base + 11u] = sumCloudAffected[0];
         for(uint k=0u;k<4u;++k) {
-            colorStats[base+12u+k]=chromaStats0[0][k];
-            colorStats[base+16u+k]=chromaStats1[0][k];
+            colorStats[base+12u+k]=tileOpponent[0][k];
+            colorStats[base+16u+k]=tileOpponent[256u][k];
             colorStats[base+20u+k]=chromaStats2[0][k];
         }
     }

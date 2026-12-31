@@ -44,6 +44,10 @@ object LibpatcherProfileResolver {
     val byKey = portable.associateBy { it.key }
     fun allProfileSettingSpecs(): List<ProfileSettingSpec> = portable
 
+    fun photographic(profileId: String, settings: com.bncam.data.settings.ProfileSettingsSnapshot) =
+        if (DefaultIspProfile.isDisabledProfileId(profileId)) PhotographicProfile.Neutral
+        else PhotographicProfile.from(settings.floatValues)
+
     fun resolve(
         settings: com.bncam.data.settings.ProfileSettingsSnapshot,
         profileId: String,
@@ -71,7 +75,7 @@ object LibpatcherProfileResolver {
                 spectraDetailProtection = value(ProfileIspKeys.SPECTRA_DETAIL),
                 spectraLowFrequency = value(ProfileIspKeys.SPECTRA_LOW_FREQUENCY)
             ),
-            photographic = if (disabled) PhotographicProfile.Neutral else PhotographicProfile.from(settings.floatValues),
+            photographic = photographic(profileId, settings),
             colorTuning = live.applyColor(ProfileColorTuning(saturation = value(ProfileIspKeys.PRESENCE_SATURATION))),
             liveViewfinderTuning = live,
             detailTuning = ProfileDetailTuning(

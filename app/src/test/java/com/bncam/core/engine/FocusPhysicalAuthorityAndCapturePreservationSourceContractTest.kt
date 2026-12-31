@@ -15,7 +15,7 @@ class FocusPhysicalAuthorityAndCapturePreservationSourceContractTest {
         assertTrue(manager.contains("activePhysicalAfRequestBounds = Rect(mapped.requestBounds)"))
         assertTrue(manager.replace(Regex("\\s+"), " ").contains("request.setPhysicalCameraKey( CaptureRequest.CONTROL_AF_REGIONS"))
         assertTrue(manager.contains("physicalMetadata = if ("))
-        assertTrue(manager.contains("val resultForGeometry: CaptureResult = physicalMetadata ?: metadata"))
+        assertTrue(manager.contains("resultForGeometry = physicalMetadata"))
     }
 
     @Test

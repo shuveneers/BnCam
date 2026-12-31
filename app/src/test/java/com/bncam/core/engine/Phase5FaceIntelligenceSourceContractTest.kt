@@ -29,7 +29,7 @@ class Phase5FaceIntelligenceSourceContractTest {
         assertTrue(callback.contains("lastFaceMeteringRect = nextFaceRect"))
         assertTrue(callback.contains("builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)"))
         assertTrue(callback.contains("CONTROL_AF_MODE_CONTINUOUS_PICTURE"))
-        assertTrue(callback.contains("apparent-proximity proxy"))
+        assertTrue(callback.contains("selectStickyPriorityFace(validFaces)"))
     }
 
     @Test

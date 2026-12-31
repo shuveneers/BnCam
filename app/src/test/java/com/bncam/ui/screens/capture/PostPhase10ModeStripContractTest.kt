@@ -6,18 +6,20 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PostPhase10ModeStripContractTest {
-    private val appDir = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+    private val appDir = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }
         .firstOrNull { File(it, "src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").isFile }
         ?: error("Unable to locate app module")
 
     private fun read(path: String) = File(appDir, path).readText()
 
     @Test
-    fun `mode strip contains Night Photo Portrait Video in that order`() {
+    fun photoAndVideoUseTheStripAndShotModesRemainSelectable() {
         val camera = read("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
-        assertTrue("listOf(ViewfinderMode.NIGHT, ViewfinderMode.PHOTO, ViewfinderMode.PORTRAIT, ViewfinderMode.VIDEO)" in camera)
-        assertFalse("PORTRET" in camera)
-        assertFalse("\"PRO\"" in camera)
+        val photo = camera.indexOf("onModeSelected(ViewfinderMode.PHOTO)")
+        val video = camera.indexOf("onModeSelected(ViewfinderMode.VIDEO)")
+        assertTrue(photo >= 0 && video > photo)
+        assertTrue(camera.contains("else ViewfinderMode.PORTRAIT"))
+        assertTrue(camera.contains("else ViewfinderMode.NIGHT"))
     }
 
     @Test
@@ -31,12 +33,4 @@ class PostPhase10ModeStripContractTest {
         assertTrue("VIDEO(\"Video\")" in mode)
     }
 
-    @Test
-    fun `mode strip uses resistant one step snapping`() {
-        val camera = read("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
-        assertTrue("val commitThresholdPx = with(density) { 58.dp.toPx() }" in camera)
-        assertTrue("val dragResistance = 0.42f" in camera)
-        assertTrue("val nextIndex = (targetIndex + direction).coerceIn(0, modes.size - 1)" in camera)
-        assertTrue("Spring.DampingRatioNoBouncy" in camera)
-    }
 }

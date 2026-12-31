@@ -1948,8 +1948,15 @@ class ShotLogger(
         kv("Frames rejected", payload.framesRejected)
         kv("Selected anchor", if (payload.selectedAnchorIndex >= 0) "Frame ${payload.selectedAnchorIndex + 1}" else "not recorded")
         kv("Analysis source", payload.analysisSource)
-        kv("Score type", scoreTypeLabel(payload.analysisSource, payload.bufferFormat))
-        line("  Delta: negative = before shutter, positive = after shutter. Scores: 0.0000 to 1.0000, higher is better.")
+        val rawMargin = eventValue("RAW selection", "rawScoreBasis") == "margin_vs_nearest"
+        if (rawMargin) {
+            kv("Score type", "Signed margin vs nearest eligible frame")
+            line("  Zero is the reference. Positive margins exceed the time and uncertainty costs.")
+            kv("Delta reference", eventValue("RAW selection", "rawAgeReference"))
+        } else {
+            kv("Score type", scoreTypeLabel(payload.analysisSource, payload.bufferFormat))
+        }
+        line("  Negative delta means before shutter. Positive delta means after shutter.")
 
         numberedSection(2, "Pruning Summary")
         kv("Initial available", payload.framesEligible)
@@ -1966,7 +1973,8 @@ class ShotLogger(
             entriesToWrite.forEach { entry ->
                 line("  Frame ${entry.index + 1}: ${if (entry.accepted) "ACCEPTED" else "REJECTED"}${if (entry.selectedAnchor) " / ANCHOR" else ""}")
                 kv("Delta to shutter", String.format(Locale.US, "%+.3f ms", entry.deltaToShutterMs))
-                kv("Overall score", formatScore(entry.overallScore))
+                if (rawMargin) kv("Quality margin", String.format(Locale.US, "%+.6f", entry.overallScore))
+                else kv("Overall score", formatScore(entry.overallScore))
                 kv("Sharpness", formatScore(entry.sharpnessScore))
                 kv("Motion", formatScore(entry.motionScore))
                 kv("EV", formatScore(entry.evScore))
@@ -2090,6 +2098,18 @@ class ShotLogger(
                 }
                 appendLine()
             }
+        }
+        if (eventValue("RAW selection", "rawSelectionMode") == "bounded_pre_shutter") {
+            numberedSection(4, "RAW comparison before lease release")
+            for (key in listOf("rawCandidatePoolSize", "rawEligibleCandidateCount",
+                    "rawQualityEvaluatedCandidateCount", "rawQualityEvidenceAvailableCount",
+                    "rawSelectedQualityRank", "rawAnchorState", "rawAnchorTransitionReason",
+                    "rawAnchorSelectionReason", "rawMinimumRequiredAdvantage",
+                    "rawBestAlternativeQualityAdvantage", "rawQualityMeasurementConfidence")) {
+                kv(key, eventValue("RAW selection", key))
+            }
+            if (includeFullDetail) eventValue("RAW selection", "candidates")?.lineSequence()
+                ?.filter { it.isNotBlank() }?.forEach { kv("Candidate", it) }
         }
     }
 

@@ -1,4 +1,5 @@
 #include "RawCameraDngForwardTransform.h"
+#include "RawColorTrace.h"
 #include "RawCameraHueSatMapColorDomain.h"
 
 #include <algorithm>
@@ -116,7 +117,7 @@ RawCameraDngForwardTransformResult resolveRawCameraDngForwardTransform(
     const Mat3 analog = diag(p->analogBalance);
     Mat3 analogCc = mul(analog, cc);
     Mat3 individualToReference{};
-    if (!invert(analogCc, individualToReference)) {
+    if (!invert(analogCc, individualToReference) || colorCondition(analogCc)>1000.f || colorCondition(fm)>1000.f) {
         out.status = "ANALOG_CALIBRATION_INVERSION_FAILED";
         return out;
     }
@@ -147,7 +148,11 @@ RawCameraDngForwardTransformResult resolveRawCameraDngForwardTransform(
                                         1.0f/request.currentWbRgb[1],
                                         1.0f/request.currentWbRgb[2]});
     const Mat3 postWbToXyz = mul(out.cameraToXyzD50, inverseExistingWb);
-    out.postWbToLinearSrgb = mul(xyzD50ToLinearSrgbMatrix(), postWbToXyz);
+    out.interpolatedCC = cc;
+    out.interpolatedF = fm;
+    out.inverseNeutral = {invWhite[0],invWhite[4],invWhite[8]};
+    out.pcsToRgb = xyzD50ToLinearSrgbMatrix();
+    out.postWbToLinearSrgb = mul(out.pcsToRgb, postWbToXyz);
     if (!finiteMatrix(out.postWbToLinearSrgb)) {
         out.status = "POST_WB_LINEAR_SRGB_MATRIX_NONFINITE";
         return out;

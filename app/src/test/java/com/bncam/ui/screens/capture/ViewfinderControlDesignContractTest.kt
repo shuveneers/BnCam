@@ -9,16 +9,12 @@ class ViewfinderControlDesignContractTest {
     private val camera = File("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").readText()
 
     @Test
-    fun `legacy focus and exposure overlay sliders are removed`() {
-        val focusOverlay = camera.substringAfter("fun FocusOverlay(")
-            .substringBefore("fun ExposureOverlay(")
-        val exposureOverlay = camera.substringAfter("fun ExposureOverlay(")
-            .substringBefore("fun ExpandableVerticalSlider(")
-
-        assertFalse(focusOverlay.contains("showSlider"))
-        assertFalse(focusOverlay.contains("focusDistance"))
-        assertFalse(exposureOverlay.contains("showSlider"))
-        assertFalse(exposureOverlay.contains("exposureValue"))
+    fun legacySlidersRemainHiddenWhenUsingAssignedControls() {
+        for (overlay in listOf("FocusOverlay(", "ExposureOverlay(")) {
+            val call = camera.substringAfter(overlay).substringBefore(")")
+            assertTrue(call.contains("showSlider = false"))
+        }
+        assertTrue(camera.contains("AssignedViewfinderSlider("))
     }
 
     @Test

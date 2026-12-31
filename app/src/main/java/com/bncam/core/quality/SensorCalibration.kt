@@ -105,7 +105,9 @@ data class BaseSensorCalibration(
     val baseColorMatrixNeutralNormalizationApplied: Boolean = false,
     // Phase 8 diagnostic only: reproduces the retired row-normalized matrix for objective
     // A/B telemetry. It is never selected for production rendering.
-    val baseColorMatrixLegacyNeutralNormalized: FloatArray? = null
+    val baseColorMatrixLegacyNeutralNormalized: FloatArray? = null,
+    val originalFrameCcm: FloatArray? = null,
+    val staticPostWbMatrix: FloatArray? = null
 )
 
 data class LensOverrideLayer(
@@ -181,6 +183,8 @@ data class FinalSensorCalibration(
     val awbRequestedManualGrGbRatio: Float = 1f,
     val awbRequestedFingerprint: String = "UNAVAILABLE",
     val awbExplicitDevelopedAuthority: Boolean = false,
+    val rawColorDecision: RawColorHistory.Decision? = null,
+    val previewColor: RawColorHistory.Preview? = null,
 
     val effectiveColorMatrix: FloatArray?,
     val effectiveColorMatrixSource: String,
@@ -215,6 +219,7 @@ data class FinalSensorCalibration(
         pairs.add("Lens ID" to base.lensId)
         pairs.add("Physical Camera ID" to (base.physicalCameraId ?: "not reported"))
         val calibrationBinding = base.calibrationProfileBinding
+        pairs.add("Camera Device ID" to (calibrationBinding?.provenance?.cameraDeviceId ?: "UNAVAILABLE"))
         pairs.add("Calibration Authority ID" to (calibrationBinding?.provenance?.sensorAuthorityId ?: "UNAVAILABLE"))
         pairs.add("Calibration Profile ID" to base.calibrationProfileId)
         pairs.add("Calibration Profile Authority Match" to (calibrationBinding?.provenance?.authorityMatches?.toString() ?: "false"))
@@ -251,11 +256,11 @@ data class FinalSensorCalibration(
         pairs.add("Color Matrix Reject Reason" to effectiveColorMatrixRejectReason)
         pairs.add("Color Matrix Values" to (effectiveColorMatrix?.formatArray5() ?: "missing"))
         pairs.add("Color Matrix Original Metadata Values" to
-                (base.baseColorMatrixPreNormalization?.formatArray5() ?: "missing"))
+                (base.originalFrameCcm?.formatArray5() ?: "missing"))
         pairs.add("Color Matrix Neutral Row Normalization Applied" to
                 base.baseColorMatrixNeutralNormalizationApplied.toString())
         pairs.add("Color Matrix Original Row Sums" to
-                (base.baseColorMatrixPreNormalization?.matrixRowSums()?.formatArray5() ?: "missing"))
+                (base.originalFrameCcm?.takeIf { it.size == 9 }?.matrixRowSums()?.formatArray5() ?: "missing"))
         pairs.add("Color Matrix Effective Row Sums" to
                 (effectiveColorMatrix?.matrixRowSums()?.formatArray5() ?: "missing"))
         pairs.add("Color Matrix Legacy Row-Normalized Counterfactual" to
@@ -290,6 +295,33 @@ data class FinalSensorCalibration(
         pairs.add("AWB Requested Green Split Mode" to awbRequestedGreenSplitMode)
         pairs.add("AWB Requested Manual GR/GB" to awbRequestedManualGrGbRatio.format6())
         pairs.add("AWB Requested Fingerprint" to awbRequestedFingerprint)
+        rawColorDecision?.let { decision ->
+            pairs.add("AWB owner" to decision.owner)
+            pairs.add("AWB selection reason" to when (decision.owner) {
+                "CAMERA2_EXACT" -> "valid paired frame"
+                "CAMERA2_RECENT" -> "incomplete pair, compatible exposure"
+                "CAMERA2_GAINS" -> "missing CCM, no compatible pair"
+                "LIVE_MANUAL", "EXPLICIT_CALIBRATION" -> "user override"
+                else -> "missing gains and no compatible pair"
+            })
+            pairs.add("AWB selected / color ns" to "${base.sensorTimestampNs} / ${decision.timestamp}")
+            pairs.add("AWB age ns" to (if (decision.timestamp > 0) ((base.sensorTimestampNs ?: 0L) - decision.timestamp).toString() else "unavailable"))
+            pairs.add("AWB exact gains / CCM" to "${decision.exactGains} / ${decision.exactMatrix}")
+            pairs.add("AWB original Camera2" to if (decision.exactGains) base.baseWbGains.contentToString() else "missing or invalid")
+            pairs.add("AWB selected Camera2 RGGB" to (decision.gains?.contentToString() ?: "unavailable"))
+            pairs.add("Selected Camera2 CCM" to (decision.matrix?.contentToString() ?: "unavailable"))
+            pairs.add("AWB Kotlin RGGB" to effectiveWbGains.contentToString())
+            pairs.add("AWB CCM provenance" to effectiveColorMatrixSource)
+            val previous = previewColor
+            pairs.add("AWB previous rendered preview" to (previous?.let {
+                "${it.previous}->${it.owner} ts=${it.frame.timestamp} color=${it.colorTimestamp} RGGB=${it.gains.contentToString()}"
+            } ?: "unavailable"))
+            pairs.add("AWB transition reason" to if (previous?.owner == decision.owner) "unchanged" else decision.owner)
+            if (previous != null) {
+                pairs.add("Preview White Point" to "${previous.whitePoint} profile=${previous.profile} generation=${previous.frame.generation}/${previous.revision} sRGB_photo_v1 probe0.46=${previous.midProbe}")
+                pairs.add("Preview to Kotlin RGGB delta" to FloatArray(4) { effectiveWbGains[it] - previous.gains[it] }.contentToString())
+            }
+        }
         pairs.add("AWB Explicit Developed Authority" to awbExplicitDevelopedAuthority.toString())
         pairs.add("AWB Profile-owned State" to "none")
         pairs.add("DNG Developed AWB Override" to "false")
@@ -383,7 +415,7 @@ object SensorCalibrationResolver {
         lensSettings: ResolvedLensHardwareSettings?,
         liveWhiteBalanceKelvin: Int? = null,
         profileNoiseTuning: ProfileNoiseTuning? = null,
-        stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null,
+        stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null,
         profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings? = null
     ): FinalSensorCalibration {
         val resolvedPhysicalCameraId = physicalCameraId
@@ -400,6 +432,7 @@ object SensorCalibrationResolver {
             liveWhiteBalanceKelvin,
             profileNoiseTuning,
             stableAutoWhiteBalance,
+            sensorMetadata,
             profileAwb,
             characteristics
         )
@@ -655,7 +688,9 @@ object SensorCalibrationResolver {
             warnings = warnings.distinct(),
             baseColorMatrixPreNormalization = colorMatrix.preNormalizationValues?.copyOf(),
             baseColorMatrixNeutralNormalizationApplied = colorMatrix.neutralNormalizationApplied,
-            baseColorMatrixLegacyNeutralNormalized = colorMatrix.legacyNeutralNormalizedValues?.copyOf()
+            baseColorMatrixLegacyNeutralNormalized = colorMatrix.legacyNeutralNormalizedValues?.copyOf(),
+            originalFrameCcm = sensorMetadata.colorCorrectionTransformField.value?.toFloatArray(),
+            staticPostWbMatrix = colorMatrix.staticMatrix
         )
     }
 
@@ -664,7 +699,8 @@ object SensorCalibrationResolver {
         override: LensOverrideLayer,
         liveWhiteBalanceKelvin: Int?,
         profileNoiseTuning: ProfileNoiseTuning? = null,
-        stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null,
+        stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null,
+        sensorMetadata: SensorMetadata,
         profileAwb: com.bncam.data.settings.LensAwbCalibrationSettings?,
         characteristics: CameraCharacteristics
     ): FinalSensorCalibration {
@@ -757,34 +793,34 @@ object SensorCalibrationResolver {
         }
 
         val systemAwbRequested = liveManualWhiteBalance == null
-        val exactFrameCamera2Wb = base.baseWbAppliedByDefault &&
-            base.baseWbSource.contains("CaptureResult.COLOR_CORRECTION_GAINS", ignoreCase = true)
-        val exactFrameCamera2Ccm = base.baseColorMatrixApplied &&
-            base.baseColorMatrixSource.contains("CaptureResult.COLOR_CORRECTION_TRANSFORM", ignoreCase = true)
-        val exactFrameCamera2ColorPair = systemAwbRequested && exactFrameCamera2Wb && exactFrameCamera2Ccm
-
-        // P0 AWB authority fix: Lens ID AWB calibration must constrain the exact-frame Camera2
-        // prior directly. Previously it only participated in the optional physical-scene observer,
-        // while this resolver normally selected base.baseWbGains first; that made extreme lens
-        // calibration values a complete no-op in captured JPEGs.
-        val lensAwbRuntime = if (systemAwbRequested && exactFrameCamera2Wb) {
+        val frame = RawColorHistory.Frame(
+            sensorMetadata.route.effectiveCameraId, stableAutoWhiteBalance?.generation ?: -1,
+            base.sensorTimestampNs ?: 0L, base.sensorSensitivityIso, base.sensorExposureTimeNs, sensorMetadata.flashFired
+        )
+        val selected = stableAutoWhiteBalance?.selectedTimestamp
+        val matchingTimestamp = selected == null || selected == frame.timestamp
+        if (!matchingTimestamp) warnings.add("Rejected color metadata timestamp ${frame.timestamp} for anchor $selected")
+        val camera = RawColorHistory.resolve(frame.copy(timestamp = selected ?: frame.timestamp),
+            base.baseWbGains.takeIf { matchingTimestamp && base.baseWbAppliedByDefault },
+            sensorMetadata.colorCorrectionTransformField.run { value?.takeIf { matchingTimestamp && isValid }?.toFloatArray() },
+            if (matchingTimestamp) stableAutoWhiteBalance?.pairs.orEmpty() else emptyList())
+        val exactFrameCamera2Wb = camera.exactGains
+        val cameraGains = camera.gains ?: floatArrayOf(1f, 1f, 1f, 1f)
+        val lensAwbRuntime = if (systemAwbRequested) {
             profileAwb?.let { com.bncam.data.settings.LensAwbCalibrationRuntimeResolution(it, true) }
                 ?: LensAwbCalibrationRuntimeRegistry.resolve(base.lensId)
-        } else {
-            null
-        }
+        } else null
         val resolvedLensAwbCalibration = lensAwbRuntime?.let { runtime ->
             runCatching { AwbCalibrationEngine.resolve(runtime.settings, characteristics) }.getOrNull()
         }
         val calibratedExactFrameAwb = if (
             systemAwbRequested &&
-            exactFrameCamera2Wb &&
             resolvedLensAwbCalibration?.valid == true &&
             lensAwbRuntime != null &&
             AwbCalibrationEngine.hasExplicitDevelopedAuthority(lensAwbRuntime.settings)
         ) {
             AwbCalibrationEngine.applyToCamera2Prior(
-                camera2Gains = base.baseWbGains,
+                camera2Gains = cameraGains,
                 calibration = resolvedLensAwbCalibration,
                 settings = lensAwbRuntime.settings,
                 cfaPattern = base.cfaPattern
@@ -806,114 +842,32 @@ object SensorCalibrationResolver {
             )
         }
         val requestedAwbSettings = lensAwbRuntime?.settings?.sanitized()
-        val explicitLensAwbAuthority = requestedAwbSettings?.let(
-            AwbCalibrationEngine::hasExplicitDevelopedAuthority
-        ) == true
         val requestedAwbPreset = requestedAwbSettings
             ?.takeIf { it.mode == com.bncam.data.settings.LensAwbCalibrationModes.BNCAM_PRESET }
             ?.let { com.bncam.data.settings.BnCamAwbPresetCatalog.byId(it.presetId) }
 
-        // Lens Auto uses the single temporal owner's recent physical scene solution only when it
-        // carries a coherent WB+CCM pair. Camera2 remains the exact-frame prior/fallback whenever
-        // physical evidence is unavailable, weak, stale or incomplete; no gain-only history is
-        // mixed with a current-frame matrix.
-        val stablePhysicalSystemAutoPair = stableAutoWhiteBalance?.takeIf { snapshot ->
-            val selectedTimestampNs = base.sensorTimestampNs ?: 0L
-            val ageNs = if (selectedTimestampNs > 0L && snapshot.sensorTimestampNs > 0L) {
-                abs(selectedTimestampNs - snapshot.sensorTimestampNs)
-            } else {
-                Long.MAX_VALUE
-            }
-            val matrix = snapshot.copyColorMatrix()
-            systemAwbRequested && snapshot.source == WhiteBalanceObservationSource.PHYSICAL_SCENE &&
-                snapshot.confidence >= 0.55f && snapshot.dataAuthority >= 0.10f &&
-                ageNs <= 1_000_000_000L && snapshot.gains.size >= 4 &&
-                snapshot.gains.take(4).all { gain -> gain.isFinite() && gain in 0.25f..6.0f } &&
-                matrix != null && matrix.size >= 9 &&
-                RawColorTransformEngine.validateSensorToLinearSrgbMatrix(matrix.copyOf(9)).valid
+        val wb = liveManualWhiteBalance?.bayerWbGains?.copyOf()
+            ?: calibratedExactFrameAwb?.gains?.copyOf() ?: cameraGains
+        val owner = when {
+            liveManualWhiteBalance != null -> "LIVE_MANUAL"
+            calibratedExactFrameAwb != null -> "EXPLICIT_CALIBRATION"
+            else -> camera.owner
         }
-        val stableSystemAutoWbFallback = stableAutoWhiteBalance?.takeIf { snapshot ->
-            systemAwbRequested && stablePhysicalSystemAutoPair == null &&
-                !exactFrameCamera2Wb && !exactFrameCamera2Ccm &&
-                snapshot.confidence >= 0.55f && snapshot.gains.size >= 4 &&
-                snapshot.gains.take(4).all { gain -> gain.isFinite() && gain in 0.25f..6.0f }
+        val wbSource = when (owner) {
+            "CAMERA2_EXACT" -> "CaptureResult exact-frame color pair: COLOR_CORRECTION_GAINS + COLOR_CORRECTION_TRANSFORM"
+            "CAMERA2_RECENT" -> "Recent compatible Camera2 pair"
+            "CAMERA2_GAINS" -> "CaptureResult.COLOR_CORRECTION_GAINS without valid frame transform"
+            "LIVE_MANUAL" -> "Live manual WB ${liveManualWhiteBalance?.targetKelvin}K"
+            "EXPLICIT_CALIBRATION" -> "Lens ID explicit AWB calibration ${calibratedExactFrameAwb?.calibrationSource}"
+            else -> "Neutral prior without trusted Camera2 gains"
         }
-
-        if (systemAwbRequested && exactFrameCamera2Wb.xor(exactFrameCamera2Ccm)) {
-            warnings.add(
-                "Incomplete selected-frame Camera2 color pair: exactWb=$exactFrameCamera2Wb exactCcm=$exactFrameCamera2Ccm. " +
-                    "Historical stable WB is not mixed with current-frame color metadata."
-            )
-        }
-
-        val wb = when {
-            liveManualWhiteBalance != null -> liveManualWhiteBalance.bayerWbGains.copyOf()
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.gains.copyOf()
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.copyGains()
-            calibratedExactFrameAwb != null -> calibratedExactFrameAwb.gains.copyOf()
-            exactFrameCamera2Wb -> base.baseWbGains.copyOf()
-            stableSystemAutoWbFallback != null -> stableSystemAutoWbFallback.copyGains()
-            else -> base.baseWbGains.copyOf()
-        }
-        val wbSource = when {
-            liveManualWhiteBalance != null ->
-                "Live manual WB ${liveManualWhiteBalance.targetKelvin}K / ${liveManualWhiteBalance.illuminantModel} / Camera2 calibration matrices"
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null ->
-                "Lens ID explicit AWB calibration ${calibratedExactFrameAwb.calibrationSource} " +
-                    "authority=${String.format(Locale.US, "%.3f", calibratedExactFrameAwb.calibrationAuthority)} + Camera2 exact-frame CCM"
-            stablePhysicalSystemAutoPair != null ->
-                "BnCam Lens AWB physical scene confidence=${String.format(Locale.US, "%.3f", stablePhysicalSystemAutoPair.confidence)} " +
-                    "dataAuthority=${String.format(Locale.US, "%.3f", stablePhysicalSystemAutoPair.dataAuthority)} " +
-                    "mixedLight=${String.format(Locale.US, "%.3f", stablePhysicalSystemAutoPair.mixedLightScore)}"
-            calibratedExactFrameAwb != null ->
-                "Lens ID AWB calibration ${calibratedExactFrameAwb.calibrationSource} " +
-                    "authority=${String.format(Locale.US, "%.3f", calibratedExactFrameAwb.calibrationAuthority)} + Camera2 exact-frame CCM"
-            exactFrameCamera2ColorPair ->
-                "CaptureResult exact-frame color pair: COLOR_CORRECTION_GAINS + COLOR_CORRECTION_TRANSFORM"
-            exactFrameCamera2Wb ->
-                "Exact-frame Camera2 WB gains with non-frame CCM fallback: ${base.baseColorMatrixSource}"
-            stableSystemAutoWbFallback != null ->
-                "BnCam stable Camera2 AWB bootstrap confidence=${String.format(Locale.US, "%.3f", stableSystemAutoWbFallback.confidence)} samples=${stableSystemAutoWbFallback.acceptedSampleCount}"
-            else -> base.baseWbSource
-        }
-
-        val awbCalibrationSource = when {
-            liveManualWhiteBalance != null -> "LIVE_MANUAL_KELVIN_TRANSIENT_OVERRIDE"
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationSource
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.calibrationSource
-            calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationSource
-            exactFrameCamera2Wb -> "CAMERA2_EXACT_FRAME"
-            stableSystemAutoWbFallback != null -> stableSystemAutoWbFallback.calibrationSource
-            else -> "CAMERA2_BASE_METADATA"
-        }
-        val awbCalibrationFingerprint = when {
-            liveManualWhiteBalance != null -> "transient:${liveManualWhiteBalance.targetKelvin}K:${liveManualWhiteBalance.illuminantModel}"
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationFingerprint
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.calibrationFingerprint
-            calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationFingerprint
-            stableSystemAutoWbFallback != null -> stableSystemAutoWbFallback.calibrationFingerprint
-            else -> "UNAVAILABLE"
-        }
-        val awbCalibrationAuthority = when {
-            liveManualWhiteBalance != null -> 1f
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationAuthority
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.calibrationAuthority
-            calibratedExactFrameAwb != null -> calibratedExactFrameAwb.calibrationAuthority
-            else -> 0f
-        }
-        val awbGrGbRatio = when {
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.grGbRatio
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.grGbRatio
-            else -> calibratedExactFrameAwb?.grGbRatio
-        }
-        val awbGreenEvenOddRatio = when {
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> calibratedExactFrameAwb.greenEvenOddRatio
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.greenEvenOddRatio
-            calibratedExactFrameAwb != null -> calibratedExactFrameAwb.greenEvenOddRatio
-            wb.size >= 3 && wb[1].isFinite() && wb[2].isFinite() && wb[1] > 1.0e-4f && wb[2] > 1.0e-4f ->
-                (wb[1] / wb[2]).coerceIn(0.50f, 2.0f)
-            else -> 1f
-        }
+        val awbCalibrationSource = calibratedExactFrameAwb?.calibrationSource
+            ?.replace("CAMERA2_EXACT_FRAME", camera.owner) ?: owner
+        val awbCalibrationFingerprint = calibratedExactFrameAwb?.calibrationFingerprint ?: "UNAVAILABLE"
+        val awbCalibrationAuthority = if (liveManualWhiteBalance != null) 1f
+            else calibratedExactFrameAwb?.calibrationAuthority ?: 0f
+        val awbGrGbRatio = calibratedExactFrameAwb?.grGbRatio
+        val awbGreenEvenOddRatio = calibratedExactFrameAwb?.greenEvenOddRatio ?: (wb[1] / wb[2]).coerceIn(0.5f, 2f)
 
         // WB gains and the post-demosaic sensor->linear-sRGB matrix form one colorimetric pair.
         // A temporary live Kelvin target gets a calibration-derived paired CCM; Lens Auto uses
@@ -924,33 +878,19 @@ object SensorCalibrationResolver {
         val colorMatrix = when {
             manualColorOverrideActive -> override.manualColorMatrix
             liveManualWhiteBalance != null && liveManualColorMatrix != null -> liveManualColorMatrix
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null -> base.baseColorMatrix
-            stablePhysicalSystemAutoPair != null -> stablePhysicalSystemAutoPair.copyColorMatrix()
-            else -> base.baseColorMatrix
+            else -> camera.matrix ?: base.calibrationProfileBinding?.staticForGains(camera.gains)
+                ?: base.staticPostWbMatrix.takeIf { base.calibrationProfileBinding == null }
         }
         val colorSource = when {
             manualColorOverrideActive -> "Lens ID Manual color matrix override"
-            liveManualWhiteBalance != null && liveManualColorMatrix != null ->
-                "Live manual WB ${liveManualWhiteBalance.targetKelvin}K paired post-WB sensor->linear-sRGB matrix"
-            explicitLensAwbAuthority && calibratedExactFrameAwb != null && exactFrameCamera2Ccm ->
-                "Camera2 exact-frame CCM + explicit Lens ID calibrated exact-frame WB gains"
-            stablePhysicalSystemAutoPair != null ->
-                "BnCam Lens AWB temporally paired Camera2 CCM"
-            calibratedExactFrameAwb != null && exactFrameCamera2Ccm ->
-                "Camera2 exact-frame CCM + Lens ID calibrated exact-frame WB gains"
-            exactFrameCamera2ColorPair ->
-                "CaptureResult exact-frame color pair: COLOR_CORRECTION_TRANSFORM + COLOR_CORRECTION_GAINS"
-            else -> base.baseColorMatrixSource
+            liveManualColorMatrix != null -> "Live manual WB paired post-WB sensor->linear-sRGB matrix"
+            camera.owner == "CAMERA2_RECENT" -> "Recent compatible Camera2 CCM"
+            camera.exactMatrix -> "CaptureResult.COLOR_CORRECTION_TRANSFORM"
+            colorMatrix != null -> "Static ForwardMatrix with reference-neutral compensation"
+            else -> "Identity without a usable sensor transform"
         }
-        val colorApplied = when {
-            manualColorOverrideActive -> true
-            liveManualWhiteBalance != null && liveManualColorMatrix != null -> true
-            stablePhysicalSystemAutoPair != null -> colorMatrix != null
-            else -> colorMatrix != null && !base.baseColorMatrixIdentityFallbackUsed
-        }
-        val identityFallback = !manualColorOverrideActive &&
-            !(liveManualWhiteBalance != null && liveManualColorMatrix != null) &&
-            stablePhysicalSystemAutoPair == null && base.baseColorMatrixIdentityFallbackUsed
+        val identityFallback = colorMatrix == null
+        val colorApplied = colorMatrix != null
 
         val applicability = listOf(
             "Black Level Applied To" to when (base.inputDomain) {
@@ -1048,15 +988,19 @@ object SensorCalibrationResolver {
             awbRequestedGreenSplitMode = requestedAwbSettings?.greenSplitMode ?: "UNAVAILABLE",
             awbRequestedManualGrGbRatio = requestedAwbSettings?.manualGrGbRatio ?: 1f,
             awbRequestedFingerprint = requestedAwbSettings?.fingerprint() ?: "UNAVAILABLE",
-            awbExplicitDevelopedAuthority = explicitLensAwbAuthority,
-            effectiveColorMatrix = colorMatrix,
+            awbExplicitDevelopedAuthority = liveManualWhiteBalance != null || calibratedExactFrameAwb != null,
+            rawColorDecision = camera.copy(owner = owner),
+            previewColor = stableAutoWhiteBalance?.preview?.takeIf { it.frame.sensor == frame.sensor },
+            effectiveColorMatrix = colorMatrix ?: floatArrayOf(1f,0f,0f, 0f,1f,0f, 0f,0f,1f),
             effectiveColorMatrixSource = colorSource,
             effectiveColorMatrixApplied = colorApplied,
             effectiveColorMatrixIdentityFallbackUsed = identityFallback,
             effectiveColorMatrixRejectReason = when {
                 override.manualColorMatrix != null -> "none"
                 liveManualWhiteBalance != null && liveManualColorMatrix != null -> "none"
+                camera.matrix != null -> "none"
                 liveManualWhiteBalance != null -> "live_manual_color_matrix_invalid_fallback_to_base"
+                identityFallback -> "no_valid_paired_or_static_ccm"
                 else -> base.baseColorMatrixRejectReason
             },
             effectiveColorMatrixNote = when {
@@ -1065,7 +1009,8 @@ object SensorCalibrationResolver {
                     "Live Kelvin uses coherent Camera2 calibration-derived WB + post-WB sensor-to-linear-sRGB matrix"
                 liveManualWhiteBalance != null ->
                     "Live Kelvin color matrix unavailable; base sensor matrix fallback retained"
-                else -> base.baseColorMatrixNote
+                camera.matrix != null -> colorSource
+                else -> colorSource
             },
             rawInputDomain = base.inputDomain,
             ispWorkingDomain = RawDomain.MASTER_RAW16_NORMALIZED,
@@ -1208,7 +1153,8 @@ object SensorCalibrationResolver {
         val note: String,
         val preNormalizationValues: FloatArray?,
         val neutralNormalizationApplied: Boolean,
-        val legacyNeutralNormalizedValues: FloatArray?
+        val legacyNeutralNormalizedValues: FloatArray?,
+        val staticMatrix: FloatArray? = null
     )
 
     private data class MatrixCandidate(
@@ -1231,13 +1177,15 @@ object SensorCalibrationResolver {
 
     private fun resolveForwardMatrixCandidate(
         forwardField: SensorMetadataValue<List<Float>>,
-        calibrationField: SensorMetadataValue<List<Float>>
+        calibrationField: SensorMetadataValue<List<Float>>,
+        gains: FloatArray?
     ): ForwardMatrixCandidateResolution {
         val forward = forwardField.value?.takeIf { forwardField.isValid }?.toFloatArray()
         val calibration = calibrationField.value?.takeIf { calibrationField.isValid }?.toFloatArray()
         val resolved = RawColorTransformEngine.resolveActualSensorForwardMatrixToLinearSrgb(
             forwardMatrix = forward,
-            calibrationTransform = calibration
+            calibrationTransform = calibration,
+            wbGains = gains
         )
         return ForwardMatrixCandidateResolution(
             values = resolved.values,
@@ -1273,9 +1221,12 @@ object SensorCalibrationResolver {
         // ForwardMatrix is defined in reference-sensor space. Convert actual device-sensor RGB
         // back to the reference sensor with inverse(SENSOR_CALIBRATION_TRANSFORM), then apply
         // ForwardMatrix -> XYZ D50 -> Bradford D65 -> linear sRGB.
+        val staticGains = sensorMetadata.colorCorrectionGainsField.run {
+            value?.takeIf { isValid }?.toFloatArray()?.takeIf(RawColorHistory::validGains)
+        }
         val forward2 = resolveForwardMatrixCandidate(
             sensorMetadata.forwardMatrix2,
-            sensorMetadata.cameraCalibration2
+            sensorMetadata.cameraCalibration2, staticGains
         )
         candidates.add(MatrixCandidate(
             source = "inverse(SENSOR_CALIBRATION_TRANSFORM2) -> SENSOR_FORWARD_MATRIX2 -> XYZ_D50 -> Bradford_D65 -> linear_sRGB",
@@ -1291,7 +1242,7 @@ object SensorCalibrationResolver {
 
         val forward1 = resolveForwardMatrixCandidate(
             sensorMetadata.forwardMatrix1,
-            sensorMetadata.cameraCalibration1
+            sensorMetadata.cameraCalibration1, staticGains
         )
         candidates.add(MatrixCandidate(
             source = "inverse(SENSOR_CALIBRATION_TRANSFORM1) -> SENSOR_FORWARD_MATRIX1 -> XYZ_D50 -> Bradford_D65 -> linear_sRGB",
@@ -1420,6 +1371,7 @@ object SensorCalibrationResolver {
                             "validationScore=${validation.second.format5()}$priorRejectionContext",
                     preNormalizationValues = values.copyOf(),
                     neutralNormalizationApplied = false,
+                    staticMatrix = staticColorReferences.firstOrNull()?.copyOf(),
                     legacyNeutralNormalizedValues = legacyCounterfactual
                 )
             }

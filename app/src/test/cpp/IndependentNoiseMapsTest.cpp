@@ -72,7 +72,9 @@ int main(){
     independent.peakRG=1.e-7f;
     independent.peakBG=1.e-4f;
     auto levels=cm.residualLevels(100,100,&independent);
-    assert(levels.red==0&&levels.blue==2);
+    assert(levels.red==0&&levels.blue==3);
+    assert(cm.residualLevels(45,65,&independent).blue==2);
+    assert(cm.residualLevels(30,65,&independent).blue==0);
     FusionVarianceGrid grid;
     assert(!grid.temporal.available&&grid.encode().empty());
     FusionSample s;

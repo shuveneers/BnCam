@@ -220,6 +220,7 @@ data class RenderQualityConfig(
 
     fun debugPairs(): List<Pair<String, String>> = listOf(
         "Profile ID" to profileId,
+        "Resolved photographic White Point" to photographic.whitePoint.toString(),
         "Frame Source" to frameSourceLabel,
         "Capture Mode" to captureMode.name,
         "CFA Source" to cfaSource,
@@ -277,7 +278,7 @@ data class RenderQualityConfig(
             sensorMetadata: SensorMetadata? = null,
             lensHardwareSettings: ResolvedLensHardwareSettings? = null,
             preferenceSnapshot: RenderQualityPreferencesSnapshot? = null,
-            stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null
+            stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null
         ): RenderQualityConfig {
             val capturedPreferences = preferenceSnapshot
                 ?: snapshotPreferences(repo, profileId, frameSourceFormat, captureMode)

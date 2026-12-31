@@ -29,3 +29,10 @@ internal class RawPreviewPendingFrames<T>(private val timestamp: (T) -> Long) {
 
     fun clear(): List<T> = frames.toList().also { frames.clear() }
 }
+
+/** Never make bootstrapping or rendering depend indefinitely on a vendor result. */
+internal object RawPreviewPairing {
+    private const val GRACE_NS = 20_000_000L
+    fun ready(ageNs: Long, colorReady: Boolean, calibrationReady: Boolean): Boolean =
+        (colorReady && calibrationReady) || ageNs >= GRACE_NS
+}

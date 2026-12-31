@@ -54,12 +54,15 @@ class RawColorTransformEngineMatrixTest {
             0.00f, 0.03f, 1.02f
         )
         val inverseCalibration = requireNotNull(RawColorTransformEngine.invert3x3(calibration))
-        val expectedReferenceToXyz = requireNotNull(RawColorTransformEngine.multiply3x3(forward, inverseCalibration))
+        val n = floatArrayOf(.5f, 1f, .4f)
+        val ref = RawColorTransformEngine.multiplyMatrixVector(inverseCalibration, n)
+        val bridge = FloatArray(9) { inverseCalibration[it] * n[it % 3] / ref[it / 3] }
+        val expectedReferenceToXyz = requireNotNull(RawColorTransformEngine.multiply3x3(forward, bridge))
         val expected = requireNotNull(RawColorTransformEngine.multiply3x3(
             RawColorTransformEngine.xyzD50ToLinearSrgbMatrix(),
             expectedReferenceToXyz
         ))
-        val resolved = RawColorTransformEngine.resolveActualSensorForwardMatrixToLinearSrgb(forward, calibration)
+        val resolved = RawColorTransformEngine.resolveActualSensorForwardMatrixToLinearSrgb(forward, calibration, floatArrayOf(2f, .98f, 1.02f, 2.5f))
         val actual = requireNotNull(resolved.values)
         assertTrue(resolved.deviceCalibrationApplied)
         assertMatrixNear(expected, actual)

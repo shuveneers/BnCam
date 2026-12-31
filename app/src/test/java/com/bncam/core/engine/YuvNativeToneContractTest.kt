@@ -35,7 +35,7 @@ class YuvNativeToneContractTest {
             "yuvOutputBgrLumaP50", "yuvOutputBgrLumaP95", "yuvOutputBgrLumaP99",
             "yuvOutputBgrLumaP99_9", "yuvOutputBlackClippedFraction",
             "yuvOutputWhiteClippedFraction", "yuvOutputContrastRatio",
-            "toneMode=NEUTRAL_YUV_LUMA", "legacyNativeToneLaneRemoved=true",
+            "toneMode=CAMERA2_YUV_IDENTITY_LUMA", "legacyNativeToneLaneRemoved=true",
             "highlightRolloffApplied=true", "postContrast="
         ).forEach { key -> assertTrue("Missing native YUV stat $key", source.contains(key)) }
     }

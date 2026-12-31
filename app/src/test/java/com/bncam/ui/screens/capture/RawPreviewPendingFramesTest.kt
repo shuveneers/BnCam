@@ -42,4 +42,15 @@ class RawPreviewPendingFramesTest {
         assertEquals(2L, queue.poll({ true }, { false }).ready)
         assertEquals(0, queue.size)
     }
+
+    @Test fun colorAloneDoesNotEvictACompleteFrameAndMissingMetadataHasABoundedWait() {
+        val queue = RawPreviewPendingFrames<Long> { it }
+        queue.offer(1L, 4)
+        queue.offer(2L, 4)
+        val ready = queue.poll({ RawPreviewPairing.ready(1L, true, it == 1L) }, { false })
+        assertEquals(1L, ready.ready)
+        assertTrue(ready.discarded.isEmpty())
+        assertFalse(RawPreviewPairing.ready(19_999_999L, false, true))
+        assertEquals(2L, queue.poll({ RawPreviewPairing.ready(20_000_000L, false, false) }, { false }).ready)
+    }
 }

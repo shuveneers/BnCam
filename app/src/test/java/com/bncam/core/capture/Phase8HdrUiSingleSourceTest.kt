@@ -10,7 +10,7 @@ class Phase8HdrUiSingleSourceTest {
         .firstOrNull { File(it, "src/main/java/com/bncam/data/settings/SettingsRepository.kt").isFile }
         ?: error("Cannot locate app module")
 
-    @Test fun `app settings and quick overlay share the repository hdr state`() {
+    @Test fun `computational HDR belongs to app settings and quick overlay controls Ultra HDR`() {
         val repository = File(appDir, "src/main/java/com/bncam/data/settings/SettingsRepository.kt").readText()
         val appSettings = File(appDir, "src/main/java/com/bncam/ui/screens/settings/AppSettingsScreen.kt").readText()
         val camera = File(appDir, "src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").readText()
@@ -19,11 +19,8 @@ class Phase8HdrUiSingleSourceTest {
         assertTrue(repository.contains("setComputationalHdrEnabled"))
         assertTrue(appSettings.contains("repository.computationalHdrEnabledFlow.collectAsState(initial = false)"))
         assertTrue(appSettings.contains("repository.setComputationalHdrEnabled(enabled)"))
-        assertTrue(camera.contains("repository.computationalHdrEnabledFlow.collectAsState(initial = false)"))
-        assertTrue(camera.contains("hdrEnabled = computationalHdrEnabled"))
-        assertTrue(camera.contains("repository.setComputationalHdrEnabled(enabled)"))
-        assertFalse(camera.contains("hdrEnabled = null"))
-        assertFalse(camera.contains("onHdrEnabledChange = null"))
+        assertFalse(camera.contains("repository.setComputationalHdrEnabled("))
+        assertTrue(camera.contains("ultraHdrEnabled = ultraHdrGainmapEnabled"))
     }
 
     @Test fun `settings disclose raw and dng applicability rather than pretending hdr touches raw truth`() {

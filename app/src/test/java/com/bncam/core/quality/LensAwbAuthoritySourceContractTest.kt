@@ -28,12 +28,13 @@ class LensAwbAuthoritySourceContractTest {
     }
 
     @Test
-    fun `profile awb still constrains physical awb and preserves four channel gains`() {
+    fun `profile awb calibrates the camera prior once before native processing`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val engine = source("src/main/java/com/bncam/core/quality/AwbCalibration.kt")
         val calibration = source("src/main/java/com/bncam/core/quality/SensorCalibration.kt")
         val registry = source("src/main/java/com/bncam/data/settings/LensAwbCalibrationRuntimeRegistry.kt")
-        assertTrue(manager.contains("AwbCalibrationEngine.constrainPhysicalGains("))
+        assertFalse(manager.contains("AwbCalibrationEngine.constrainPhysicalGains("))
+        assertTrue(calibration.contains("AwbCalibrationEngine.applyToCamera2Prior("))
         assertTrue(manager.contains("AwbCalibrationEngine.applyToCamera2Prior("))
         assertTrue(engine.contains("nearestPointOnLocus"))
         assertTrue(calibration.contains("calibratedExactFrameAwb"))

@@ -37,7 +37,7 @@ class YuvSingleFrameGpuIspSourceContractTest {
 
         assertTrue(production.contains("executeYuvSingleFrameIsp(request)"))
         assertTrue(production.contains("cv::imencode(\".jpg\""))
-        assertFalse(production.contains("cv::cvtColor"))
+        assertFalse(production.contains("convertNv21JfifFullToBgr"))
         assertFalse(production.contains("cv::parallel_for_"))
         assertFalse(production.contains("cv::rotate"))
         assertFalse(production.contains("cv::bilateralFilter"))
@@ -53,7 +53,7 @@ class YuvSingleFrameGpuIspSourceContractTest {
         val fallback = native.substring(fallbackStart, productionStart)
 
         assertTrue(fallback.contains("cv::parallel_for_"))
-        assertTrue(fallback.contains("cv::cvtColor"))
+        assertTrue(fallback.contains("convertNv21JfifFullToBgr"))
         assertTrue(fallback.contains("cv::rotate"))
         assertTrue(fallback.contains("applyYuvProfileRgbAdjustments"))
         assertTrue(fallback.contains("fallbackNv21"))
@@ -70,32 +70,32 @@ class YuvSingleFrameGpuIspSourceContractTest {
         val shader = source("src/main/cpp/vulkan/shaders/yuv_single_frame_isp.comp")
 
         listOf(
-            "toneLut.values[readByte(yIndex)]",
+            "toneLut.values[index]",
             "sourceCoordinate",
             "rotationDegrees == 90u",
             "rotationDegrees == 180u",
             "rotationDegrees == 270u",
-            "298 * c + 409 * v",
-            "298 * c - 100 * u - 208 * v",
-            "298 * c + 516 * u",
+            "y + 1.402000 * v",
+            "y - 0.344136 * u - 0.714136 * v",
+            "y + 1.772000 * u",
             "pc.wbRed",
             "pc.wbGreen",
             "pc.wbBlue",
             "contrastCurve",
             "saturationControl",
-            "hueControl"
+            "managed = photoDisplay("
         ).forEach { assertTrue("missing Vulkan YUV ISP term $it", shader.contains(it)) }
     }
 
     @Test
-    fun `BGR24 output has one writer per four pixels with no atomics`() {
+    fun `BGR24 output uses one writer per four pixels independently of HDR telemetry`() {
         val shader = source("src/main/cpp/vulkan/shaders/yuv_single_frame_isp.comp")
         assertTrue(shader.contains("uint firstPixel = blockIndex * 4u"))
         assertTrue(shader.contains("uint wordBase = blockIndex * 3u"))
         assertTrue(shader.contains("outputBuffer.words[wordBase + 0u] = pack4"))
         assertTrue(shader.contains("outputBuffer.words[wordBase + 1u] = pack4"))
         assertTrue(shader.contains("outputBuffer.words[wordBase + 2u] = pack4"))
-        assertFalse(shader.contains("atomic"))
+        assertFalse(shader.lineSequence().any { "atomic" in it && "outputBuffer" in it })
     }
 
     @Test
@@ -105,7 +105,7 @@ class YuvSingleFrameGpuIspSourceContractTest {
 
         assertTrue(backend.contains("vkCmdCopyBuffer(command, outputDevice_.buffer, outputReadback_.buffer"))
         assertTrue(backend.contains("out.fullFrameGpuReadbackBytes = bgrBytes"))
-        assertTrue(backend.contains("out.backend = \"VULKAN_YUV_SINGLE_FRAME_ISP\""))
+        assertTrue(backend.contains("out.backend = \"VULKAN_YUV_SINGLE_FRAME_ISP_PHASE13_RESIDUAL\""))
         assertTrue(native.contains("CV_8UC3"))
         assertTrue(native.contains("cv::imencode(\".jpg\", bgrMat"))
     }

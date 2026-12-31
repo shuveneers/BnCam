@@ -21,14 +21,21 @@ RAW_INLINE float rawSceneColorGain(float r,float g,float b,float y,float sigma,f
     float hi=max(r,max(g,b)), lo=min(r,min(g,b));
     float spread=hi-lo;
     float sat=max(sceneSat,spread/max(hi,0.0001f));
-    float edge=max((hi-y)/max(1.0f-y,0.0001f),(y-lo)/max(y,0.0001f));
-    float light=rawRamp(0.008f,0.07f,y)*(1.0f-rawRamp(0.72f,0.98f,y));
-    float confidence=rawRamp(0.001f+sigma,0.006f+3.0f*sigma,spread);
-    float warmth=rawRamp(0.0f,0.35f,(r-g)/max(spread,0.0001f))*
-                 rawRamp(0.0f,0.25f,(g-b)/max(spread,0.0001f));
-    float weight=confidence*light*(1.0f-rawRamp(0.54f,0.96f,edge))*
-                 (1.0f-rawRamp(0.42f,0.95f,sat))*(1.0f-0.42f*warmth);
-    return 1.0f+weight*(0.28f*(1.0f-0.45f*sat)+0.14f*(1.0f-0.70f*sat));
+    float lower=(y-lo)/max(y,0.0001f);
+    float edge=max((hi-y)/max(1.0f-y,0.0001f),lower);
+    // One chromatic evidence gate in the display's linear domain. Suppress
+    // extra expansion near the noise floor, never the existing colour.
+    // Estimate evidence before the shoulder's opponent contraction. Using
+    // the contracted spread here can reverse bright ramps at high noise.
+    float confidence=rawRamp(.002f+1.6f*sigma,.005f+4.5f*sigma,sat*hi);
+    float light=rawRamp(.005f,.055f,y)*(1.0f-rawRamp(.66f,.95f,y));
+    // The stronger constraint wins. Multiplying correlated saturation and
+    // gamut terms used to suppress reliable warm midtones twice.
+    // A shrinking lower margin increases perceptual sensitivity to a
+    // fixed opponent step. Taper earlier there, independent of hue.
+    float pressure=sat+.15f*(lower-.5f*sat);
+    float available=1.0f-rawRamp(.29f,.98f,max(edge,pressure));
+    return 1.0f+.38f*confidence*light*available;
 }
 RAW_INLINE float rawColorGain(float r,float g,float b,float y,float sigma) {
     return rawSceneColorGain(r,g,b,y,sigma,0.0f);

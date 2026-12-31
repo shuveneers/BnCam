@@ -252,10 +252,21 @@ internal class RawPreviewGpuInteropController {
         return true
     }
 
+    /** Called only by the serial render worker, between submissions. */
+    @Synchronized
+    fun recoverAbandonedProbe(hasNativeOwner: Boolean) {
+        if (!hasNativeOwner && mode == RawPreviewGpuInteropMode.PROBING && probeAttempted) {
+            probeAttempted = false
+            reason = "probe_retired_without_publication"
+        }
+    }
+
     @Synchronized
     fun markGpuActive(pipelineGeneration: Int, eglGeneration: Int): Boolean {
         if (!matchesBoundary(pipelineGeneration, eglGeneration)) return false
-        if (mode == RawPreviewGpuInteropMode.CLOSED || boundaryPermanentFailure) return false
+        // A late completion must not undo watchdog recovery or a failed GL import.
+        if (mode != RawPreviewGpuInteropMode.PROBING && mode != RawPreviewGpuInteropMode.GPU_ACTIVE) return false
+        if (!probeAttempted || boundaryPermanentFailure || capabilityBlocked) return false
         mode = RawPreviewGpuInteropMode.GPU_ACTIVE
         reason = "none"
         capabilityBlocked = false

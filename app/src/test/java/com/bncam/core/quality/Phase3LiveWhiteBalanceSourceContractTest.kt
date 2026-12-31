@@ -12,15 +12,15 @@ class Phase3LiveWhiteBalanceSourceContractTest {
         val renderer = File("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt").readText()
         val screen = File("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt").readText()
 
-        assertTrue(renderer.contains("fun updateWhiteBalanceColorPair(gains: FloatArray?, colorMatrix: FloatArray?)"))
+        assertTrue(renderer.contains("fun updateWhiteBalanceColorPair(gains: FloatArray, colorMatrix: FloatArray, lensId: String)"))
         assertTrue(renderer.contains("liveWhiteBalanceColorPair.get()"))
-        assertTrue(manager.contains("rawPreviewRenderer.updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix)"))
-        assertTrue(manager.contains("lastLiveWhiteBalanceDisplayUpdateMs < 33L"))
+        assertTrue(manager.contains("rawPreviewRenderer.updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix, cameraId)"))
+        assertTrue(manager.contains("lastLiveWhiteBalanceDisplayUpdateMs < 16L"))
         assertTrue(manager.contains("liveWhiteBalanceResolutionJob?.cancel()"))
         assertTrue(screen.contains("bnCameraManager.setViewfinderWhiteBalance("))
         assertTrue(screen.contains("LaunchedEffect(activeLens.id)"))
-        assertTrue(screen.contains("liveKelvin = ViewfinderLiveTuning.snapshot().whiteBalanceKelvin"))
-        assertTrue(screen.contains("pushLiveWhiteBalanceToPreview()"))
+        assertTrue(screen.contains("liveKelvin = liveViewfinderTuning.whiteBalanceKelvin"))
+        assertTrue(renderer.contains("it.lensId == request.config.lensId"))
         assertFalse(screen.contains("activeProfileAwbSettings"))
         val wbFunction = manager.substring(
             manager.indexOf("fun setViewfinderWhiteBalance("),

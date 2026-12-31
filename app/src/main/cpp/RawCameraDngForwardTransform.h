@@ -19,6 +19,8 @@ struct RawCameraDngForwardTransformResult {
     std::array<float, 9> cameraToXyzD50{};
     // Matrix consumed after BnCam's existing diagonal AWB multiplication.
     std::array<float, 9> postWbToLinearSrgb{};
+    std::array<float,9> interpolatedCC{}, interpolatedF{}, pcsToRgb{};
+    std::array<float,3> inverseNeutral{};
     float neutralD50Error = 0.0f;
     std::string profileId;
     std::string status = "NO_PROFILE";

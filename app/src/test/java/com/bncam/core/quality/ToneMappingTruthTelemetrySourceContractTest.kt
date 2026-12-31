@@ -8,15 +8,14 @@ class ToneMappingTruthTelemetrySourceContractTest {
     private fun source(relative: String): String = File(relative).readText()
 
     @Test
-    fun previewShaderPublishesExactResolvedGtmAndLtmScalars() {
-        listOf("raw_preview.comp", "raw_preview_image.comp").forEach { shaderName ->
-            val shader = source("src/main/cpp/vulkan/shaders/$shaderName")
-            assertContains(shader, "LTM_STRENGTH_INDEX = 559u")
-            assertContains(shader, "LTM_MAX_LIFT_EV_INDEX = 560u")
-            assertContains(shader, "LTM_MAX_COMPRESS_EV_INDEX = 561u")
-            assertContains(shader, "ANALYSIS_NV21_START_INDEX = 572u")
-            assertContains(shader, "statsBuffer[LTM_STRENGTH_INDEX] = floatBitsToUint(localToneStrength)")
-            assertContains(shader, "uintBitsToFloat(statsBuffer[LTM_STRENGTH_INDEX])")
+    fun previewReportsZeroForCaptureOnlyLocalTone() {
+        val shader = com.bncam.test.ProductionSource.native("vulkan/shaders/raw_preview_image.comp")
+        val backend = com.bncam.test.ProductionSource.native("vulkan/VulkanRawPreviewBackend.cpp")
+        for ((index, field) in listOf("STRENGTH", "MAX_LIFT_EV", "MAX_COMPRESS_EV").withIndex()) {
+            val name = "FLLF_${field}_INDEX"
+            assertContains(shader, "$name = ${559 + index}u")
+            assertContains(shader, "statsBuffer[$name] = floatBitsToUint(0.0)")
+            assertContains(backend, "readFloatStat(${559 + index}u,")
         }
     }
 

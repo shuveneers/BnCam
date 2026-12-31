@@ -10,6 +10,7 @@ namespace bncam::color {
 
 struct RawCameraNativeHueSatProfile {
     std::string profileId;
+    std::string bindingKey;
     int sourcePriority = 0;
     int calibrationIlluminant1 = 0;
     int calibrationIlluminant2 = 0;

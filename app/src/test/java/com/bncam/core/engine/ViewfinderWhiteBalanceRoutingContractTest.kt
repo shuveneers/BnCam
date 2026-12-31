@@ -27,12 +27,12 @@ class ViewfinderWhiteBalanceRoutingContractTest {
     }
     @Test
     fun `live white balance ownership is scoped to the requested lens`() {
-        assertTrue(managerSource.contains("liveWhiteBalanceRequestedCameraId"))
-        assertTrue(managerSource.contains("liveWhiteBalanceTargetCameraId"))
-        assertTrue(managerSource.contains("liveWhiteBalanceCameraMatchesActivePipeline(cameraId)"))
-        assertTrue(managerSource.contains("rawPreviewRenderer.updateWhiteBalanceGains(null)"))
-        assertTrue(managerSource.contains("!liveWhiteBalanceCameraMatchesIdentity(requestedCameraId, identity)"))
-        assertTrue(managerSource.contains("rawLiveWhiteBalanceAppliedCameraId != liveTargetCameraId"))
+        val renderer = File("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt").readText()
+        assertTrue(managerSource.contains("liveWhiteBalanceTargetCameraId = cameraId"))
+        assertTrue(managerSource.contains("identity.selectedLensId != liveWhiteBalanceTargetCameraId"))
+        assertTrue(managerSource.contains("rawPreviewRenderer.clearLiveWhiteBalance()"))
+        assertTrue(renderer.contains("it.lensId == request.config.lensId"))
+        assertTrue(managerSource.contains("if (requestEpoch != liveWhiteBalanceRequestEpoch.get()) return@launch"))
     }
 
 }

@@ -7,7 +7,7 @@ import org.junit.Test
 
 class UltraWideYuvFullFovSourceContractTest {
     private fun appRoot(): File {
-        val cwd = File(System.getProperty("user.dir"))
+        val cwd = File(requireNotNull(System.getProperty("user.dir")))
         return if (File(cwd, "src/main").isDirectory) cwd else File(cwd, "app")
     }
 
@@ -55,9 +55,9 @@ class UltraWideYuvFullFovSourceContractTest {
         )
         assertTrue(fpsPolicy.contains("android.graphics.SurfaceTexture::class.java"))
         assertTrue(fpsPolicy.contains("val minimumFrameDurationNs = maxOf("))
-        assertTrue(fpsPolicy.contains("strategy=YUV_FULL_FOV_STREAM_MIN_FRAME_DURATION"))
+        assertTrue(fpsPolicy.contains("YUV_FULL_FOV_STREAM_MIN_FRAME_DURATION"))
         assertTrue(
-            fpsPolicy.indexOf("strategy=YUV_FULL_FOV_STREAM_MIN_FRAME_DURATION") <
+            fpsPolicy.indexOf("YUV_FULL_FOV_STREAM_MIN_FRAME_DURATION") <
                 fpsPolicy.indexOf("val variable60Range")
         )
     }

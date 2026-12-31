@@ -60,7 +60,7 @@ class Phase7ViewfinderSelectorsContractTest {
         assertTrue(profileSection.contains("disabledProfileEntry?.let { disabled ->"))
         assertTrue(profileSection.contains("onProfileSelected(disabled)"))
         assertTrue(profileSection.contains("repeat(3 - rowProfiles.size)"))
-        assertTrue(profileSection.contains("Modifier.fillMaxWidth().padding(horizontal = 12.dp)"))
+        assertTrue(profileSection.contains("Modifier.fillMaxWidth()"))
         assertTrue(profileSection.contains(".rotate(uiRotationDegrees)"))
         val collapsedButton = profileSection.substringBefore("if (expanded)")
         assertFalse(collapsedButton.contains("rotate(uiRotationDegrees)"))

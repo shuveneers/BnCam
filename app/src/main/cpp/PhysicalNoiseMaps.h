@@ -274,12 +274,17 @@ struct Maps {
                     out.low[level]=axes(kernels->octave[level].apply(t.input),1.);
                     out.band[level]=axes(kernels->detail[level].apply(t.input),1.);
                 }else{
-                    // Unknown support: iid projection with the route confidence
-                    // discount, no synthetic spatial covariance. ||I-UD||²
-                    // = 1 - 2*9/64 + (10/64)^2*4, D is a 2x2 box.
+                    // Unit-DC demosaic cannot turn correlated pixels into new CFA samples.
+                    // An s*s footprint contains s*s/4 independent red and blue measurements,
+                    // and two green planes with half weight each. Approximate the adaptive
+                    // kernel at DC for both camera luma and colour differences.
                     const int side=4<<level;
-                    out.low[level]=axes(t.rgb,1./(side*side));
-                    out.band[level]=axes(t.rgb,(1.-18./64.+100./1024.)/(side*side));
+                    const double invArea=1./(side*side);
+                    const auto dc=spectra2::diagonalCovariance(4*t.input[0],
+                            t.input[1]+t.input[2],4*t.input[3]);
+                    constexpr double detailEnergy=1.-18./64.+100./1024.;
+                    out.low[level]=axes(dc,invArea);
+                    out.band[level]=axes(dc,detailEnergy*invArea);
                 }
             }
             out.spatial[3]=t.fixed?1.f:0.f;

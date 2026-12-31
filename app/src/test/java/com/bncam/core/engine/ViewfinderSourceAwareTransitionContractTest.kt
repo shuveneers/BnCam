@@ -5,21 +5,24 @@ import org.junit.Test
 import java.io.File
 
 class ViewfinderSourceAwareTransitionContractTest {
-    private val appDir = File(System.getProperty("user.dir"))
+    private val appDir = File(requireNotNull(System.getProperty("user.dir")))
 
     @Test
     fun `producer readiness is source aware`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         assertTrue(manager.contains("pending.generation != generation || pending.source != source"))
-        assertTrue(manager.contains("markViewfinderProducerFrameReady(\n                ViewfinderEffectiveSource.YUV"))
-        assertTrue(manager.contains("ViewfinderEffectiveSource.fromImageFormat(requestedIdentity.bufferFormat)"))
+        assertTrue(manager.contains("markViewfinderProducerFrameReady(source, generation, sensorTimestampNs)"))
+        assertTrue(manager.contains("it.source == ViewfinderEffectiveSource.YUV"))
+        assertTrue(manager.contains("if (pending.requiresProducerFrame && !pending.producerFrameReady) return false"))
     }
 
     @Test
     fun `raw completion cannot publish after target moved to yuv`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        assertTrue(manager.contains("frame.source != targetViewfinderSource"))
-        assertTrue(manager.contains("return@rawPreviewFrame"))
+        val handoff = manager.substringAfter("if (frame.source == targetViewfinderSource) {").substringBefore("@Volatile")
+        assertTrue(handoff != manager)
+        assertTrue(handoff.substringBefore("} else {").contains("rawPreviewFrameListener?.invoke(frame)"))
+        assertTrue(handoff.substringAfter("} else {").contains("frame.close()"))
     }
 
     @Test

@@ -96,4 +96,14 @@ class ZslCaptureCandidateRolePolicyTest {
         assertNotNull(selected)
         assertEquals(51L, selected?.frameVersion)
     }
+
+    @Test fun everyCombinationOfUnsettledControlsStillAllowsASafeFrame() {
+        val settled = evidence(100, 38.0)
+        for (flags in 1..31) {
+            val current = evidence(flags.toLong(), 1.0, flags and 1 != 0, flags and 2 != 0,
+                flags and 4 != 0, flags and 8 != 0, flags and 16 != 0)
+            assertEquals(current, ZslCaptureCandidateRolePolicy.selectBest(listOf(current)))
+            assertEquals(settled, ZslCaptureCandidateRolePolicy.selectBest(listOf(current, settled)))
+        }
+    }
 }

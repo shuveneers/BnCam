@@ -24,7 +24,7 @@ class RawPreviewColdActivationPrewarmSourceContractTest {
         assertTrue(renderer.contains("BnCamRawPreviewWarmup"))
         assertTrue(renderer.contains("VulkanRuntimeOwner.prepareRawPreviewBackend()"))
         val prepareBlock = renderer.substringAfter("fun prepareBackendAsync(")
-            .substringBefore("fun updateWhiteBalanceGains")
+            .substringBefore("fun clearLiveWhiteBalance")
         assertFalse(
             "cold pipeline compilation must not occupy the one-and-only frame drain worker",
             prepareBlock.contains("executor.execute")
@@ -37,7 +37,7 @@ class RawPreviewColdActivationPrewarmSourceContractTest {
     fun `prewarm uses isolated preview command pool without submission mutex`() {
         val runtime = source("src/main/cpp/vulkan/VulkanRuntime.cpp")
         val prepare = runtime.substringAfter("bool VulkanRuntime::prepareRawPreviewBackend() noexcept {")
-            .substringBefore("RawPreviewGpuResult VulkanRuntime::executeRawPreview")
+            .substringBefore("bool VulkanRuntime::prepareRawSingleFrameWorkingSet")
 
         assertTrue(prepare.contains("handles_.previewCommandPool"))
         assertTrue(prepare.contains("rawPreviewBackend_.prepare(device, commandPool)"))
@@ -46,13 +46,10 @@ class RawPreviewColdActivationPrewarmSourceContractTest {
     }
 
     @Test
-    fun `prewarm bypasses shared pipeline cache lock and legacy pipeline remains lazy`() {
+    fun prewarmUsesSharedCacheAndLegacyOutputRemainsLazy() {
         val backend = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.cpp")
-        val registry = source("src/main/cpp/vulkan/VulkanPipelineCacheRegistry.h")
-
-        assertTrue(backend.contains("initializeLocked(device, commandPool, diagnostics, failureReason, false)"))
-        assertTrue(registry.contains("bool usePublishedCache = true"))
-        assertTrue(registry.contains("if (!usePublishedCache)"))
+        val prepare = backend.substringAfter("bool VulkanRawPreviewBackend::prepare(").substringBefore("RawPreviewGpuResult VulkanRawPreviewBackend::execute(")
+        assertTrue(prepare.contains("initializeLocked(device, commandPool, diagnostics, failureReason, true)"))
         assertTrue(backend.contains("if (!gpuResidentOutput && pipeline_ == VK_NULL_HANDLE)"))
         assertTrue(backend.contains("ensureLegacyPipelineLocked(device, result, failure, true)"))
     }

@@ -124,23 +124,6 @@ vec3 compressToUnitGamutPreserveLuma(vec3 rgb,vec3 original) {
     return clamp(vec3(y) + (rgb - vec3(y)) * authority, vec3(0.0), vec3(1.0));
 }
 
-float profileContrastCurve(float value, float signedControl) {
-    float v = clamp(value, 0.0, 1.0);
-    float factor = exp2(clamp(signedControl, -1.0, 1.0) * 0.75);
-    if (abs(factor - 1.0) < 1.0e-4) return v;
-    if (v < 0.5) return 0.5 * pow(max(0.0, 2.0 * v), factor);
-    return 1.0 - 0.5 * pow(max(0.0, 2.0 * (1.0 - v)), factor);
-}
-
-vec3 applyExplicitProfileToneContrast(vec3 rgb) {
-    float contrastControl = clamp(pc.profileContrast, -1.0, 1.0);
-    if (abs(contrastControl) < 1.0e-4) return rgb;
-    float y = max(0.0, lumaOf(rgb));
-    float mappedY = profileContrastCurve(y, contrastControl);
-    float scale = y > 1.0e-6 ? mappedY / y : 1.0;
-    return rgb * scale;
-}
-
 float profileColorRelativeSaturation(vec3 rgb) {
     float maximum = max(rgb.r, max(rgb.g, rgb.b));
     float minimum = min(rgb.r, min(rgb.g, rgb.b));
@@ -704,7 +687,7 @@ void runTone(uvec2 gid) {
         }
         // RAW production order:
         // calibrated scene-linear -> log2(Y) local FLLF ->
-        // explicit profile Exposure -> coordinated Y/peak shoulder -> explicit tonal ranges/curves ->
+        // explicit profile Exposure -> Y shoulder and bounded opponent transport -> explicit tonal ranges/curves ->
         // explicit profile colour -> one final gamut owner.
         if (pc.presenceReserved0 != 0u) rgb = applyFllfLocalExposure(gid, rgb);
         rgb *= max(0.0, pc.exposureGain);
@@ -717,7 +700,7 @@ void runTone(uvec2 gid) {
             atomicMax(telemetry[57], floatBitsToUint(compression));
         }
         rgb = applyToneLookLut(rgb);
-        rgb = applyExplicitProfileToneContrast(rgb);
+        rgb = rawProfileContrast(rgb, pc.profileContrast);
         if(((gid.x|gid.y)&31u)==0u)atomicAdd(telemetry[61],chromaSample(rgb));
         rgb = applyProfileColor(rgb, ivec2(gid),rawSceneSaturation(preKhronos.r,preKhronos.g,preKhronos.b));
         rgb = compressToUnitGamutPreserveLuma(rgb,rendered);
@@ -785,7 +768,7 @@ void runTone(uvec2 gid) {
         float shadowLimit = negativeDeviation > 1.0e-6 ? finalLuma / negativeDeviation : requestedSaturationFactor;
         float saturationFactor = max(1.0, min(requestedSaturationFactor, min(highlightLimit, shadowLimit)));
         rgb = max(vec3(0.0), vec3(finalLuma) + (rgb - vec3(finalLuma)) * saturationFactor);
-        rgb = applyExplicitProfileToneContrast(rgb);
+        rgb = rawProfileContrast(rgb, pc.profileContrast);
         rgb = applyProfileColor(rgb, ivec2(gid),0.0);
     }
 

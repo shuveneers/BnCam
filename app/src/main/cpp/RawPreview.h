@@ -4,11 +4,15 @@
 
 #include <android/hardware_buffer.h>
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 struct RawPreviewParameters {
     bool preserveExactWb = false;
+    bool pairedColor = false;
+    std::string colorBindingKey;
     int sourceFormat = 0;
     int cfaPattern = 0;
     int demosaicMode = 0; // DemosaicMode bridge value: 0 Auto, 1 Malvar, 2 AMaZE, 3 BnC Neural (Malvar fallback).
@@ -19,6 +23,8 @@ struct RawPreviewParameters {
     float physicalGreenNoiseS = 0.0f;
     float physicalGreenNoiseO = 0.0f;
     float physicalNoiseConfidence = 0.0f;
+    std::array<float,6> colorNoiseSo{};
+    bool colorNoiseAvailable = false;
     float focusDetailPriority = 1.0f;
     int rotationDegrees = 0;
     int sourceWidth = 0;
@@ -70,6 +76,8 @@ struct RawPreviewResult {
     float gtmLowerMidLift = 0.0f;
     float gtmContrastStrength = 0.10f;
     float gtmDynamicRangePressure = 0.0f;
+    float appliedWhitePoint = 0.0f;
+    float whitePointMidProbe = 0.0f;
     float ltmStrength = 0.05f;
     float ltmMaxLiftEv = 0.18f;
     float ltmMaxCompressEv = 0.08f;

@@ -28,9 +28,19 @@ struct Model {
     bool colorDomain = false;
     // Estimate visible residual pressure in linear opponent units.
     ResidualLevels residualLevels(int w,int h,const physical::Maps* field)const{
-        if(!valid()||!colorDomain||w<8||h<8)return {};
-        auto count=[](float v){return v>1.6e-5f?2:v>2.25e-6f?1:0;};
-        return {count(field?field->peakRG:rg),count(field?field->peakBG:bg)};
+        if(!valid()||w<32||h<32||!field)return {};
+        auto count=[&](float v){
+            if(!std::isfinite(v))return 0;
+            // Keep a full parent and both neighbours. One extra octave needs
+            // four times the input variance for equal visible noise.
+            int levels=0;
+            for(int side : {4,8,16}) {
+                if(w<4*side||h<4*side||v<side*side*1.25e-7f)break;
+                ++levels;
+            }
+            return levels;
+        };
+        return {count(field->peakRG),count(field->peakBG)};
     }
     bool adaptiveSpatialNoise = false;
     bool protectCoherentDetail = false;
@@ -76,6 +86,26 @@ inline Pixel rgb(Pixel p) {
 }
 inline bool finite(Pixel p) {
     return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+}
+// Preserve the original linear Y response of camera-space luma corrections.
+// A common sensor offset is usually not neutral after the actual WB/CCM.
+inline Pixel compose(const Model& model,Pixel postChroma,Pixel filtered,Pixel lift) {
+    Pixel change{};
+    for(int k=0;k<3;++k)change[k]=filtered[k]-postChroma[k]+lift[0];
+    const float y=opponent(transformPixel(model.transform,change))[0];
+    auto delta=transformPixel(model.inverse,rgb({y,lift[1],lift[2]}));
+    for(int k=0;k<3;k++)delta[k]+=postChroma[k];
+    return finite(delta)?delta:filtered;
+}
+// Frozen-weight covariance counterpart of compose(), in camera coordinates.
+// The chroma attenuation is accounted for separately, after colour projection.
+inline std::array<double,9> lumaJacobian(const Model& model,double gain) {
+    const auto axis=transformPixel(model.inverse,{1.f,1.f,1.f});
+    const double response=opponent(transformPixel(model.transform,{1.f,1.f,1.f}))[0];
+    std::array<double,9> j{};
+    for(int r=0;r<3;r++)for(int c=0;c<3;c++)
+        j[3*r+c]=(r==c?1.:0.)+(gain-1.)*axis[r]*response*physical::Y[c];
+    return j;
 }
 struct Result { Pixel pixel; float hf=0, lf=0; float redGain=0,blueGain=0; };
 // Directional repeatability on the EXISTING 5x5 support. Five parallel
@@ -207,9 +237,11 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true,
     }
     float gap=std::sqrt((a-d)*(a-d)+4*b*b);
     float lo=std::max(0.f,.5f*(a+d-gap)),hi=.5f*(a+d+gap);
-    float sl=residual::eigenRemoval(lo),sh=residual::eigenRemoval(hi),dr=sl*mr,db=sl*mb;
+    float sl=field.maps?residual::mappedEigenRemoval(lo):residual::eigenRemoval(lo);
+    float sh=field.maps?residual::mappedEigenRemoval(hi):residual::eigenRemoval(hi);
+    float dr=sl*mr,db=sl*mb;
     if(gap>1e-5f){float k=(sh-sl)/gap;dr+=k*((a-lo)*mr+b*mb);db+=k*(b*mr+(d-lo)*mb);}
-    float trust=field.maps?info[3]:1.f;
+    float trust=field.maps?residual::localChromaTrust(info[3],hi,weight,weight2):1.f;
     float conditional=sb*sb*tail*tail;
     float authority=residual::chromaBudget(sr*sr,p[0],hi,mr,trust);
     float blue=residual::chromaBudget(conditional,p[0],hi,mb,trust);
@@ -217,8 +249,13 @@ Result filter(int x, int y, Model m, Read read, Shape shape, bool interior=true,
     if(m.protectCoherentDetail && interior) {
         auto protection=coherentDetail(patch,patchVariance,patchY);
         redFactor=1-protection[0];blueFactor=1-protection[1];
-        dr*=redFactor;db*=blueFactor;
     }
+    if(field.maps){
+        float confidence=std::sqrt(std::clamp(trust,0.f,1.f));
+        redFactor*=confidence*m.rg/(m.rg+1.e-7f);
+        blueFactor*=confidence*conditional/(conditional+1.e-7f);
+    }
+    dr*=redFactor;db*=blueFactor;
     float cr=p[1]+authority*sr*dr,cb=p[2]+sb*(authority*rho*dr+blue*tail*db);
     Pixel delta=rgb({0,cr-p[1],cb-p[2]});
     if(m.colorDomain)delta=transformPixel(m.inverse,delta);

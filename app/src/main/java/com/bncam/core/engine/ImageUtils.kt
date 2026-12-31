@@ -172,7 +172,9 @@ object ImageUtils {
         lensShadingColumns: Int = 0,
         lensShadingRows: Int = 0,
         lensShadingActiveRect: IntArray? = null,
-        preserveExactWb: Boolean = false
+        preserveExactWb: Boolean = false,
+        manualMatrix: Boolean = false,
+        colorBindingKey: String = "", pairedColor: Boolean = false
     ): IntArray? {
         if (!nativeEngineAvailable || retainedHardwareBuffer == 0L || !outputRgba.isDirect) {
             return null
@@ -221,7 +223,7 @@ object ImageUtils {
                 lensShadingColumns,
                 lensShadingRows,
                 lensShadingActiveRect,
-                preserveExactWb
+                preserveExactWb, manualMatrix, colorBindingKey, pairedColor
             )
         } catch (t: Throwable) {
             Log.w(TAG, "RAW preview render failed", t)
@@ -669,22 +671,18 @@ object ImageUtils {
         // as the JNI request source. Native combines this immutable profile request with the frozen
         // PhysicalNoiseState S/O and disables Neural production when that physical model is invalid.
         val spectraRequestedByProfile = qualityConfig?.profileNoiseTuning?.spectraEnabled == true
-        // On default RAW the native "metadata matrix" flag denotes an actual
-        // same-frame pair, not merely any static CameraCharacteristics matrix.
-        val defaultSingleRaw = masterFrame.frameCount == 1 && !spectraRequestedByProfile
-        val frameTransform = captureResult?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-        val exactFrameMatrix = com.bncam.core.quality.DefaultRawCamera2PairPolicy.resolve(
-            defaultSingleRaw = defaultSingleRaw,
-            explicitWb = finalCal?.awbExplicitDevelopedAuthority == true,
-            systemColor = finalCal?.override?.colorMode?.equals("System", ignoreCase = true)
-                ?: (colorMatrix == null || colorMatrix.fromMetadata),
-            appliedGains = nativeWb,
-            frameGains = fallbackWb.takeIf { rggbVector != null },
-            frameMatrix = frameTransform?.let {
-                com.bncam.core.quality.RawColorTransformEngine.colorSpaceTransformToArray(it)
-            }
-        )
-        val exactFramePair = exactFrameMatrix != null
+        // These flags describe the resolved physical pair. A partial result, preset or
+        // static transform cannot impersonate an exact result by matching a numeric gain.
+        val decision = finalCal?.rawColorDecision
+        val manualMatrix = finalCal?.override?.manualColorMatrix != null || decision?.owner == "LIVE_MANUAL"
+        val exactFramePair = if (decision != null) decision.owner == "CAMERA2_EXACT" else
+            com.bncam.core.quality.DefaultRawCamera2PairPolicy.resolve(
+                true, finalCal?.awbExplicitDevelopedAuthority == true, !manualMatrix,
+                nativeWb, fallbackWb.takeIf { rggbVector != null },
+                captureResult?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
+                    com.bncam.core.quality.RawColorTransformEngine.colorSpaceTransformToArray(it)
+                }?.takeIf { it.contentEquals(nativeColorMatrix) }
+            ) != null
 
         return masterFrame.nativeRaw16Buffer.withDirectBuffer { raw16DirectBuffer ->
             // Full-payload CRC verification scans the complete RAW16 array twice. Keep it available
@@ -753,17 +751,18 @@ object ImageUtils {
                 masterStorageLeftShift = domainInfo.masterStorageLeftShift,
                 masterStorageContract = domainInfo.masterStorageContract,
                 wbGains = nativeWb,
-                wbFromMetadata = if (defaultSingleRaw) exactFramePair else nativeWbFromMetadata,
+                wbFromMetadata = decision?.let { it.paired || it.owner == "CAMERA2_GAINS" } ?: nativeWbFromMetadata,
+                recentColorPair = decision?.owner == "CAMERA2_RECENT",
+                manualMatrix = manualMatrix,
                 awbCalibrationAuthority = finalCal?.awbCalibrationAuthority ?: 0f,
                 awbExplicitDevelopedAuthority = finalCal?.awbExplicitDevelopedAuthority == true,
                 awbManualGreenSplitAuthority = finalCal?.awbExplicitDevelopedAuthority == true &&
                     finalCal.awbRequestedGreenSplitMode.equals("Manual", ignoreCase = true),
-                colorMatrix = exactFrameMatrix ?: nativeColorMatrix,
-                colorMatrixFromMetadata = if (defaultSingleRaw) exactFramePair else finalCal?.effectiveColorMatrixSource?.let { source ->
-                    source.contains("CaptureResult", ignoreCase = true) || source.contains("CameraCharacteristics", ignoreCase = true)
-                } ?: (colorMatrix?.fromMetadata ?: false),
+                colorMatrix = nativeColorMatrix,
+                colorMatrixFromMetadata = exactFramePair && !manualMatrix,
                 spectraProcessingEnabled = spectraRequestedByProfile,
                 physicalNoiseSo = physicalNoiseSo,
+                colorBindingKey = finalCal?.base?.calibrationProfileBinding?.nativeColorKey.orEmpty(),
                 refinementSensor = finalCal?.base?.physicalCameraId.orEmpty(),
                 refinementSource = spectraSnapshot?.physicalNoiseEffectiveSource ?: "unknown",
                 refinementTimestamp = captureResult?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
@@ -1571,6 +1570,8 @@ object ImageUtils {
         masterStorageContract: String,
         wbGains: FloatArray,
         wbFromMetadata: Boolean,
+        recentColorPair: Boolean,
+        manualMatrix: Boolean,
         awbCalibrationAuthority: Float,
         awbExplicitDevelopedAuthority: Boolean,
         awbManualGreenSplitAuthority: Boolean,
@@ -1578,6 +1579,7 @@ object ImageUtils {
         colorMatrixFromMetadata: Boolean,
         spectraProcessingEnabled: Boolean,
         physicalNoiseSo: DoubleArray,
+        colorBindingKey: String,
         refinementSensor: String,
         refinementSource: String,
         refinementTimestamp: Long,
@@ -1773,6 +1775,7 @@ object ImageUtils {
         lensShadingColumns: Int,
         lensShadingRows: Int,
         lensShadingActiveRect: IntArray?,
-        preserveExactWb: Boolean
+        preserveExactWb: Boolean,
+        manualMatrix: Boolean, colorBindingKey: String, pairedColor: Boolean
     ): IntArray?
 }

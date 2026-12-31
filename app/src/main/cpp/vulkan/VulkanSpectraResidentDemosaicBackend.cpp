@@ -38,6 +38,11 @@ struct ResidualSampling {
 
 // Four packed words per reduced node. Reuse the compact observer allocation
 // in disjoint dispatches. Only its original observation range is read back.
+std::uint64_t colorStatsBytes(std::uint64_t groups,std::uint32_t width,std::uint32_t height){
+    // Four 16-float samples per complete 64x64 region appended to the group records.
+    const std::uint64_t tiles=std::uint64_t(width/64)*(height/64);
+    return std::max<std::uint64_t>(48u,(groups*56u+tiles*64u)*sizeof(float));
+}
 std::uint64_t pyramidBytes(std::uint32_t width,std::uint32_t height){
     std::uint64_t bytes=0;
     for(unsigned side:{4u,8u,16u,32u})bytes+=std::uint64_t(width/side)*(height/side)*16u;
@@ -157,7 +162,7 @@ bool VulkanSpectraResidentDemosaicBackend::prepareWorkingSet(
             static_cast<std::uint64_t>((frameWidth + 15u) / 16u) *
             ((frameHeight + 15u) / 16u);
     const std::uint64_t statisticsBytes =
-            std::max<std::uint64_t>(48u, groups * 56u * sizeof(float));
+            colorStatsBytes(groups,frameWidth,frameHeight);
     const ResidualSampling residualSampling = residualSamplingFor(frameWidth, frameHeight);
 
     bool reallocated = false;
@@ -1031,7 +1036,7 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     const std::uint64_t groupCount =
             static_cast<std::uint64_t>((request.frameWidth + 15u) / 16u) *
             static_cast<std::uint64_t>((request.frameHeight + 15u) / 16u);
-    const std::uint64_t statisticsBytes = std::max<std::uint64_t>(48u, groupCount * 56u * sizeof(float));
+    const std::uint64_t statisticsBytes = colorStatsBytes(groupCount,request.frameWidth,request.frameHeight);
     const ResidualSampling residualSampling = residualSamplingFor(request.frameWidth, request.frameHeight);
     // Phase 3: historical pre-WB opponent/cloud cleanup is a retired classical denoiser.
     // The transport fields remain compatibility-only; the backend cannot grant pixel authority.
@@ -1277,7 +1282,7 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
                              0u, nullptr, 1u, &sourceClipReady, 0u, nullptr);
     }
     if (queryPool_ != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(commandBuffer_, queryPool_, 0u, 4u);
+        vkCmdResetQueryPool(commandBuffer_, queryPool_, 0u, pyramid ? 8u : 4u);
         vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool_, 0u);
     }
     vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1325,6 +1330,11 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     push.ccm[8] = request.colorMatrix[8];
     if(pyramid){
         push.residualStride|=16u;
+        // Only modes 14..20 and 3 consume these as independent chroma depths.
+        // Luma retains all of its original scales. Mode 11 restores observer geometry.
+        result.chromaLevels=noise.residualLevels(request.frameWidth,request.frameHeight,maps);
+        push.residualColumns=result.chromaLevels.red;
+        push.residualRows=result.chromaLevels.blue;
         VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
         ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
@@ -1336,6 +1346,8 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
                           (request.frameHeight/side+15)/16,1);
             vkCmdPipelineBarrier(commandBuffer_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+            if(queryPool_!=VK_NULL_HANDLE && mode>=17)
+                vkCmdWriteTimestamp(commandBuffer_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queryPool_,4u+mode-17u);
         }
         push.mode=3u;
     }
@@ -1361,6 +1373,8 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     }
     // Phase 9 AWB+CCM writes rgbUpload_ while deviceOutput_ stays immutable pre-WB source. Before the one unavoidable downstream RGB
     // readback, generate the post-colour residual observation on GPU as compact candidates.
+    // Mode 3 reads the pyramid from binding 4. Mode 11 overwrites that storage.
+    // The compute-to-compute execution dependency below also orders this WAR hazard.
     VkBufferMemoryBarrier colorToResidual{};
     colorToResidual.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     colorToResidual.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1454,8 +1468,8 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
         return result;
     }
     if (queryPool_ != VK_NULL_HANDLE) {
-        std::uint64_t timestamps[4]{0u, 0u, 0u, 0u};
-        if (vkGetQueryPoolResults(device, queryPool_, 0u, 4u, sizeof(timestamps), timestamps,
+        std::uint64_t timestamps[8]{};
+        if (vkGetQueryPoolResults(device, queryPool_, 0u, pyramid ? 8u : 4u, sizeof(timestamps), timestamps,
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
             timestamps[1] >= timestamps[0]) {
             VkPhysicalDeviceProperties properties{};
@@ -1463,6 +1477,12 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
             const double timestampMs = static_cast<double>(properties.limits.timestampPeriod) / 1.0e6;
             result.kernelMs = static_cast<float>(
                     static_cast<double>(timestamps[1] - timestamps[0]) * timestampMs);
+            if(pyramid && timestamps[4]>=timestamps[0] && timestamps[7]<=timestamps[1]){
+                result.reductionGpuMs=double(timestamps[4]-timestamps[0])*timestampMs;
+                for(int q=4;q<7;q++)if(timestamps[q+1]>=timestamps[q])
+                    result.chromaBands[7-q].gpuMs=double(timestamps[q+1]-timestamps[q])*timestampMs;
+                result.chromaBands[0].gpuMs=double(timestamps[1]-timestamps[7])*timestampMs;
+            }else if(!pyramid)result.chromaBands[0].gpuMs=result.kernelMs;
             if (timestamps[3] >= timestamps[2]) {
                 result.residualKernelMs = static_cast<float>(
                         static_cast<double>(timestamps[3] - timestamps[2]) * timestampMs);
@@ -1497,9 +1517,10 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     double flatCount=0,textureCount=0;
     for (std::uint64_t group = 0; group < groupCount; ++group) {
         const float* record = statistics + static_cast<std::size_t>(group) * 56u;
-        for(int i=0;i<12;i++)
-            if(std::isfinite(record[44+i]))
-                result.sampledGains[i]+=std::clamp(double(record[44+i]),0.,1.)/groupCount;
+        for(int i=0;i<12;i++)if(std::isfinite(record[44+i])){
+            double g=std::clamp(double(record[44+i]),0.,1.);
+            result.sampledGains[i]+=(i%3==0?g:g*(2.-g))/groupCount;
+        }
         if(record[37]<.10f){ result.flatAuthority+=record[36]; flatCount++; }
         if(record[37]>.35f){ result.textureAuthority+=record[36]; textureCount++; }
         for (int i = 0; i < 44; ++i) {
@@ -1518,6 +1539,8 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     result.lumaMidAuthority=sums[25]*inversePixels;
     result.lumaStructure=sums[26]*inversePixels;
     const double invGroups=1./double(groupCount);
+    for(int i=0;i<12;i++)if(i%3)
+        result.sampledGains[i]=1.-std::sqrt(std::max(0.,1.-result.sampledGains[i]));
     result.executedLevels=pyramid?3:0;
     result.directionalSupport=sums[32]*invGroups;
     result.crossScale=sums[33]*invGroups;
@@ -1530,7 +1553,14 @@ SpectraResidentColorTransformResult VulkanSpectraResidentDemosaicBackend::execut
     result.bandRg=sums[40]*invGroups;
     result.bandBg=sums[41]*invGroups;
     result.bandAffected=sums[42]*invGroups;
-    if(pyramid)result.bandRetention=sums[43]*invGroups;
+    if(mapped && physicalChromaReady){
+        const auto count=std::uint64_t(request.frameWidth/64)*(request.frameHeight/64);
+        const float* tail=statistics+groupCount*56u;
+        for(std::uint64_t k=0;k<count;k++){
+            for(int j=0;j<=(pyramid?result.chromaLevels.dispatches():0);j++)
+                result.chromaBands[j].add(tail+64*k+16*j);
+        }
+    }
     result.detailReductionMs=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-reductionStart).count();
     result.lumaAffected=sums[27]*inversePixels;

@@ -64,6 +64,16 @@ data class CalibrationProfileBinding(
     val sensorAuthorityId: String get() = provenance.sensorAuthorityId
     val staticCalibrationFingerprint: String get() = provenance.staticCalibrationFingerprint
 
+    val nativeColorKey: String = if (safeForProfileBinding) "$sensorAuthorityId|$staticCalibrationFingerprint" else ""
+
+    fun staticForGains(gains: FloatArray?): FloatArray? {
+        if (!provenance.safeForCalibration) return null
+        fun endpoint(f: List<Float>?, cc: List<Float>?) =
+            RawColorTransformEngine.resolveActualSensorForwardMatrixToLinearSrgb(
+                f?.toFloatArray(), cc?.toFloatArray(), gains).values
+        return endpoint(forwardMatrix2, cameraCalibration2) ?: endpoint(forwardMatrix1, cameraCalibration1)
+    }
+
     val primaryCharacterizationComplete: Boolean
         get() = referenceIlluminant1 != null && validMatrix(colorTransform1) &&
             validMatrix(cameraCalibration1) && validMatrix(forwardMatrix1)

@@ -576,7 +576,7 @@ class SingleFrameRunner(
         exposurePolicySummary: String,
         postShutterStillCaptureUsed: Boolean,
         userShutterTimestampNs: Long,
-        stableAutoWhiteBalance: com.bncam.core.quality.StableWhiteBalanceSnapshot? = null,
+        stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null,
         captureStageListener: CaptureStageListener = CaptureStageListener.NONE,
         onRawProcessingFeedback: (SingleRawProcessingFeedback) -> Unit = {},
         temporaryPreviewPath: String? = null,
@@ -1796,7 +1796,7 @@ class SingleFrameRunner(
             sensorMetadata = anchorFrame.sensorMetadataSnapshot,
             lensHardwareSettings = lensHardwareSettings,
             preferenceSnapshot = capturedSettings.renderPreferences,
-            stableAutoWhiteBalance = stableAutoWhiteBalance
+            stableAutoWhiteBalance = stableAutoWhiteBalance?.forAnchor(anchorFrame.generationId, anchorFrame.timestamp)
         )
         if (enableShotLogger) {
             // SingleFrameRunner previously logged only the narrow libpatcher resolver snapshot.
@@ -3057,6 +3057,12 @@ class SingleFrameRunner(
                     tempFile.writeBytes(watermarkedBytes)
                     val exif = androidx.exifinterface.media.ExifInterface(tempFile.absolutePath)
 
+                    // The developed RAW base JPEG carries sRGB-encoded samples, including
+                    // when a gain map is appended later. Leave HAL/YUV declarations alone.
+                    if (isRawFrameSource) {
+                        exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_COLOR_SPACE,
+                            androidx.exifinterface.media.ExifInterface.COLOR_SPACE_S_RGB.toString())
+                    }
                     exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                     exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL, Build.MODEL)
                     exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SOFTWARE, "BnCam Pro")
@@ -3289,7 +3295,15 @@ class SingleFrameRunner(
             )
 
             if (enableShotLogger) {
-                val framesRejected = max(0, initialAvailableCount - 1)
+                // After a bounded RAW comparison only the output owner is
+                // retained. Its lease count does not describe the original pool.
+                val selectionMetrics = rawDecision?.metrics
+                val eligibleCount = selectionMetrics?.get("rawEligibleCandidateCount") as? Int ?: initialAvailableCount
+                val framesRejected = max(0, eligibleCount - 1)
+                val oldestAge = selectionMetrics?.get("rawOldestScoredAgeMs") as? Double ?: oldestFrameAgeMs
+                val newestAge = selectionMetrics?.get("rawNewestScoredAgeMs") as? Double ?: newestFrameAgeMs
+                val delta = if (rawDecision != null) winningCandidate.deltaMs else selectedDeltaMs
+                val rank = selectionMetrics?.get("rawSelectedQualityRank") as? Int ?: (selectedAnchorRank + 1)
 
                 data class MeteringValidation(
                     val aeRequestedRegionCount: Int,
@@ -3561,7 +3575,7 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "completePairCountAtShutter", completePairCountVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "completedPairCountTotal", completedPairCountTotalVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "ringRetainedCountAtShutter", ringRetainedCountVal.toString())
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesEligible", initialAvailableCount.toString())
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesEligible", eligibleCount.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesScored", evaluatedCount.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesRejectedStale", framesRejectedStaleVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesDroppedByImageReaderMeasured", "false")
@@ -3575,9 +3589,14 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "completePairsOverwritten", framesDroppedByRingBufferVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "framesRejectedGeneration", framesRejectedGenerationVal.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "bufferBackpressureDetected", bufferBackpressureDetectedVal.toString())
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "oldestFrameAgeMs", String.format(Locale.US, "%.1f", oldestFrameAgeMs))
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "newestFrameAgeMs", String.format(Locale.US, "%.1f", newestFrameAgeMs))
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "selectedDeltaMs", String.format(Locale.US, "%.1f", selectedDeltaMs))
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "oldestFrameAgeMs", String.format(Locale.US, "%.1f", oldestAge))
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "newestFrameAgeMs", String.format(Locale.US, "%.1f", newestAge))
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "selectedDeltaMs", String.format(Locale.US, "%.1f", delta))
+                if (selectionMetrics != null) {
+                    shotLogger.recordPipelineEvent("ImageReader / Buffer", "scoredAgeReference", selectionMetrics["rawAgeReference"].toString())
+                    shotLogger.recordPipelineEvent("ImageReader / Buffer", "scoredPoolSize", evaluatedCount.toString())
+                    shotLogger.recordPipelineEvent("ImageReader / Buffer", "selectedStartOrPairMs", String.format(Locale.US, "%.1f", selectedDeltaMs))
+                }
                 shotLogger.recordPipelineEvent("Buffer Health Freshness", "purpose", warmBufferRequirement.purpose)
                 shotLogger.recordPipelineEvent("Buffer Health Freshness", "streamHealthFreshnessWindowMs", String.format(Locale.US, "%.1f", warmBufferRequirement.streamHealthFreshnessWindowMs))
                 shotLogger.recordPipelineEvent("Buffer Health Freshness", "freshCompletePairsAtShutter", if (streamHealthFreshPairCountAtShutter >= 0) streamHealthFreshPairCountAtShutter.toString() else "unavailable_clock_domain")
@@ -3614,7 +3633,7 @@ class SingleFrameRunner(
                 shotLogger.recordPipelineEvent("Thumbnail / URI Lifecycle", "detachedIspLaunchUsed", isRawFrameSource.toString())
 
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "Candidate Frames Analyzed", evaluatedCount.toString())
-                shotLogger.recordPipelineEvent("ImageReader / Buffer", "Selected Anchor Rank", (selectedAnchorRank + 1).toString())
+                shotLogger.recordPipelineEvent("ImageReader / Buffer", "Selected Anchor Rank", rank.toString())
                 shotLogger.recordPipelineEvent("ImageReader / Buffer", "Selected Anchor Timestamp", frameDebugEntries.firstOrNull { it.selectedAnchor }?.timestampNs?.toString() ?: "not recorded")
                 shotLogger.recordPipelineEvent("Renderer Pipeline", "Render Time", "$renderTimeMs ms")
                 if (activeZslFormat == ImageFormat.YUV_420_888) {
@@ -3712,7 +3731,7 @@ class SingleFrameRunner(
                     mergeTimeMs = dngPerformanceStats["totalNativeDngMergeMs"]?.toDoubleOrNull()?.toLong() ?: 0L,
                     framesBuffered = framesInBufferCount,
                     framesRequested = 1,
-                    framesEligible = initialAvailableCount,
+                    framesEligible = eligibleCount,
                     prunedInvalid = rejectedByInvalid,
                     prunedStale = rejectedByStale,
                     prunedDupes = rejectedByDupes,

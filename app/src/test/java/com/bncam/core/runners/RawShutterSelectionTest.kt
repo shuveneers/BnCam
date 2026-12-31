@@ -142,6 +142,14 @@ class RawShutterSelectionTest {
                     assertSame(it.pair, d.analysis.frame)
                     assertSame(it.pair, d.result.selected.candidate.frame)
                     assertEquals("margin_vs_nearest", d.metrics["rawScoreBasis"])
+                    assertEquals(1, d.result.ranked.size)
+                    assertEquals(2, d.metrics["rawEligibleCandidateCount"])
+                    assertEquals(2, d.metrics["rawQualityEvaluatedCandidateCount"])
+                    val firstAge = d.metrics["rawNewestScoredAgeMs"] as Double
+                    val lastAge = d.metrics["rawOldestScoredAgeMs"] as Double
+                    assertEquals(28.0, lastAge - firstAge, .001)
+                    assertEquals(if (profile == "Recency") firstAge else lastAge,
+                        d.metrics["rawAnchorAgeAtShutterMs"] as Double, .001)
                     assertEquals(0, d.metrics["candidateLeaseOutstandingCount"])
                     if (profile == "Balanced") {
                         assertEquals("detail", d.metrics["rawDominantFactor"])

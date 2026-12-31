@@ -15,6 +15,7 @@ namespace {
 RawCameraNativeHueSatProfile makeDualProfile() {
     RawCameraNativeHueSatProfile p{};
     p.profileId = "synthetic/oem/physical-lens";
+    p.bindingKey = p.profileId + "|static";
     p.sourcePriority = 300;
     p.calibrationIlluminant1 = 17; // Standard A
     p.calibrationIlluminant2 = 21; // D65
@@ -78,9 +79,9 @@ int main() {
 
     const RawCameraProfileRegistrySnapshot registry{{profile}, 7};
     const auto resolution = resolveRawCameraColorProfile(
-            registry, {profile.discoveryEffectiveCcm, currentWb});
+            registry, {profile.discoveryEffectiveCcm, currentWb, profile.bindingKey});
     assert(resolution.ready);
-    assert(resolution.status == "READY_DUAL_ILLUMINANT_ADAPTIVE_HUESATMAP");
+    assert(resolution.status == "READY_DUAL_ILLUMINANT_DNG_CHARACTERIZATION");
     assert(std::abs(resolution.sceneCctKelvin - 5000.0f) < 80.0f);
     assert(resolution.hueSatWeightFirst > 0.0f && resolution.hueSatWeightFirst < 1.0f);
     assert(resolution.hueSatWeightSecond > 0.0f && resolution.hueSatWeightSecond < 1.0f);
@@ -117,9 +118,9 @@ int main() {
             resolution.ready,
             blended.productEligible(),
             forward.ready && domain.ready,
-            true
+            true, blended.productEligible(), true
     });
-    assert(ownership.owner == RawCameraColorCharacterizationOwner::CALIBRATED_HUESATMAP);
+    assert(ownership.owner == RawCameraColorCharacterizationOwner::CALIBRATED_DNG_PROFILE);
     assert(ownership.calibratedHueSatMapApply);
     assert(!ownership.legacyPresentationApply);
     assert(!ownership.failClosed);

@@ -642,6 +642,15 @@ struct YuvPostProcessingStats {
     float yuvOutputContrastRatio = 0.0f;
 };
 
+static float srgbToLinearComponent(float c) {
+    return c < 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static float linearToSrgbComponent(float c) {
+    c = std::clamp(c, 0.0f, 1.0f);
+    return c < 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+}
+
 void applyYuvProfileRgbAdjustments(
         cv::Mat& bgrMat,
         const NativeRenderQualityConfig& qualityConfig
@@ -659,14 +668,24 @@ void applyYuvProfileRgbAdjustments(
             std::abs(qualityConfig.profileColorSaturation) > 1.0e-4f ||
             std::abs(qualityConfig.profileColorContrast) > 1.0e-4f;
     if (!awbActive && !profileColorActive) return;
+    // The fallback source is 8-bit. Sample the transfer once per code instead of
+    // evaluating six power functions for every full-resolution pixel.
+    std::array<cv::Vec3f, 256> wbTable{};
+    for (int i = 0; i < 256; ++i) {
+        const float b = i / 255.0f, g = b, r = b;
+        wbTable[i] = awbActive ? cv::Vec3f(
+                linearToSrgbComponent(srgbToLinearComponent(b) * wbB),
+                linearToSrgbComponent(srgbToLinearComponent(g) * wbG),
+                linearToSrgbComponent(srgbToLinearComponent(r) * wbR)) : cv::Vec3f(b, g, r);
+    }
 
     cv::parallel_for_(cv::Range(0, bgrMat.rows), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             cv::Vec3b* row = bgrMat.ptr<cv::Vec3b>(y);
             for (int x = 0; x < bgrMat.cols; ++x) {
-                float b = std::clamp((row[x][0] / 255.0f) * wbB, 0.0f, 1.0f);
-                float g = std::clamp((row[x][1] / 255.0f) * wbG, 0.0f, 1.0f);
-                float r = std::clamp((row[x][2] / 255.0f) * wbR, 0.0f, 1.0f);
+                float b = wbTable[row[x][0]][0];
+                float g = wbTable[row[x][1]][1];
+                float r = wbTable[row[x][2]][2];
                 if (profileColorActive) {
                     applyBncamProfileColorManagement(r, g, b, qualityConfig);
                 }
@@ -1616,7 +1635,7 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         jint lensShadingColumns,
         jint lensShadingRows,
         jintArray lensShadingActiveRectArray,
-        jboolean preserveExactWb
+        jboolean preserveExactWb, jboolean manualMatrix, jstring colorBindingKey, jboolean pairedColor
 ) {
     auto* buffer = reinterpret_cast<AHardwareBuffer*>(
             static_cast<std::uintptr_t>(retainedHardwareBuffer));
@@ -1660,6 +1679,9 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
     }
 
     RawPreviewParameters parameters{};
+    parameters.quality.manualMatrix = manualMatrix == JNI_TRUE;
+    parameters.colorBindingKey = getJniString(env, colorBindingKey);
+    parameters.pairedColor = pairedColor == JNI_TRUE;
     parameters.preserveExactWb = preserveExactWb == JNI_TRUE;
     parameters.sourceFormat = sourceFormat;
     parameters.cfaPattern = std::clamp(static_cast<int>(cfaPattern), 0, 3);
@@ -1672,6 +1694,14 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         env->GetFloatArrayRegion(physicalGreenNoiseSoArray, 0, 3, noise);
         parameters.physicalGreenNoiseS = std::isfinite(noise[0]) ? std::max(0.0f, noise[0]) : 0.0f;
         parameters.physicalGreenNoiseO = std::isfinite(noise[1]) ? std::max(0.0f, noise[1]) : 0.0f;
+        if (env->GetArrayLength(physicalGreenNoiseSoArray) >= 7) {
+            jfloat rb[4]{};
+            env->GetFloatArrayRegion(physicalGreenNoiseSoArray, 3, 4, rb);
+            parameters.colorNoiseSo = {rb[0],rb[1],noise[0],noise[1],rb[2],rb[3]};
+            parameters.colorNoiseAvailable = noise[2] > 0.f && std::all_of(
+                    parameters.colorNoiseSo.begin(),parameters.colorNoiseSo.end(),
+                    [](float x){ return std::isfinite(x) && x >= 0.f; });
+        }
         parameters.physicalNoiseConfidence = std::isfinite(noise[2])
                 ? std::clamp(static_cast<float>(noise[2]), 0.0f, 1.0f) : 0.0f;
     }
@@ -1826,7 +1856,7 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
             PHYSICAL_AWB_DIAGNOSTICS_START_INDEX + PHYSICAL_AWB_DIAGNOSTICS_COUNT;
     constexpr int SPATIAL_EXPOSURE_DIAGNOSTICS_COUNT = 12;
     constexpr int EXPANDED_RESULT_SIZE =
-            SPATIAL_EXPOSURE_DIAGNOSTICS_START_INDEX + SPATIAL_EXPOSURE_DIAGNOSTICS_COUNT;
+            SPATIAL_EXPOSURE_DIAGNOSTICS_START_INDEX + SPATIAL_EXPOSURE_DIAGNOSTICS_COUNT + 2;
     jint expandedValues[EXPANDED_RESULT_SIZE]{};
     std::copy(std::begin(values), std::end(values), std::begin(expandedValues));
     expandedValues[43] = rendered.analysisNv21Width;
@@ -1939,6 +1969,8 @@ Java_com_bncam_core_engine_ImageUtils_renderRawPreviewNative(
         expandedValues[exposureIndex++] = static_cast<jint>(
                 std::lround((std::isfinite(value) ? value : 0.0f) * 1000000.0f));
     }
+    expandedValues[exposureIndex++] = static_cast<jint>(std::lround(rendered.appliedWhitePoint * 1e6f));
+    expandedValues[exposureIndex++] = static_cast<jint>(std::lround(rendered.whitePointMidProbe * 1e6f));
     jintArray result = env->NewIntArray(EXPANDED_RESULT_SIZE);
     if (result != nullptr) env->SetIntArrayRegion(result, 0, EXPANDED_RESULT_SIZE, expandedValues);
     return result;
@@ -3274,6 +3306,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jstring masterStorageContractString,
         jfloatArray wbGainsArray,
         jboolean wbFromMetadata,
+        jboolean recentColorPair, jboolean manualMatrix,
         jfloat awbCalibrationAuthority,
         jboolean awbExplicitDevelopedAuthority,
         jboolean awbManualGreenSplitAuthority,
@@ -3281,6 +3314,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
         jboolean colorMatrixFromMetadata,
         jboolean spectraProcessingEnabled,
         jdoubleArray physicalNoiseSoArray,
+        jstring colorBindingKey,
         jstring refinementSensor,
         jstring refinementSource,
         jlong refinementTimestamp,
@@ -3392,6 +3426,8 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
             profileColorSaturation, profileColorContrast,
             profileDetailAmount, profileDetailRadius, profileDetailDetail, profileDetailMasking
     );
+    qualityConfig.recentColorPair = recentColorPair == JNI_TRUE;
+    qualityConfig.manualMatrix = manualMatrix == JNI_TRUE;
     qualityConfig.photographic = readPhotoPlan(env, photographicArray);
     qualityConfig.ultraHdrGainmapEnabled = ultraHdrGainmapEnabled == JNI_TRUE;
     if (portraitEffectEnabledFlag == JNI_TRUE && portraitMaskBuffer != nullptr &&
@@ -3417,6 +3453,7 @@ Java_com_bncam_core_engine_ImageUtils_renderJpegFromMasterNative(
     }
 
     IspFrameMetadata meta;
+    meta.colorBindingKey = getJniString(env, colorBindingKey);
     meta.refinementSensor=getJniString(env,refinementSensor,"");
     meta.refinementSource=getJniString(env,refinementSource,"unknown");
     meta.refinementTimestamp=refinementTimestamp;

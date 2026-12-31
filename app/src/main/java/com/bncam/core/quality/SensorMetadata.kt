@@ -128,7 +128,8 @@ data class SensorMetadata(
     val characteristicsSourceId: String,
     val calibrationSourceId: String,
     val logicalMetadataFallbackUsed: Boolean = false,
-    val foreignSensorMetadataUsed: Boolean = false
+    val foreignSensorMetadataUsed: Boolean = false,
+    val flashFired: Boolean = false
 ) {
     // Compatibility accessors for existing ring/runners. The uniform fields above remain the only
     // stored values; these accessors never add defaults.

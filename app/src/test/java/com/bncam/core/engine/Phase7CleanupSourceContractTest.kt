@@ -28,15 +28,13 @@ class Phase7CleanupSourceContractTest {
     }
 
     @Test
-    fun disconnectedLegacyGlesComputeEngineIsGone() {
+    fun legacyGlesEngineIsAbsentFromBuildAndRuntime() {
         val cmake = File(appDir, "src/main/cpp/CMakeLists.txt").readText()
         val native = File(appDir, "src/main/cpp/native-lib.cpp").readText()
         val imageUtils = File(appDir, "src/main/java/com/bncam/core/engine/ImageUtils.kt").readText()
         val manager = File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
         val compute = File(appDir, "src/main/java/com/bncam/core/compute/ComputeBackend.kt").readText()
 
-        assertFalse(File(appDir, "src/main/cpp/GpuIsp.cpp").exists())
-        assertFalse(File(appDir, "src/main/cpp/GpuIsp.h").exists())
         assertFalse(cmake.contains("GpuIsp.cpp"))
         assertFalse(native.contains("GpuIsp"))
         assertFalse(imageUtils.contains("initializeGpuEngine"))

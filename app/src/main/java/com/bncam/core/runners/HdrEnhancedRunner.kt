@@ -13,7 +13,6 @@ import com.bncam.core.debug.ShotLogger
 import com.bncam.core.engine.FocusCaptureContext as EngineFocusCaptureContext
 import com.bncam.core.engine.LensInfo
 import com.bncam.core.output.CaptureSubmissionResult
-import com.bncam.core.quality.StableWhiteBalanceSnapshot
 import com.bncam.data.profile.CameraProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,7 +49,7 @@ class HdrEnhancedRunner(
         meteringPolicySummary: String,
         exposurePolicySummary: String,
         postShutterStillCaptureUsed: Boolean,
-        stableAutoWhiteBalance: StableWhiteBalanceSnapshot? = null,
+        stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null,
         captureStageListener: CaptureStageListener = CaptureStageListener.NONE,
         onRawProcessingFeedback: (MultiRawProcessingFeedback) -> Unit = {},
         temporaryPreviewPath: String? = null,

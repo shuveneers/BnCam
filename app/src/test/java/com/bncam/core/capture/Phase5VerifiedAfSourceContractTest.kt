@@ -41,12 +41,9 @@ class Phase5VerifiedAfSourceContractTest {
 
     @Test
     fun explicitTouchGuardBlocksBackgroundAfRegionOwnersUntilRestore() {
-        val manager = File(appDir, "src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
-        assertTrue(manager.contains("private var explicitTouchFocusActive: Boolean = false"))
-        assertTrue(manager.contains("if (explicitTouchFocusActive) return"))
-        assertTrue(manager.contains("!_isAeAfLocked.value && !explicitTouchFocusActive"))
-        val restore = manager.substringAfter("private fun restoreConfiguredAutoFocusOwned()")
-            .substringBefore("fun triggerContinuousAutoFocus()")
-        assertTrue(restore.contains("explicitTouchFocusActive = false"))
+        val tap = com.bncam.core.engine.FocusOwnershipState(com.bncam.core.engine.FocusOwner.TAP)
+        assertTrue(tap.explicitUserOwner)
+        assertFalse(tap.facePriorityMayOwn)
+        assertTrue(tap.copy(owner = com.bncam.core.engine.FocusOwner.AUTO).facePriorityMayOwn)
     }
 }

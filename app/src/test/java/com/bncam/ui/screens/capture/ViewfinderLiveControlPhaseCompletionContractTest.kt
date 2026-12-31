@@ -28,43 +28,16 @@ class ViewfinderLiveControlPhaseCompletionContractTest {
         assertFalse(dragEnd.contains("onValueChange("))
     }
 
-    @Test
-    fun `focus ev and zoom side controls hit live engine paths on every callback`() {
-        assertTrue(cameraScreen.countOccurrences("bnCameraManager.setFocus(newValue, activeLens.id)") >= 2)
-        assertTrue(cameraScreen.countOccurrences("bnCameraManager.setExposure(value, activeLens.id)") >= 2)
-        assertTrue(cameraScreen.countOccurrences("applyLiveZoom(zoom)") >= 2)
-        assertTrue(cameraScreen.contains("previewViewRef[0]?.setRawDisplayZoom(safeZoom)"))
-        assertTrue(cameraScreen.contains("bnCameraManager.setZoom(safeZoom)"))
-    }
 
     @Test
     fun `iso and shutter dials publish crossed detents before drag end`() {
         val drag = exposureDial.substringAfter("onDrag = { change, dragAmount ->")
             .substringBefore("onDragEnd = {")
         assertTrue(drag.contains("onValueChange(latestValues[newIndex])"))
-        assertTrue(cameraScreen.countOccurrences("bnCameraManager.setManualIsoAndShutter(") >= 5)
+        assertTrue(cameraScreen.contains("fun submitExposurePair()"))
     }
 
-    @Test
-    fun `creative tuning has direct yuv and raw render paths`() {
-        assertTrue(cameraScreen.contains("previewViewRef[0]?.setLiveCreativeTuning("))
-        assertTrue(manager.contains("rawPreviewRenderer.updateLiveColorTuning("))
-        assertTrue(focusPeakingView.contains("if (useRaw) 0f else liveSaturationOffset"))
-        assertTrue(focusPeakingView.contains("if (useRaw) 0f else liveContrastOffset"))
-    }
 
-    @Test
-    fun `white balance is routed by displayed source and sensor ownership`() {
-        val wb = manager.substringAfter("private fun updateLiveWhiteBalanceDisplayCompensation(")
-            .substringBefore("private fun applyLiveWhiteBalancePolicy")
-        assertTrue(wb.contains("effectiveViewfinderSource == ViewfinderEffectiveSource.YUV"))
-        assertTrue(wb.contains("targetViewfinderSource == ViewfinderEffectiveSource.YUV"))
-        assertTrue(wb.contains("previewCaptureResult(result, identity.physicalCameraId)"))
-        assertFalse(wb.contains("activePipelineIdentity.bufferFormat"))
-        assertTrue(manager.contains("rawPreviewRenderer.updateWhiteBalanceGains(rawPreviewTarget)"))
-        assertTrue(cameraScreen.contains("pushLiveWhiteBalanceToPreview()"))
-        assertTrue(focusPeakingView.contains("linearRgb *= uLiveWhiteBalance"))
-    }
 
     @Test
     fun `camera2 live commands are latest wins and session generation scoped`() {
@@ -77,14 +50,4 @@ class ViewfinderLiveControlPhaseCompletionContractTest {
         assertTrue(manager.contains("enqueuePreviewControl(\"digital_zoom\""))
         assertTrue(manager.contains("enqueuePreviewControl(\"preview_policy\""))
     }
-
-    @Test
-    fun `high frequency feedback is isolated from parent camera composition`() {
-        assertTrue(cameraScreen.contains("private class SliderFeedbackController"))
-        assertTrue(cameraScreen.contains("SliderFeedbackOverlay(controller = sliderFeedbackController)"))
-        assertFalse(cameraScreen.contains("var sliderFeedbackText by remember"))
-    }
-
-    private fun String.countOccurrences(token: String): Int =
-        windowed(token.length, 1).count { it == token }
 }

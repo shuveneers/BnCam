@@ -174,6 +174,8 @@ struct RawPreviewGpuResult {
     float gtmLowerMidLift = 0.0f;
     float gtmContrastStrength = 0.10f;
     float gtmDynamicRangePressure = 0.0f;
+    float appliedWhitePoint = 0.0f;
+    float whitePointMidProbe = 0.0f;
     float ltmStrength = 0.05f;
     float ltmMaxLiftEv = 0.18f;
     float ltmMaxCompressEv = 0.08f;

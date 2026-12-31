@@ -19,6 +19,8 @@ struct Pyramid {
     std::function<vec3(int,int)> source;
     struct Node { vec3 signal{},shift{},gain{}; float texture=0; };
     std::vector<Node> nodes;
+    int redLevels=3,blueLevels=3;
+    int depth(int c){return c==1?redLevels:blueLevels;}
     vec3 node(int k){return nodes[k].signal;}
     vec3 shift(int k){return nodes[k].shift;}
     void saveMean(int k,vec3 p){nodes[k].signal=p;}
@@ -42,6 +44,27 @@ struct Pyramid {
 #define lumaOn (pc.cfaEvidence1.y>0.0)
 #define chromaOn (pc.cfaEvidence1.w>0.0)
 vec3 zero3(){return vec3(0);}
+int depth(int c){return int(c==1?pc.residualColumns:pc.residualRows);}
+// One stratified sample per complete 64x64 region. Full and coarse lanes
+// own disjoint words. The observer never reads its own output on device.
+void chromaRecord(int x,int y,int side,int band,vec4 variance,vec2 before,
+                  vec2 correction,vec2 gain,float protection,float edge,float flatness,vec2 synthesized){
+    int stepSize=64/side;
+    int tileX=x/stepSize,tileY=y/stepSize;
+    if(tileX>=width/64||tileY>=height/64)return;
+    int seed=(tileX*13+tileY*7);
+    if(x%stepSize!=(stepSize/4+seed%(stepSize/2))||
+       y%stepSize!=(stepSize/4+(seed*3+1)%(stepSize/2)))return;
+    int k=56*((width+15)/16)*((height+15)/16)+64*(tileY*(width/64)+tileX)+band*16;
+    colorStats[k]=variance.y;colorStats[k+1]=variance.z;colorStats[k+2]=variance.w;
+    colorStats[k+3]=before.x;colorStats[k+4]=before.y;
+    colorStats[k+5]=correction.x;colorStats[k+6]=correction.y;
+    colorStats[k+7]=gain.x;colorStats[k+8]=gain.y;
+    colorStats[k+9]=protection;colorStats[k+10]=edge;colorStats[k+11]=flatness;
+    colorStats[k+12]=float(length(correction)>1e-7);
+    colorStats[k+13]=float(variance.y>0.0 && variance.z>0.0);
+    colorStats[k+14]=synthesized.x;colorStats[k+15]=synthesized.y;
+}
 float packPair(vec2 p){return uintBitsToFloat(packHalf2x16(clamp(p,vec2(-65504),vec2(65504))));}
 vec2 unpackPair(int i){return unpackHalf2x16(floatBitsToUint(residualCandidates[i]));}
 vec3 node(int k){return vec3(residualCandidates[4*k],unpackPair(4*k+1));}
@@ -105,8 +128,8 @@ void reduceBand(int level,int x,int y){
 float lineEvidence(float a,float b,float c,float v){
     float mean=(a+b+c)/3.f;
     float scatter=(sqBand(a-mean)+sqBand(b-mean)+sqBand(c-mean))*.5f;
-    float coherentEnergy=max(0.f,mean*mean-scatter/3.f-.25f*v);
-    return coherentEnergy/(coherentEnergy+scatter+.25f*v);
+    float coherenceEnergy=max(0.f,mean*mean-scatter/3.f-.25f*v);
+    return coherenceEnergy/(coherenceEnergy+scatter+.25f*v);
 }
 void reconstructBand(int level,int x,int y){
     int side=4<<level,w=width/side,h=height/side;
@@ -139,6 +162,22 @@ void reconstructBand(int level,int x,int y){
         float detrended=max(0.f,scatter-(sx*sx+sy*sy)/6.f);
         protection=rampBand((detrended/(6.f*v[0])-1.5f)/2.f);
     }
+    // Bound the correlation footprint using the measured dispersion in both
+    // opponent axes. The smaller of the two curvatures suppresses the response
+    // of a single edge. Fixed kernels already include demosaic correlation.
+    vec4 rangeNoise=v;
+    if(chromaOn){
+        float diffuse=0.f;
+        for(int c=1;c<3;c++){
+            float xx=sqBand(u[c]-.5f*(ul[c]+ur[c]))+sqBand(d[c]-.5f*(dl[c]+dr[c]));
+            float yy=sqBand(a[c]-.5f*(ul[c]+dl[c]))+sqBand(b[c]-.5f*(ur[c]+dr[c]));
+            diffuse+=min(xx,yy)/max(1e-12f,6.f*v[c]);
+        }
+        // A reconstruction footprint can span neighbouring nodes, never
+        // assume white samples when this conflicts with local evidence.
+        float factor=1.f+min(5.f,max(0.f,diffuse-1.f))*(1.f-.65f*evidence[3]);
+        for(int c=1;c<4;c++)rangeNoise[c]*=factor;
+    }
     vec3 prediction=zero3(),parent=zero3(),support=zero3();
     int pk=offsetOf(level+1)+(y/2)*pw+x/2;
     vec3 coarse=node(pk);
@@ -149,12 +188,14 @@ void reconstructBand(int level,int x,int y){
         if(level<2)correction=shift(q);
         float wgt=(i==0?.75f:.25f)*(j==0?.75f:.25f);
         for(int c=0;c<3;c++){
-            float allowed=wgt*transfer(p,tapValue,v,c);
+            float allowed=wgt*transfer(p,tapValue,rangeNoise,c);
             prediction[c]+=wgt*tapValue[c];
             support[c]+=allowed;
             parent[c]+=allowed*correction[c];
         }
     }
+    vec3 rejected=zero3();
+    float protectedDetail=0.f,edgeEvidence=0.f,flatness=1.f;
     for(int c=0;c<3;c++){
         if((c==0?!lumaOn:!chromaOn)||!(v[c]>1e-14f&&noise[c]>1e-14f))continue;
         float z=p[c],n=v[c],bandNoise=noise[c],detail=z-prediction[c];
@@ -178,7 +219,50 @@ void reconstructBand(int level,int x,int y){
         float curvature=(ht*ht+hx*hx+hb*hb+vl*vl+hy*hy+vr*vr)/9.f;
 #ifdef __cplusplus
         using bncam::residual::bandGain;
+        using bncam::residual::supportedNoiseTrust;
 #endif
+        if(c!=0){
+            if(level>=depth(c)||!(trust[3]>0.f))continue;
+            // Detrend the 3x3 covariance: an affine ramp is exactly reproduced
+            // by the parent predictor. Its energy is not a noise measurement.
+            float mean=(z+a[c]+b[c]+u[c]+d[c]+ul[c]+ur[c]+dl[c]+dr[c])/9.f;
+            float sx=ur[c]+b[c]+dr[c]-ul[c]-a[c]-dl[c];
+            float sy=dl[c]+d[c]+dr[c]-ul[c]-u[c]-ur[c];
+            float plane=max(0.f,(sqBand(z-mean)+sqBand(a[c]-mean)+sqBand(b[c]-mean)
+                +sqBand(u[c]-mean)+sqBand(d[c]-mean)+sqBand(ul[c]-mean)+sqBand(ur[c]-mean)
+                +sqBand(dl[c]-mean)+sqBand(dr[c]-mean)-(sx*sx+sy*sy)/6.f)/6.f);
+            // Recover some unmodelled correlation only when both orthogonal
+            // stencils show diffuse excess. Never learn variance from one line.
+            float isotropic=min(signalX,signalY)/1.5f;
+            float coherence=max(cx,cy);
+            float extra=max(rangeNoise[c]-n,min(5.f*n,min(2.f*isotropic,max(0.f,plane-n)))
+                                   *(1.f-coherence*coherence));
+            float adjusted=n+extra;
+            float expected=bandNoise*(adjusted/n);
+            float excess=max(0.f,plane-1.6f*adjusted);
+            float persistence=rampBand((detail*coarseResidual/expected-3.f)/6.f);
+            float ridge=coherence*coherence*rampBand((max(signalX,signalY)/adjusted-.5f)/4.f);
+            float boundary=rampBand(((sx*sx+sy*sy)/(6.f*adjusted)-6.f)/18.f);
+            float structure=max(boundary,max(ridge,persistence));
+            float visible=expected/(expected+1.e-7f);
+            float consistency=clamp(evidence[c],0.f,1.f);
+            float smoothRegion=(1.f-structure)*expected/(expected+excess);
+            float verified=supportedNoiseTrust(trust[3],support[c],smoothRegion);
+            float reliability=sqrt(verified)*(.85f+.15f*consistency);
+            float shrink=visible*reliability*expected/(expected+excess);
+            // Parent agreement in joint covariance distance protects chromatic
+            // edges even if luma is constant. Do not lift across a rejected edge.
+            float local=support[c]*(1.f-structure);
+            float amount=local*shrink;
+            float limit=3.f*sqrt(expected);
+            rejected[c]=amount*clamp(detail,-limit,limit);
+            delta[c]=(1.f-structure)*parent[c]-rejected[c];
+            gains[c]=amount*min(1.f,limit/max(1e-10f,abs(detail)));
+            protectedDetail=max(protectedDetail,max(ridge,persistence));
+            edgeEvidence=max(edgeEvidence,max(boundary,1.f-support[c]));
+            flatness=min(flatness,smoothRegion);
+            continue;
+        }
         float gain=bandGain(detail,coarseResidual,curvature,n,bandNoise,
                 clamp(c==0?trust[2]:trust[3],0.f,1.f),clamp(evidence[c],0.f,1.f),
                 evidence[3],texture,c==0?protection:0.f,support[c],level);
@@ -189,18 +273,27 @@ void reconstructBand(int level,int x,int y){
         delta[c]=parent[c]-applied;
         gains[c]=clamp(applied*detail/(detail*detail+1e-15f),0.f,1.f);
     }
+#ifndef __cplusplus
+    chromaRecord(x,y,side,level+1,noise,p.yz-prediction.yz,-rejected.yz,
+                 gains.yz,protectedDetail,edgeEvidence,flatness,delta.yz);
+#endif
     saveShift(k,delta,gains,level,x,y,protection);
 }
 // Pixel-centred synthesis using the 4x4 band. The two fine stencils are
 // independent of this lift. No corrected pixel enters any range weight.
 #ifdef __cplusplus
-vec3 liftBand(int x,int y,vec3 p,vec4 noise,float& protect){
+vec3 liftBand(int x,int y,vec3 p,vec4 noise,float& protect,vec3 fine={},vec3 join={}){
 #else
-vec3 liftBand(int x,int y,vec3 p,vec4 noise,out float protect){
+vec3 liftBand(int x,int y,vec3 p,vec4 noise,out float protect,vec3 fine,vec3 join){
 #endif
     protect=0.f;
     vec3 sum=zero3();
+    // Do not import a valid neighbour's correction into a missing local model.
+    bool validChroma=chromaOn && noise[1]>0.f && noise[2]>0.f &&
+        noise[1]<1.e30f && noise[2]<1.e30f &&
+        abs(noise[3])<=1.00001f*sqrt(noise[1]*noise[2]) && field(x,y,1)[3]>0.f;
     int w=width/4,h=height/4;
+    if(w==0||h==0)return sum;
     float fx=(float(x)+.5f)*.25f-.5f,fy=(float(y)+.5f)*.25f-.5f;
     int ix=int(floor(fx)),iy=int(floor(fy));
     fx-=float(ix);fy-=float(iy);
@@ -209,8 +302,15 @@ vec3 liftBand(int x,int y,vec3 p,vec4 noise,out float protect){
         vec3 q=node(k),v=shift(k);
         float weight=(i==0?1.f-fx:fx)*(j==0?1.f-fy:fy);
         protect+=weight*guardAt(k);
-        float wy=weight*transfer(p,q,noise,0),wc=weight*transfer(p,q,noise,1);
-        sum[0]+=wy*v[0];sum[1]+=wc*v[1];sum[2]+=wc*v[2];
+        sum[0]+=weight*transfer(p,q,noise,0)*v[0];
+        if(!validChroma)continue;
+        float wc=weight*transfer(p,q,noise,1);
+        // Bridge the 5x5 mean to the 4px pyramid. Mix estimates of the same
+        // signal, never subtract a second copy of the fine innovation.
+        for(int c=1;c<3;c++){
+            float blend=depth(c)>0?clamp(join[c],0.f,1.f):0.f;
+            sum[c]+=wc*(v[c]+blend*(q[c]-p[c]-fine[c]));
+        }
     }
     protect=clamp(protect,0.f,1.f);
     return sum;

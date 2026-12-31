@@ -1020,6 +1020,11 @@ class SettingsRepository(private val context: Context) {
         if (updated.isEmpty()) preferences.remove(key) else preferences[key] = updated
     }
 
+    internal fun photographicFlow(profileId: String) = context.dataStore.data.map { preferences ->
+        val values = ProfilePreferences.read(preferences, profileId, LibpatcherProfileResolver.renderSpecs, false)
+        LibpatcherProfileResolver.photographic(profileId, values)
+    }.distinctUntilChanged()
+
     internal suspend fun readRenderSnapshot(profileId: String): Pair<ProfileSettingsSnapshot, LensAwbCalibrationSettings> {
         val awb = ProfileAwbCalibrationSettingsStore(context)
         var prefs = context.dataStore.data.first()

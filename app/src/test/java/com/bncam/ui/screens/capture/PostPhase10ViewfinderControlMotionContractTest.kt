@@ -12,13 +12,14 @@ class PostPhase10ViewfinderControlMotionContractTest {
     }
 
     @Test
-    fun focusEvAndZoomUseInterpolatedActuatorPaths() {
+    fun focusAndEvSubmitDirectlyWhileZoomRemainsAnimated() {
         val source = source()
-        assertTrue(source.contains("focusActuator.animateTo"))
-        assertTrue(source.contains("evActuator.animateTo"))
+        assertTrue(source.contains("bnCameraManager.setFocus(manualFocusDistance, activeLens.id)"))
+        assertTrue(source.contains("bnCameraManager.setExposure(value, activeLens.id)"))
         assertTrue(source.contains("zoomActuator.animateTo"))
         assertFalse(source.contains("currentZoomLevel = (currentZoomLevel * zoomMultiplier)"))
-        assertFalse(source.contains("bnCameraManager.setFocus(newValue, activeLens.id)"))
+        assertFalse(source.contains("focusActuator.animateTo"))
+        assertFalse(source.contains("evActuator.animateTo"))
     }
 
     @Test
@@ -26,7 +27,7 @@ class PostPhase10ViewfinderControlMotionContractTest {
         val source = source()
         assertTrue(source.contains("FullWidthExposureDial"))
         assertTrue(source.contains("FullWidthFocalLengthDial"))
-        assertTrue(source.contains("14f, 18f, 23f, 28f, 35f, 50f, 70f, 85f"))
+        assertTrue(source.contains("sensorStops = globalZoomSensorStops"))
         assertTrue(source.contains("pendingPinchLensId"))
         assertTrue(source.contains("onLensSelected(targetLens)"))
     }

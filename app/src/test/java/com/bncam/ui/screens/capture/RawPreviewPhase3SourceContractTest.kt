@@ -18,31 +18,29 @@ class RawPreviewPhase3SourceContractTest {
         assertTrue(manager.contains("override fun onCaptureBufferLost("))
         assertTrue(manager.contains("CANONICAL_RAW_RING"))
         assertTrue(manager.contains("CUSTOM_RAW_PREVIEW"))
-        assertTrue(manager.contains("event=CAPTURE_BUFFER_LOST"))
-        assertTrue(manager.contains("CAMERA2 BUFFER LOST"))
-        assertTrue(manager.contains("wasImageCaptured=${'$'}{failure.wasImageCaptured}"))
+        assertTrue(manager.contains("CAMERA2_CAPTURE_BUFFER_LOST"))
+        assertTrue(manager.contains("wasImageCaptured=${'$'}{failure.wasImageCaptured()}"))
     }
 
     @Test
     fun customRawReaderIsNotPhysicallyClosedWhileActiveSessionMayOwnItsSurface() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        val closeHelper = manager.substringAfter("private fun closeCustomRawPreviewReader")
-            .substringBefore("private fun retireReaderAfterOwningSession")
-        assertFalse(closeHelper.contains("reader.close()"))
-        assertTrue(closeHelper.contains("retireReaderAfterOwningSession"))
-        assertTrue(manager.contains("deferredReaderRetirements"))
-        assertTrue(manager.contains("releaseDeferredReadersForSession(session)"))
-        assertTrue(manager.contains("session_onClosed"))
+        val retirement = manager.substringAfter("private fun closeRetiredImageReader(")
+            .substringBefore("private fun closeCustomRawPreviewReader(")
+        assertTrue(retirement.contains("readerOwningSessions[reader]"))
+        assertTrue(retirement.contains("retiringImageReaders[reader] = reason"))
+        assertTrue(retirement.contains("owners?.remove(session)"))
+        assertTrue(retirement.contains("if (owners.isNullOrEmpty())"))
+        val closed = manager.substringAfter("override fun onClosed(session: CameraCaptureSession)")
+        assertTrue(closed.contains("releaseSessionOutputOwnership(session)"))
     }
 
     @Test
-    fun customRawPostStartStallFallsBackOnlyWhenCanonicalRawIsStillAlive() {
+    fun stalledCustomProducerRelinquishesDisplay() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        assertTrue(manager.contains("checkCustomRawPreviewLiveness"))
-        assertTrue(manager.contains("maxOf(1_000_000_000L, expectedIntervalNs * 6L)"))
-        assertTrue(manager.contains("canonicalAgeNs > stallThresholdNs"))
-        assertTrue(manager.contains("disableCustomRawPreviewForGeneration"))
-        assertTrue(manager.contains("customRawPreviewDisabledGeneration != generation"))
-        assertTrue(manager.contains("lastCanonicalRawFrameElapsedNs"))
+        val watchdog = manager.substringAfter("val freshCompleteFrames = ringBuffer.freshMetadataCompleteFrameCount(")
+        assertTrue(watchdog.contains("!isCustomRawPreviewFresh(sessionGeneration, watchdogNowNs)"))
+        assertTrue(watchdog.contains("disableCustomRawPreviewForGeneration("))
+        assertTrue(watchdog.contains("custom_stream_stalled_after_ready"))
     }
 }

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.dng
+*.raw
+*.jpg
+*.npz
+*.raw10
+*.raw16
+report.html
+panels*

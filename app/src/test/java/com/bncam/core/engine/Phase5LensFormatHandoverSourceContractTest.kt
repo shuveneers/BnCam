@@ -109,19 +109,18 @@ class Phase5LensFormatHandoverSourceContractTest {
     @Test
     fun `display handover keeps last known good frame until exact target frame`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        val camera = source("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
+        val report = manager.substringAfter("fun reportViewfinderFramePresented(")
+            .substringBefore("fun reportViewfinderPresentationFailure(")
+        assertTrue(report.contains("generation != targetViewfinderGeneration"))
+        assertTrue(report.contains("source != targetViewfinderSource"))
+        assertTrue(report.contains("FIRST_PRESENTED_RAW_FRAME"))
+        assertTrue(report.contains("FIRST_PRESENTED_YUV_FRAME"))
+        assertTrue(report.contains("commitViewfinderDisplayTransition(source, generation, reason)"))
         val view = source("src/main/java/com/bncam/ui/screens/capture/FocusPeakingView.kt")
-
-        assertTrue(manager.contains("PendingViewfinderDisplayTransition"))
-        assertTrue(manager.contains("targetViewfinderGeneration"))
-        assertTrue(manager.contains("FIRST_VALID_RAW_VULKAN_FRAME"))
-        assertTrue(manager.contains("surfaceTimestampNs < pending.firstProducerTimestampNs"))
-        assertTrue(manager.contains("FIRST_VALID_YUV_SURFACE_FRAME"))
-        assertTrue(camera.contains("val previewSurfaceOwnerKey = \"persistent_camera_viewfinder\""))
-        val transition = camera.substringAfter("// 1B. CAMERA TARGET TRANSITION").substringBefore("// 2. SOFT RESET")
-        assertFalse(transition.contains("clearPreviewForCameraTransition()"))
-        assertTrue(view.contains("if (source == ViewfinderEffectiveSource.YUV)"))
-        assertTrue(view.contains("submitRawPreviewFrame(frame: RawPreviewFrame)"))
-        assertTrue(view.contains("onYuvFrameAvailable?.invoke(surfaceTimestampNs)"))
+        val recovery = view.substringAfter("private fun requestRawDisplayRecoveryInternal(")
+            .substringBefore("override fun onSurfaceCreated")
+        assertTrue(recovery.contains("if (rawTextureIds[slot] == rawTextureId) continue"))
+        assertFalse(recovery.contains("displayReady = false"))
+        assertFalse(recovery.contains("retirePinnedDisplayedGpuFrameOnGlThread()"))
     }
 }

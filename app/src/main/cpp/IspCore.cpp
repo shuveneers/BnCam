@@ -29,6 +29,7 @@
 #include "SensorColorScienceV2.h"
 #include "RawCameraColorCharacterizationOwnership.h"
 #include "RawCameraAdaptiveColorAuthority.h"
+#include "RawColorTrace.h"
 #include "NeutralRawHueSatAuthorityPolicy.h"
 #include "RawCameraColorProfileRegistry.h"
 #include "RawCameraColorProfileResolver.h"
@@ -4477,10 +4478,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const bool isRaw10 = workingRaw.info.sourceFormat == RawSourceFormat::RAW10;
     const bool isRawSensor = workingRaw.info.sourceFormat == RawSourceFormat::RAW_SENSOR;
     const bool neutralDefaultRaw = meta.singleShotRaw && meta.calibration.spectraProcessingMode == 0;
-    const bool preserveExactCamera2Pair = neutralDefaultRaw && uiConfig.wbFromMetadata &&
-            uiConfig.colorMatrixFromMetadata && !meta.calibration.awbExplicitDevelopedAuthority &&
+    const bool preserveExactCamera2Pair = uiConfig.wbFromMetadata &&
+            (uiConfig.colorMatrixFromMetadata || uiConfig.recentColorPair) && !meta.calibration.awbExplicitDevelopedAuthority &&
             std::all_of(meta.calibration.effectiveWbGains, meta.calibration.effectiveWbGains + 4,
                     [](float gain) { return std::isfinite(gain) && gain > 0.0f; });
+    const bool preserveGreen = uiConfig.wbFromMetadata || meta.calibration.awbExplicitDevelopedAuthority;
     const auto colorWbGain = [preserveExactCamera2Pair](float gain) {
         return preserveExactCamera2Pair ? gain : safeWbGain(gain);
     };
@@ -5374,8 +5376,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         greenSplitDebug = applyGreenSplitCorrectionToJpegRaw(
                 jpegRaw,
                 greenCalibrationRatio,
-                !meta.calibration.awbManualGreenSplitAuthority && !preserveExactCamera2Pair,
-                preserveExactCamera2Pair);
+                !meta.calibration.awbManualGreenSplitAuthority && !preserveGreen,
+                preserveGreen);
         lensDebug = applyLensShadingToJpegRaw(jpegRaw, meta);
         // The LSC loop converts to the bounded radiance domain. With no
         // map, perform the same conversion before Auto and demosaic.
@@ -5428,7 +5430,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         request.greenCalibrationRatio = preserveExactCamera2Pair ? greenWbEven / greenWbOdd : std::clamp(
                 greenWbEven / std::max(1.0e-4f, greenWbOdd), 0.50f, 2.0f);
         request.allowGreenResidualCorrection = !meta.calibration.awbManualGreenSplitAuthority &&
-                !preserveExactCamera2Pair;
+                !preserveGreen;
         if (lensShadingMapValid(meta)) {
             request.lensShadingMap = meta.lensShadingMap.data();
             request.lensShadingElementCount = meta.lensShadingMap.size();
@@ -6436,11 +6438,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 "INSUFFICIENT_POST_DEMOSAIC_FIELD_SUPPORT";
     }
 
-    // Phase 7: Camera2 AWB metadata is an anchor/prior, not the final WB answer. Normalize it
-    // relative to green exactly once, then allow the optional bounded phone CCT signal to shape
-    // that prior before scene evidence is evaluated. No full-resolution CPU scan is introduced:
-    // normal Vulkan execution reuses the compact post-demosaic GPU sample grid already read back
-    // for residual observability. CPU sampling exists only on the typed demosaic failure route.
+    // Evaluate scene evidence for diagnostics. A resolved Camera2 or explicit
+    // solution has one owner even if the denoiser or capture strategy changes.
     const float wbMetadata[4] = {
             colorWbGain(meta.calibration.effectiveWbGains[0]),
             colorWbGain(meta.calibration.effectiveWbGains[1]),
@@ -6453,35 +6452,15 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             1.0f,
             wbMetadata[3] / greenReference
     };
-    // ImageUtils sets wbFromMetadata only when the selected frame supplies both the exact
-    // COLOR_CORRECTION_GAINS and exact COLOR_CORRECTION_TRANSFORM. Keep that coupled solution
-    // as the strong System-AWB anchor for Sensor Auto.
-    const bool exactCamera2ColorPair = uiConfig.wbFromMetadata && uiConfig.colorMatrixFromMetadata;
-
-    // User-selected Lens-ID AWB is a developed-image authority, not a weak prior.  The Kotlin
-    // calibration layer has already resolved the requested built-in preset / custom calibration / RG-BG trim
-    // into effectiveWbGains.  Once this flag is true, no native scene estimator, auxiliary sensor
-    // or temporal/gray-world stage may pull those gains back toward Auto.  Sensor Auto keeps the
-    // physical refinement path below.
+    const bool exactCamera2ColorPair = preserveExactCamera2Pair && !uiConfig.recentColorPair;
     const bool explicitLensAwbAuthority = meta.calibration.awbExplicitDevelopedAuthority;
-
-    float nativeAppliedContributionWeight = 0.0f;
-    std::string nativeAdjustmentType = "none";
-    float nativeAdjustmentMagnitude = 0.0f;
-
-    const float rawContributionWeight = std::clamp(meta.auxContributionWeight, 0.0f, 0.15f);
-    if (!explicitLensAwbAuthority && !exactCamera2ColorPair &&
-        meta.phoneAssistanceSensorsEnabled && meta.auxSensorValid &&
-        rawContributionWeight > 0.001f && meta.auxCctKelvin >= 1500.0f && meta.auxCctKelvin <= 12000.0f) {
-        const float cctRatio = std::clamp(5500.0f / meta.auxCctKelvin, 0.60f, 1.80f);
-        const float sensorWbRScale = 1.0f + (cctRatio - 1.0f) * 0.15f * rawContributionWeight;
-        const float sensorWbBScale = 1.0f + (1.0f / cctRatio - 1.0f) * 0.15f * rawContributionWeight;
-        wbPriorRgb[0] *= std::clamp(sensorWbRScale, 0.85f, 1.15f);
-        wbPriorRgb[2] *= std::clamp(sensorWbBScale, 0.85f, 1.15f);
-        nativeAppliedContributionWeight = rawContributionWeight;
-        nativeAdjustmentType = "bounded_cct_prior_shaping_before_phase7_awb";
-        nativeAdjustmentMagnitude = std::abs(cctRatio - 1.0f) * 0.15f * rawContributionWeight;
-    }
+    const auto owner = explicitLensAwbAuthority ? bncam::awb::Owner::Explicit :
+            exactCamera2ColorPair ? bncam::awb::Owner::Exact :
+            preserveExactCamera2Pair ? bncam::awb::Owner::Recent :
+            uiConfig.wbFromMetadata ? bncam::awb::Owner::Gains : bncam::awb::Owner::Scene;
+    const float nativeAppliedContributionWeight = 0.0f;
+    const std::string nativeAdjustmentType = "none_shared_raw_color_policy";
+    const float nativeAdjustmentMagnitude = 0.0f;
 
     const auto phase7AwbStart = IspClock::now();
     std::vector<bncam::awb::LinearOpponentSample> phase7AwbSamples;
@@ -6504,84 +6483,13 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     if (!vulkanDemosaicResident) {
         phase7AwbEstimate.method = "PHYSICAL_AWB_CPU_FAILURE_REFERENCE_GRAY_WORLD_V1";
     }
-    if (explicitLensAwbAuthority) {
-        // Hard ownership boundary: Auto is the only mode allowed to run physical/gray-world AWB.
-        // Any explicit Lens-ID choice must appear in the developed JPEG exactly as resolved by the
-        // Kotlin AWB calibration layer.  This branch intentionally does NOT depend on
-        // exactCamera2ColorPair: many RAW routes have exact gains but no per-frame CCM, and that
-        // was the bypass that made presets look like no-ops.
-        phase7AwbEstimate.finalGainsRgb[0] = std::clamp(
-                static_cast<double>(wbPriorRgb[0]), 0.20, 8.00);
-        phase7AwbEstimate.finalGainsRgb[1] = 1.0;
-        phase7AwbEstimate.finalGainsRgb[2] = std::clamp(
-                static_cast<double>(wbPriorRgb[2]), 0.20, 8.00);
-        phase7AwbEstimate.priorGainsRgb[0] = phase7AwbEstimate.finalGainsRgb[0];
-        phase7AwbEstimate.priorGainsRgb[1] = 1.0;
-        phase7AwbEstimate.priorGainsRgb[2] = phase7AwbEstimate.finalGainsRgb[2];
-        phase7AwbEstimate.dataAuthority = 0.0;
-        phase7AwbEstimate.method = "LENS_AWB_EXPLICIT_HARD_AUTHORITY";
-        phase7AwbEstimate.status = "READY_EXPLICIT_LENS_AWB_HARD_AUTHORITY";
-        nativeAppliedContributionWeight = 0.0f;
-        nativeAdjustmentType = "none_explicit_lens_awb_hard_authority";
-        nativeAdjustmentMagnitude = 0.0f;
-    } else if (preserveExactCamera2Pair) {
-        // Camera2's matrix follows these exact gains; scene evidence cannot change
-        // one half of that solution. Green-site WB was applied before demosaic.
-        phase7AwbEstimate.finalGainsRgb = {wbPriorRgb[0], 1.0, wbPriorRgb[2]};
-        phase7AwbEstimate.dataAuthority = 0.0;
-        phase7AwbEstimate.method = "CAMERA2_EXACT_FRAME_PAIR_UNMODIFIED";
-        phase7AwbEstimate.status = "READY_EXACT_CAMERA2_PAIR_UNMODIFIED";
-        nativeAdjustmentType = "none_exact_camera2_color_pair";
-    } else if (exactCamera2ColorPair) {
-        // Sensor Auto may use a bounded physical scene refinement while the exact Camera2 colour
-        // transform remains intact.
-        const bool physicalRefinementSupported =
-                phase7AwbEstimate.dataReady &&
-                std::isfinite(phase7AwbEstimate.confidence) &&
-                std::isfinite(phase7AwbEstimate.dataAuthority) &&
-                phase7AwbEstimate.confidence >= 0.12 &&
-                phase7AwbEstimate.dataAuthority >= 0.10;
-        if (physicalRefinementSupported) {
-            const double exactPairAuthorityCap = phase7AwbEstimate.mixedIllumination ? 0.18 : 0.35;
-            const double boundedAuthority = std::clamp(
-                    phase7AwbEstimate.dataAuthority, 0.0, exactPairAuthorityCap);
-            const auto blendGainLog = [boundedAuthority](double prior, double data) -> double {
-                const double safePrior = std::clamp(
-                        std::isfinite(prior) ? prior : 1.0, 0.35, 3.50);
-                const double safeData = std::clamp(
-                        std::isfinite(data) ? data : safePrior, 0.35, 3.50);
-                return std::clamp(
-                        std::exp(std::log(safePrior) + boundedAuthority *
-                                (std::log(safeData) - std::log(safePrior))),
-                        0.35, 3.50);
-            };
-            phase7AwbEstimate.finalGainsRgb[0] = blendGainLog(
-                    phase7AwbEstimate.priorGainsRgb[0], phase7AwbEstimate.dataGainsRgb[0]);
-            phase7AwbEstimate.finalGainsRgb[1] = 1.0;
-            phase7AwbEstimate.finalGainsRgb[2] = blendGainLog(
-                    phase7AwbEstimate.priorGainsRgb[2], phase7AwbEstimate.dataGainsRgb[2]);
-            phase7AwbEstimate.dataAuthority = boundedAuthority;
-            phase7AwbEstimate.method = "CAMERA2_EXACT_FRAME_PAIR_BOUNDED_PHYSICAL_REFINE";
-            phase7AwbEstimate.status = "READY_EXACT_CAMERA2_PAIR_PHYSICAL_REFINE";
-        } else {
-            phase7AwbEstimate.finalGainsRgb[0] = phase7AwbEstimate.priorGainsRgb[0];
-            phase7AwbEstimate.finalGainsRgb[1] = 1.0;
-            phase7AwbEstimate.finalGainsRgb[2] = phase7AwbEstimate.priorGainsRgb[2];
-            phase7AwbEstimate.dataAuthority = 0.0;
-            phase7AwbEstimate.method = "CAMERA2_EXACT_FRAME_PAIR_LOW_CONFIDENCE_PRIOR_ONLY";
-            phase7AwbEstimate.status = "READY_EXACT_CAMERA2_PAIR_PRIOR_ONLY";
-        }
-        // These native fields describe the optional phone assistance sensor, not physical AWB.
-        nativeAppliedContributionWeight = 0.0f;
-        nativeAdjustmentType = "none_exact_camera2_color_pair";
-        nativeAdjustmentMagnitude = 0.0f;
-    }
+    bncam::awb::applyOwner(phase7AwbEstimate, owner, {wbPriorRgb[0], 1.0, wbPriorRgb[2]});
     float wbRgb[3] = {
             static_cast<float>(phase7AwbEstimate.finalGainsRgb[0]),
             1.0f,
             static_cast<float>(phase7AwbEstimate.finalGainsRgb[2])
     };
-    if (preserveExactCamera2Pair) {
+    if (uiConfig.wbFromMetadata && !explicitLensAwbAuthority) {
         wbRgb[0] = wbMetadata[0];
         wbRgb[1] = greenReference;
         wbRgb[2] = wbMetadata[3];
@@ -6594,6 +6502,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         activeColorMatrix[i] = camera2Ccm[i];
     }
 
+    const auto selectedBeforeProfile = activeColorMatrix;
     // Phase 2: Android's public RAW characterization (reference illuminant + ColorMatrix +
     // CameraCalibration + ForwardMatrix) is the primary physical camera-colour owner when it
     // matches the current RAW route. ProfileHueSatMap is independent, optional profile data: when
@@ -6606,7 +6515,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const bncam::color::RawCameraColorProfileResolution calibratedProfileResolution =
             bncam::color::resolveRawCameraColorProfile(
                     calibratedProfileRegistry,
-                    {activeColorMatrix, {wbRgb[0], wbRgb[1], wbRgb[2]}});
+                    {activeColorMatrix, {wbRgb[0], wbRgb[1], wbRgb[2]}, meta.colorBindingKey});
     const bncam::color::RawCameraNativeHueSatProfile* calibratedProfile = nullptr;
     if (calibratedProfileResolution.profileIndex < calibratedProfileRegistry.profiles.size()) {
         calibratedProfile = &calibratedProfileRegistry.profiles[calibratedProfileResolution.profileIndex];
@@ -6641,7 +6550,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     // DNG ForwardMatrix + HueSatMap may replace that CCM as ONE coherent characterization.
     // Never attach a DNG HueSatMap to the unrelated Camera2 per-frame matrix.
     const bncam::color::NeutralRawColorAuthorityInput neutralRawColorInput{
-            neutralDefaultRaw,
+            !uiConfig.manualMatrix, // same characterization policy for every RAW strategy
             preserveExactCamera2Pair,
             calibratedProfileConfiguredForCurrentRoute,
             calibratedProfileResolution.ready,
@@ -6654,15 +6563,15 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const bool neutralRawPairedHueSatRequested =
             bncam::color::usePairedDngHueSatForNeutralRaw(neutralRawColorInput);
     const bool calibratedMatrixProfileActive =
-            (!preserveExactCamera2Pair || neutralRawCalibratedMatrixRequested) &&
+            !uiConfig.manualMatrix && (!preserveExactCamera2Pair || neutralRawCalibratedMatrixRequested) &&
             cameraCharacterizationPlan.calibratedMatrixApply;
     const bool calibratedHueSatMapActive =
-            (!preserveExactCamera2Pair || neutralRawPairedHueSatRequested) &&
+            !uiConfig.manualMatrix && (!preserveExactCamera2Pair || neutralRawPairedHueSatRequested) &&
             cameraCharacterizationPlan.calibratedHueSatMapApply;
     const bncam::color::RawAdaptiveColorAuthorityPlan adaptiveColorAuthority =
             (preserveExactCamera2Pair && !neutralRawCalibratedMatrixRequested) ? bncam::color::exactCamera2Authority(activeColorMatrix) :
             bncam::color::resolveRawAdaptiveColorAuthority({
-                    exactCamera2ColorPair,
+                    preserveExactCamera2Pair,
                     calibratedMatrixProfileActive && calibratedForwardTransform.ready,
                     calibratedHueSatMapActive,
                     activeColorMatrix,
@@ -6687,8 +6596,8 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             ? (adaptiveColorAuthority.exactFrameWeight >= 0.01f
                     ? "ADAPTIVE_DNG_EXACT_FRAME_MATRIX_COHERENCE"
                     : "PAIRED_DNG_FORWARD_MATRIX_XYZ_D50")
-            : (exactCamera2ColorPair
-                    ? "CAMERA2_EXACT_FRAME_COLOR_CORRECTION_TRANSFORM"
+            : (uiConfig.manualMatrix ? "MANUAL_CCM" : uiConfig.recentColorPair ? "RECENT_CAMERA2_CCM" :
+               exactCamera2ColorPair ? "CAMERA2_EXACT_FRAME_COLOR_CORRECTION_TRANSFORM"
                     : "RESOLVED_SENSOR_COLOR_MATRIX_FALLBACK");
     const char* phase2ColorWorkingSpace = calibratedHueSatMapActive
             ? "DNG_XYZ_D50_TO_LINEAR_RIMM_HSV_TO_SCENE_LINEAR_SRGB"
@@ -6849,6 +6758,9 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     return q;
                 },{}};
             bool ready=w>=32&&h>=32&&!maps.tiles.empty();
+            auto levels=baselinePhysicalChroma.residualLevels(w,h,&maps);
+            pyramid.redLevels=levels.red;
+            pyramid.blueLevels=levels.blue;
             if(ready)pyramid.build();
             std::vector<std::array<float,12>> samples(cols*((h+15)/16));
             cv::parallel_for_(cv::Range(0,h),[&](const cv::Range& rows){
@@ -6857,18 +6769,25 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                             x>=2&&y>=2&&x<w-2&&y<h-2,view);
                     auto l=bncam::luma::filter(x,y,baselinePhysicalLuma,c.pixel,read,shape,true,view);
                     auto p=l.pixel;
+                    bncam::chroma::Pixel lift{};
                     if(ready){
                         auto noise=view.chroma(x,y);
                         noise[0]=view.at(x,y,[](auto& t){return t.luma;})[(x&1)+2*(y&1)];
                         float protect;
-                        auto lift=pyramid.liftBand(x,y,pyramid.source(x,y),noise,protect);
+                        auto sensor=read(x,y);
+                        auto difference=bncam::chroma::opponent(bncam::chroma::transformPixel(
+                            baselinePhysicalChroma.transform,{c.pixel[0]-sensor[0],c.pixel[1]-sensor[1],c.pixel[2]-sensor[2]}));
+                        lift=pyramid.liftBand(x,y,pyramid.source(x,y),noise,protect,difference,
+                                                   {0.f,c.redGain,c.blueGain});
                         l.hf*=1.f-protect;l.mid*=1.f-protect;
                         for(int i=0;i<3;i++)p[i]+=protect*(c.pixel[i]-p[i]);
-                        if(bncam::chroma::finite(lift)){
-                            auto d=bncam::chroma::transformPixel(baselinePhysicalChroma.inverse,
-                                    bncam::chroma::rgb({0.f,lift[1],lift[2]}));
-                            for(int i=0;i<3;i++)p[i]+=lift[0]+d[i];
-                        }
+                        if(!bncam::chroma::finite(lift))lift={};
+                    }
+                    if(baselinePhysicalChroma.colorDomain){
+                        p=bncam::chroma::compose(baselinePhysicalChroma,c.pixel,p,lift);
+                    }else{
+                        const auto d=bncam::chroma::rgb(lift);
+                        for(int k=0;k<3;k++)p[k]+=d[k];
                     }
                     linearRgb.at<cv::Vec3f>(y,x)={p[0],p[1],p[2]};
                     int gx=x/16,gy=y/16;
@@ -6884,7 +6803,12 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                 }
             });
             cpuGains={};
-            for(auto& a:samples)for(int i=0;i<12;i++)cpuGains[i]+=double(a[i])/samples.size();
+            for(auto& a:samples)for(int i=0;i<12;i++){
+                double g=std::clamp(double(a[i]),0.,1.);
+                cpuGains[i]+=(i%3==0?g:g*(2.-g))/samples.size();
+            }
+            for(int i=0;i<12;i++)if(i%3)
+                cpuGains[i]=1.-std::sqrt(std::max(0.,1.-cpuGains[i]));
         }
         ensureDefaultRawSourceConfidence();
         recoverDefaultRawImage(linearRgb,physicalSource,{wbRgb[0],wbRgb[1],wbRgb[2]});
@@ -7042,9 +6966,13 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
     const auto& amp=posterior.amplitude;
     const bool domain=baselinePhysicalChroma.colorDomain;
     auto preWbNoiseState=residualNoiseState.postDemosaic;
-    if(amp[0]<1.||(!domain&&(amp[1]<1.||amp[2]<1.)))
+    if(domain&&amp[0]<1.)
+        preWbNoiseState=bncam::spectra2::propagateLinear(preWbNoiseState,
+                bncam::chroma::lumaJacobian(baselinePhysicalChroma,amp[0]),
+                "POST_DENOISE_CAMERA_RGB","WB_CCM_NEUTRAL_LUMA");
+    else if(!domain&&(amp[0]<1.||amp[1]<1.||amp[2]<1.))
         preWbNoiseState=bncam::spectra2::propagateOpponentGains(preWbNoiseState,
-                amp[0],domain?1.:amp[1],domain?1.:amp[2],
+                amp[0],amp[1],amp[2],
                 "POST_DENOISE_CAMERA_RGB","MULTISCALE_RESIDUAL",1.);
     const auto awbPropagationStart = IspClock::now();
     residualNoiseState.postAwb = bncam::spectra2::propagateAwb(
@@ -8800,6 +8728,49 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
 
     if (debugOut != nullptr) {
         std::ostringstream dbg;
+        std::ostringstream chromaReport;
+        const auto& levels=vulkanColorTransform.chromaLevels;
+        chromaReport<<"physicalChroma5C={analysis="<<(domain?"LINEAR_WB_CCM":"LINEAR_CAMERA")
+            <<";revision=5C2;trust=LOCAL_WEIGHTED_SUPPORT;lumaNeutralDomain="<<(domain?"WB_CCM":"CAMERA")
+            <<";units=normalized;residual=local_innovation_before_parent_transfer"
+            <<";synthesis=including_inherited_chroma_correction;gain=conservative_estimate"
+            <<";sampling=one_per_complete_64x64;depthRG="<<levels.red<<";depthBG="<<levels.blue
+            <<";reductionGpuMs="<<vulkanColorTransform.reductionGpuMs
+            <<";timing=-1_unavailable_fine_includes_colour_and_luma_octaves_include_luma";
+        for(int j=0;j<4;j++){
+            const int side=j==0?1:2<<j;
+            const auto& band=vulkanColorTransform.chromaBands[j];
+            const bool dispatched=vulkanColorTransform.success&&vulkanColorTransform.baselinePhysicalChromaApplied
+                &&(j==0||j<=levels.dispatches());
+            chromaReport<<";scale"<<side<<"={size="<<rawWidth/side<<"x"<<rawHeight/side
+                <<";supportPx="<<(j==0?5:4*side)<<";gpuExecuted="<<dispatched;
+            if(!dispatched){
+                chromaReport<<";reason="<<(!vulkanColorTransform.success?"GPU_UNAVAILABLE":
+                    !baselinePhysicalChroma.valid()?"NO_VALID_MODEL":"BELOW_NOISE_OR_SIZE_LIMIT")<<"}";
+                continue;
+            }
+            chromaReport<<";gpuMs="<<band.gpuMs<<";samples="<<band.samples;
+            if(!band.samples){chromaReport<<";measured=UNAVAILABLE}";continue;}
+            const double n=band.samples;
+            chromaReport<<";predCovRG_BG_cross="<<band.predicted[0]/n<<","<<band.predicted[1]/n
+                        <<","<<band.predicted[2]/n;
+            for(int k=0;k<2;k++){
+                chromaReport<<(k==0?";RG":";BG")<<"_sigmaPred_inRms_outRms_deltaRms_gain_remainingVarPred_synthesisRms_projectedRemoval="
+                    <<std::sqrt(std::max(0.,band.predicted[k]/n))<<","
+                    <<std::sqrt(band.input[k]/n)<<","<<std::sqrt(band.output[k]/n)<<","
+                    <<std::sqrt(band.correction[k]/n)<<","<<band.authority[k]/n<<","
+                    <<posterior.remaining[j][1+k]<<","<<std::sqrt(band.synthesis[k]/n)<<",";
+                if(band.input[k]>1e-18)chromaReport<<band.projection[k]/band.input[k];
+                else chromaReport<<"UNAVAILABLE";
+            }
+            chromaReport<<";affected="<<band.affected/n<<";protected="<<band.protectedDetail/n
+                <<";edgeRejected="<<band.rejectedEdge/n<<";flatN="<<band.flat
+                <<";flatInnovationReductionProxy=";
+            if(band.flatInput>1e-18)chromaReport<<1.-std::sqrt(band.flatOutput/band.flatInput);
+            else chromaReport<<"UNAVAILABLE";
+            chromaReport<<"}";
+        }
+        chromaReport<<"}";
         dbg << "RAW_BASELINE_RENDER: "
             << "source=" << sourceName
             << "; rawBayerRouteType=" << (isRaw10 ? "RAW10" : "RAW_SENSOR")
@@ -9002,7 +8973,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; gpuRenderedChroma=" << vulkanTone.renderedChroma
             << "; defaultRawSceneColorDomain=" << "SIGNED_LINEAR_SRGB_D65"
             << "; defaultRawLowerGamutOwner=" << "POST_FLLF_DISPLAY_ENTRANCE"
-            << "; defaultRawExactCamera2PairPreserved=" << (preserveExactCamera2Pair ? "true" : "false")
+            << "; defaultRawExactCamera2PairPreserved=" << (exactCamera2ColorPair && !uiConfig.manualMatrix && !calibratedMatrixProfileActive ? "true" : "false")
             << "; defaultRawHighlightPolicy=" << (neutralDefaultRaw ? "ALL_CFA_CHANNEL_LOSS" : "LEGACY")
             << "; defaultRawClipEvidenceDomain=PRE_FINALIZE_CFA_2X2_PIXEL_COVERAGE"
             << "; defaultRawPartialSensorClipPixels=" << (vulkanRawFinalize.success
@@ -9379,9 +9350,10 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << ";sampledBandAbsRG=" << vulkanColorTransform.bandRg
             << ";sampledBandAbsBG=" << vulkanColorTransform.bandBg
             << ";sampledBandAffected=" << vulkanColorTransform.bandAffected
-            << ";sampledBandRetention=" << vulkanColorTransform.bandRetention
+            << ";sampledBandAffectedDefinition=FRACTION_WITH_SYNTHESIS_DELTA_GT_1e-7"
             << ";colorStatsReductionMs=" << vulkanColorTransform.detailReductionMs
             << ";affectedPixelFraction=" << vulkanColorTransform.lumaAffected
+            << ";lumaChromaErrorDomain=" << (domain?"LINEAR_WB_CCM":"LINEAR_CAMERA")
             << ";chromaMaxRgError=" << vulkanColorTransform.lumaMaxRgError
             << ";chromaMaxBgError=" << vulkanColorTransform.lumaMaxBgError
             << ";measurementStatus=" << (vulkanColorTransform.success?"GPU_MEASURED":"UNAVAILABLE_CPU_FALLBACK")
@@ -9398,12 +9370,13 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                     meta.calibration.spectraProcessingMode == 0 &&
                     !neuralPosteriorSeedApplied && !autoHybridUsedForOutput)
             // END_PHYSICAL_MODEL_ONLY
+            << "; " << chromaReport.str()
             << "; baselinePhysicalChroma={enabled=" << (baselinePhysicalChroma.valid()?"true":"false")
             << ";spectraIndependent=true;inputDomain=POST_DEMOSAIC_LINEAR_RGB;noiseModel=PHYSICAL_SO_PROPAGATED"
             << ";analysisDomain=" << (baselinePhysicalChroma.colorDomain?"WB_CCM_LINEAR_RGB":"CAMERA_LINEAR_RGB")
             << ";inputNonfinitePixels=" << vulkanColorTransform.chromaInputNonfinitePixels
             << ";colorOutputNonfinitePixels=" << vulkanColorTransform.colorOutputNonfinitePixels
-            << ";estimator=LOCAL_COVARIANCE_WIENER_444;lumaIdentityDomain=ANALYSIS_DOMAIN"
+            << ";estimator=WHITENED_WIENER_DYADIC_444;lumaIdentityDomain=ANALYSIS_DOMAIN"
             << ";status=" << preWbNoiseState.status
             << ";gpuExecuted=" << (vulkanColorTransform.baselinePhysicalChromaApplied?"true":"false")
             << ";predictedSigmaY=" << std::sqrt(baselinePhysicalChroma.y)
@@ -9412,11 +9385,11 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << ";predictedCovarianceRgBg=" << baselinePhysicalChroma.cross
             << ";measurementStatus=" << (vulkanColorTransform.success ? "GPU_MEASURED" : "UNAVAILABLE_CPU_FALLBACK")
             << ";adaptiveNoisePressureMean=" << vulkanColorTransform.chromaNoisePressureMean
-            << ";availableHfCapMean=0.90;availableLfCapMean=0"
+            << ";primaryCap=0.90;coarseAuthority=SEE_physicalChroma5C"
             << ";adaptiveSupportLimit=0.90;pressureDomain=ANALYSIS_DOMAIN;downstreamGainCounted="
             << (baselinePhysicalChroma.colorDomain?"true":"false")
             << ";hfAuthorityMean=" << vulkanColorTransform.chromaHfAuthorityMean
-            << ";lfAuthorityMean=" << vulkanColorTransform.chromaLfAuthorityMean
+            << ";fieldVarianceDefinition=CAMERA_RGB_GLOBAL_SCENE_PLUS_NOISE_PRIMARY_ONLY"
             << ";affectedPixelFraction=" << vulkanColorTransform.chromaAffectedFraction
             << ";measuredInputColourFieldVariance=" << vulkanColorTransform.chromaInputFieldVariance
             << ";measuredOutputColourFieldVariance=" << vulkanColorTransform.chromaOutputFieldVariance
@@ -9710,12 +9683,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                             ? "PHASE2_CALIBRATED_DNG_FORWARD_MATRIX"
                             : "PHASE2_CHARACTERIZATION_FALLBACK_OR_NONE"))
             << "; rawColorDisplayHighlightChromaSafety=SOURCE_RAW_PHASE9_OWNER"
-            << "; phase5ColorPairOwner=" << (neutralRawPairedHueSatRequested
-                    ? "DNG_FORWARD_MATRIX_PLUS_PAIRED_HUESATMAP" : neutralRawCalibratedMatrixRequested
-                    ? "DNG_FORWARD_MATRIX_CALIBRATED_WITH_CAMERA2_COHERENCE" : preserveExactCamera2Pair
-                    ? "CAMERA2_EXACT_FRAME_PAIR_UNMODIFIED" : exactCamera2ColorPair
-                    ? "CAMERA2_EXACT_FRAME_PAIR_WITH_BOUNDED_PHYSICAL_AWB"
-                    : "RESOLVED_FALLBACK_OR_PROFILE")
+            << "; phase5ColorPairOwner=" << phase2CameraMatrixSource
             << "; toneSensorClipPressure=" << fllfPlan.highlightPressure
             << "; toneShadowPressure=" << fllfPlan.shadowPressure
             << "; toneDynamicRangePressure=" << fllfPlan.dynamicRangePressure
@@ -9851,6 +9819,18 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; phase7ExactCamera2ColorPair=" << (exactCamera2ColorPair ? "true" : "false")
             << "; phase7AwbEstimatorMs=" << phase7AwbEstimatorMs
             << "; phase7AwbSampleSource=" << phase7AwbSampleSource
+            << "; phase7AwbDiversity=" << phase7AwbEstimate.chromaticDiversity
+            << "; phase7AwbUniformity=" << phase7AwbEstimate.uniformity
+            << "; phase7AwbAmbiguity=" << phase7AwbEstimate.ambiguity
+            << "; phase7AwbSceneRefinements=" << (phase7AwbEstimate.dataAuthority > 0.0 ? 1 : 0)
+            << "; phase7AwbAppliedRgb=[" << wbRgb[0] << "," << wbRgb[1] << "," << wbRgb[2] << "]"
+            << "; jpegWhitePoint=" << uiConfig.photographic[4]
+            << "; jpegWhitePointTransfer=sRGB_photo_v1"
+            << "; jpegWhitePointApplied=" << (uiConfig.photographic[4] != 0.f ? "true" : "neutral")
+            << "; whitePointProbeSrgbIn=[0.1,0.46,0.9]"
+            << "; whitePointProbeSrgbOut=[" << 0.1f + bncam::photo::photoDelta(uiConfig.photographic,4,0.1f)
+            << "," << 0.46f + bncam::photo::photoDelta(uiConfig.photographic,4,0.46f)
+            << "," << 0.9f + bncam::photo::photoDelta(uiConfig.photographic,4,0.9f) << "]"
             << "; phase7AwbStatus=" << phase7AwbEstimate.status
             << "; phase7AwbMethod=" << phase7AwbEstimate.method
             << "; phase7LensCalibrationAuthority=" << meta.calibration.awbCalibrationAuthority
@@ -10264,6 +10244,13 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
             << "; rawColorCharacterizationReason=" << cameraCharacterizationPlan.reason
             << "; rawColorProfileRegistryGeneration=" << calibratedProfileRegistry.generation
             << "; rawColorProfileRegistryCount=" << calibratedProfileRegistry.profiles.size()
+            << "; linearBinding=" << (meta.colorBindingKey.empty() ? "UNVERIFIED" : meta.colorBindingKey)
+            << "; linearRegistered=" << calibratedProfileRegistry.profiles.size()
+            << "; linearMatching=" << calibratedProfileResolution.candidates
+            << "; linearSelectedMatrix=" << bncam::color::colorVector(selectedBeforeProfile)
+            << "; linearBackend=" << (vulkanColorTransform.success ? "Vulkan" : "CPU")
+            << "; " << bncam::color::colorTrace(activeColorMatrix, {wbRgb[0], wbRgb[1], wbRgb[2]},
+                    std::clamp(wbMetadata[1] / wbMetadata[2], 0.5f, 2.f), calibratedForwardTransform, calibratedMatrixProfileActive)
             << "; rawColorCalibratedProfileConfiguredForRoute="
             << (calibratedProfileConfiguredForCurrentRoute ? "true" : "false")
             << "; rawColorCalibratedProfileId="

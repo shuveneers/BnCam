@@ -6,7 +6,7 @@ import org.junit.Test
 import java.io.File
 
 class ViewfinderBufferTransitionVisualSourceContractTest {
-    private val appDir = File(System.getProperty("user.dir"))
+    private val appDir = File(requireNotNull(System.getProperty("user.dir")))
 
     @Test
     fun `visual transition is manager-owned and ends only on exact display commit`() {
@@ -16,16 +16,16 @@ class ViewfinderBufferTransitionVisualSourceContractTest {
         assertTrue(manager.contains("val viewfinderRebuildVisualState = _viewfinderRebuildVisualState.asStateFlow()"))
         assertTrue(manager.contains("beginViewfinderRebuildVisualTransition(resetGeneration, reason)"))
         assertTrue(manager.contains("reason = \"DISPLAY_COMMITTED:\$reason\""))
-        assertTrue(manager.contains("abortViewfinderRebuildVisualTransition(\n                                        \"PIPELINE_RESET_FAILED:"))
-        assertTrue(camera.contains("viewfinderProducerRebuildBlackTransition"))
-        assertTrue(camera.contains("targetValue = if (viewfinderRebuildVisualState.active) 1f else 0f"))
+        assertTrue(manager.contains("PIPELINE_RESET_FAILED:"))
+        assertTrue(camera.contains("viewfinderProducerRebuildDim"))
+        assertTrue(camera.contains("targetValue = if (viewfinderRebuildVisualState.active) 0.30f else 0f"))
     }
 
     @Test
     fun `same producer and same display source remains strict no-op`() {
         val camera = source("src/main/java/com/bncam/ui/screens/capture/CameraScreen.kt")
         val softReset = camera.substringAfter("// 2. SOFT RESET")
-        assertTrue(softReset.contains("if (!bufferChanged && !viewfinderStreamChanged)"))
+        assertTrue(softReset.contains("if (!bufferChanged)"))
         assertTrue(softReset.contains("return@LaunchedEffect"))
         assertFalse(softReset.substringBefore("activePipelineKey = requestedPipelineKey").contains("delay("))
     }

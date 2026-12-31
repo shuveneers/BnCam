@@ -272,6 +272,10 @@ internal object RawShutterSelection {
             if (logging) {
                 val raw = chosen.quality?.raw
                 val stream = winner.frame.rawGeometry?.stream
+                // Keep scalar evidence from before the non-winning leases are released.
+                metrics["rawOldestScoredAgeMs"] = usable.last().age
+                metrics["rawNewestScoredAgeMs"] = usable.first().age
+                metrics["rawSelectedQualityRank"] = ranking.ranked.indexOfFirst { it.candidate === chosen } + 1
                 metrics["rawStatisticsVersion"] = 4
                 if (raw != null && stream != null) {
                     val n = raw[3].toInt()

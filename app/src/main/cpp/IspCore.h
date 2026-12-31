@@ -40,6 +40,7 @@ struct IspFrameMetadata {
     bool isRaw10 = false;
     // Set by the RAW single-frame entry only; merged/Spectra routes retain their policy.
     bool singleShotRaw = false;
+    std::string colorBindingKey;
     std::string refinementSensor, refinementSource;
     int64_t refinementTimestamp=0;
     int captureSensitivityIso = 0;

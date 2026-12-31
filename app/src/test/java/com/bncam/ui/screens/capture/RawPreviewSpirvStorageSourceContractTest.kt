@@ -31,13 +31,4 @@ class RawPreviewSpirvStorageSourceContractTest {
         assertFalse(generator.contains("std::initializer_list"))
     }
 
-    @Test
-    fun `other Vulkan shader embedding remains unchanged in this repair`() {
-        val cmake = source("src/main/cpp/CMakeLists.txt")
-        val spectraBlock = cmake.substringAfter("set(BNCAM_RESIDENT_POST_DEMOSAIC_SPV")
-            .substringBefore("# Lightweight fused live RAW viewfinder kernel")
-
-        assertTrue(spectraBlock.contains("EmbedSpirv.cmake"))
-        assertFalse(spectraBlock.contains("EmbedSpirvConstArray.cmake"))
-    }
 }

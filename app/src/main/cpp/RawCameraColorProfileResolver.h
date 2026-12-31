@@ -12,9 +12,11 @@ namespace bncam::color {
 struct RawCameraColorProfileResolveRequest {
     std::array<float, 9> currentEffectiveCcm{};
     std::array<float, 3> currentWbRgb{1.0f, 1.0f, 1.0f};
+    std::string bindingKey;
 };
 
 struct RawCameraColorProfileResolution {
+    int candidates = 0;
     bool ready = false;
     std::size_t profileIndex = std::numeric_limits<std::size_t>::max();
     std::string profileId;
@@ -32,7 +34,7 @@ struct RawCameraColorProfileResolution {
  * Resolve one already-validated camera profile for the current RAW colour route.
  *
  * Safety rules:
- * - profile identity is inferred from the actual effective CCM shape, never from recency alone;
+ * - require the same verified sensor authority and static calibration fingerprint;
  * - an ambiguous or materially different matrix fails closed;
  * - dual-illuminant DNG matrix characterization requires a physically consistent WB fit to the
  *   paired ColorMatrix/CameraCalibration characterization;

@@ -30,30 +30,21 @@ class RawWarmBufferResolutionContractTest {
     @Test
     fun `RAW cadence is bounded by selected full resolution stream duration before YUV 60 fps policy`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        val fpsPolicy = manager.substringAfter("private fun applyOptimalAeTargetFpsRange")
-            .substringBefore("private fun submitRepeatingRequestWithProvenance")
-
-        assertTrue(fpsPolicy.contains("if (isRawActive && identity != null)"))
-        assertTrue(fpsPolicy.contains("getOutputMinFrameDuration(identity.bufferFormat, selectedSize)"))
-        assertTrue(fpsPolicy.contains("strategy=RAW_STREAM_MIN_FRAME_DURATION"))
-        assertTrue(
-            fpsPolicy.indexOf("if (isRawActive && identity != null)") <
-                fpsPolicy.indexOf("val variable60Range")
-        )
+        val fps = manager.substringAfter("private fun applyOptimalAeTargetFpsRange")
+        val duration = fps.indexOf("getOutputMinFrameDuration(rawIdentity.bufferFormat, selectedSize)")
+        assertTrue(duration >= 0 && duration < fps.indexOf("RAW_STREAM_MIN_FRAME_DURATION"))
+        assertTrue(fps.contains("android.util.Size(rawIdentity.width, rawIdentity.height)"))
     }
 
 
     @Test
-    fun `RAW pipeline keeps the largest standard sensor aspect output as its canonical stream`() {
+    fun rawPipelineUsesTheSelectedResolutionOrFpsPolicy() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val identity = manager.substringAfter("private suspend fun buildPipelineIdentity")
             .substringBefore("private fun decidePipelineReset")
-
-        assertTrue(identity.contains("val standardSizes = standardMap?.getOutputSizes(effectiveFormat)"))
-        assertTrue(identity.contains("val selectedRawExtents = standardFullFov.ifEmpty"))
-        assertTrue(identity.contains("availableSizes = selectByExtent(standardSizes, selectedRawExtents)"))
-        assertTrue(identity.contains("maxByOrNull { it.width.toLong() * it.height.toLong() }"))
-        assertTrue(identity.contains("STANDARD_RAW_FULL_FOV"))
+        assertTrue(identity.contains("CameraStreamGeometryPolicy.selectRaw("))
+        assertTrue(identity.contains("preferFps = rawPriority == RawStreamPriority.FPS"))
+        assertTrue(identity.contains("standardSizes.filter { it.extent() == chosen.size }"))
     }
 
     @Test
@@ -70,12 +61,9 @@ class RawWarmBufferResolutionContractTest {
     @Test
     fun `RAW preview uses runtime geometry only when generation format and dimensions all match`() {
         val renderer = source("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt")
-
-        assertTrue(renderer.contains("runtimeGeometryMatchesRequest"))
-        assertTrue(renderer.contains("runtimeProfile.sessionGeneration == request.config.pipelineGeneration"))
-        assertTrue(renderer.contains("runtimeProfile.format == request.config.source.imageFormat"))
-        assertTrue(renderer.contains("activeGeometry.bufferWidth == request.sourceWidth"))
-        assertTrue(renderer.contains("activeGeometry.bufferHeight == request.sourceHeight"))
-        assertTrue(renderer.contains("val requestGeometry = if (runtimeGeometryMatchesRequest) activeGeometry else null"))
+        assertTrue(renderer.contains("binding.sensor != request.config.calibrationSensorId"))
+        assertTrue(renderer.contains("!binding.accepts(request.sourceWidth, request.sourceHeight, request.config.source.imageFormat"))
+        assertTrue(renderer.contains("request.config.pipelineGeneration, request.sensorTimestampNs"))
+        assertTrue(renderer.contains("RAW_PREVIEW_RUNTIME_GEOMETRY_REJECTED"))
     }
 }

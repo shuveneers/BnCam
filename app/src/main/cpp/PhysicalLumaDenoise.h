@@ -43,6 +43,7 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
     if (!(v>0) || !std::isfinite(v)) return {postChroma};
     const float pressure=adaptive ? bncam::physical::noisePressure(v,center) : 0.f;
     float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
+    float sumY=0.f,squaresY=0.f,sx=0.f,sy=0.f,strongestLine=0.f;
     float authority[2],applied[2],previous[4],priorSupport[4];
     const int dx[4]={1,0,1,1}, dy[4]={0,1,1,-1};
     bool adaptiveCoherentLuma=model.adaptiveCoherentLuma;
@@ -59,7 +60,7 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
         float axisMean=0.f;
         float delta=0.f,weight=0.f,veto=0.f,flatEvidence=0.f;
         for(int dir=0;dir<4;++dir){
-            float left=0.f,right=0.f,residual=0.f,power=0.f;
+            float left=0.f,right=0.f,residual=0.f,power=0.f,slope=0.f;
             for(int k=-2;k<=2;++k){
                 int xx=x-k*dy[dir], yy=y+k*dx[dir];
                 int ax=xx-radius*dx[dir], ay=yy-radius*dy[dir];
@@ -69,9 +70,16 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
                 float b=chroma::opponent(read(bx,by))[0];
                 float r=c-.5f*(a+b);
                 if(!std::isfinite(r))return {postChroma};
+                if(dir==0){
+                    float l=a-center,h=b-center,m=band==0?c-center:0.f;
+                    sumY+=l+h+m;
+                    squaresY+=l*l+h*h+m*m;
+                    sx+=float(radius)*(h-l);
+                    sy+=float(k)*(l+h+m);
+                }
                 if(k<0)left+=.5f*r;
                 else if(k>0)right+=.5f*r;
-                else residual=r;
+                else {residual=r;slope=.5f*(a-b);}
                 power+=r*r;
             }
             if(!(prediction[dir]>0.f))continue;
@@ -79,7 +87,11 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
                     prediction[dir],previous[dir],priorSupport[dir]);
             // Pool capped energy across directions. One narrow structure
             // cannot promote every other direction to texture.
-            flatEvidence+=.25f*(1.f-lumaRamp((.2f*power/prediction[dir]-1.f)/1.5f));
+            float full=1.f-lumaRamp((.2f*power/prediction[dir]-1.f)/1.5f);
+            float surround=field.maps?bncam::residual::lumaSurround(
+                    power,residual,slope,prediction[dir],q.support):0.f;
+            flatEvidence+=.25f*max(full,surround);
+            strongestLine=max(strongestLine,q.support);
             previous[dir]=residual;
             priorSupport[dir]=q.support;
             support+=.125f*q.support;
@@ -93,6 +105,7 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
             float projection=bncam::residual::projectedResponse(
                     .2f*(residual+2.f*(left+right)),prediction[dir],field.maps!=nullptr);
             q.weight=bncam::residual::directionalWeight(q.weight,.2f*power,prediction[dir],q.structure,field.maps!=nullptr);
+            q.weight+=.65f*surround*(1.f-q.structure)*(1.f-q.weight);
             if(dir<2)axisMean+=(1.f-lumaRamp((q.structure-.35f)/.55f))*projection;
             else projection=axisMean;
             delta+=q.weight*(residual-.85f*projection);
@@ -106,6 +119,18 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
         authority[band]=gain*weight;
         applied[band]=gain*delta;
         correction+=applied[band];
+    }
+    if(field.maps&&x>=2&&y>=2&&x<field.width-2&&y<field.height-2){
+        float smoothArea=bncam::residual::surfaceSupport(sumY,squaresY,sx,sy,v,strongestLine);
+        float trust=bncam::residual::supportedNoiseTrust(model.confidence,1.f,smoothArea);
+        float gain=.86f*trust*v/(v+1.e-7f);
+        float blend=smoothArea*(1.f-structure);
+        // Mix two estimates of the same signal, never stack two removals.
+        applied[0]+=blend*(-gain*sumY/24.f-applied[0]);
+        applied[1]*=1.f-blend;
+        authority[0]+=blend*(gain-authority[0]);
+        authority[1]*=1.f-blend;
+        correction=applied[0]+applied[1];
     }
     Pixel out{postChroma[0]-correction,postChroma[1]-correction,postChroma[2]-correction};
     if(!chroma::finite(out)) return {postChroma};

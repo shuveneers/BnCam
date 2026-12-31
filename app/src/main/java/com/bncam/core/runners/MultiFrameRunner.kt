@@ -105,7 +105,7 @@ class MultiFrameRunner(
         meteringPolicySummary: String,
         exposurePolicySummary: String,
         postShutterStillCaptureUsed: Boolean,
-        stableAutoWhiteBalance: com.bncam.core.quality.StableWhiteBalanceSnapshot? = null,
+        stableAutoWhiteBalance: com.bncam.core.quality.RawColorHistory.Snapshot? = null,
         hdrBracket: HdrBracketCaptureContext? = null,
         hdrEnhancedCaptureContext: HdrEnhancedCaptureContext? = null,
         rawDecision: RawShutterDecision? = null,
@@ -753,7 +753,7 @@ class MultiFrameRunner(
             sensorMetadata = anchorPair.sensorMetadataSnapshot,
             lensHardwareSettings = lensHardwareSettings,
             preferenceSnapshot = capturedSettings.renderPreferences,
-            stableAutoWhiteBalance = stableAutoWhiteBalance
+            stableAutoWhiteBalance = stableAutoWhiteBalance?.forAnchor(anchorPair.generationId, anchorPair.timestamp)
         )
         val selectedNoiseTraceFrames = burstFrames.mapNotNull { frame ->
             frame.metadata?.let { exactFrameMetadata ->
@@ -1595,6 +1595,7 @@ class MultiFrameRunner(
                             val jpegPostStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
                             val preparedJpeg = prepareJpegForSave(
                                 jpegBytes = jpegBytesToUse,
+                                isRawEnabled = isRawEnabled,
                                 tempName = baseFilename,
                                 metadata = anchorMetadata,
                                 // Both native multi-frame renderers already rotate the JPEG
@@ -3061,6 +3062,7 @@ class MultiFrameRunner(
 
     private fun prepareJpegForSave(
         jpegBytes: ByteArray,
+        isRawEnabled: Boolean,
         tempName: String,
         metadata: CaptureResult,
         orientation: Int,
@@ -3107,6 +3109,12 @@ class MultiFrameRunner(
         try {
             tempFile.writeBytes(watermarked)
             val exif = androidx.exifinterface.media.ExifInterface(tempFile.absolutePath)
+            // The developed RAW base JPEG carries sRGB-encoded samples, including
+            // when a gain map is appended later. Leave HAL/YUV declarations alone.
+            if (isRawEnabled) {
+                exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_COLOR_SPACE,
+                    androidx.exifinterface.media.ExifInterface.COLOR_SPACE_S_RGB.toString())
+            }
             exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE, Build.MANUFACTURER)
             exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL, Build.MODEL)
             exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SOFTWARE, "BnCam Pro")

@@ -6,7 +6,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class Phase9PreviewCapturePrioritySourceContractTest {
-    private val appDir = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+    private val appDir = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }
         .firstOrNull { File(it, "src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt").isFile }
         ?: error("Unable to locate app module")
 
@@ -18,7 +18,7 @@ class Phase9PreviewCapturePrioritySourceContractTest {
         assertFalse(renderer.contains("capturePriorityOwnerId"))
         assertFalse(renderer.contains("capturePrioritySuppressedOffers"))
         assertFalse(renderer.contains("droppedPending = pendingRequest.getAndSet(null)"))
-        assertTrue(renderer.contains("val replaced = pendingRequest.getAndSet(request)"))
+        assertTrue(renderer.contains("pendingFrames.offer(request,"))
         assertTrue(renderer.contains("scheduleDrain()"))
         assertFalse(renderer.contains("PREVIEW_MAX_WIDTH / 2"))
         assertFalse(renderer.contains("PREVIEW_MAX_HEIGHT / 2"))

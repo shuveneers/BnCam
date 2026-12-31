@@ -37,10 +37,10 @@ class Phase1NoLogicalFallbackSourceContractTest {
         assertTrue("): CaptureResult?" in helper)
         assertTrue("PHYSICAL_METADATA_UNAVAILABLE" in helper)
         assertFalse(".getOrNull() ?: result" in helper)
-        assertTrue("skipping WB observation" in source)
+        assertTrue("val metadata = previewCaptureResult(result, identity.physicalCameraId) ?: return" in source)
         val wbObservation = source
-            .substringAfter("val calibrationResult = previewCaptureResult(result, identity.physicalCameraId)")
-            .substringBefore("val convergence = when (awbState)")
+            .substringAfter("private fun updateAutoWhiteBalanceState(")
+            .substringBefore("private fun stableAutoWhiteBalanceSnapshotForActiveCamera")
         assertFalse("?: result.get(CaptureResult.CONTROL_AWB_STATE)" in wbObservation)
         assertFalse("physicalMetadata ?: metadata" in source)
         assertFalse("physicalReported ?: result.get(CaptureResult.STATISTICS_SCENE_FLICKER)" in source)

@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -173,12 +174,38 @@ struct SpectraResidentColorTransformRequest {
     bool deferFullReadback = false;
 };
 
+struct ChromaBandMeasurement {
+    unsigned samples=0,flat=0,protectedDetail=0,rejectedEdge=0,affected=0;
+    double input[2]{},output[2]{},correction[2]{},authority[2]{},predicted[3]{};
+    double projection[2]{},synthesis[2]{},flatInput=0,flatOutput=0;
+    double gpuMs=-1.;
+    void add(const float* p){
+        if(p[13]!=1.f)return;
+        for(int k=0;k<16;++k)if(!std::isfinite(p[k]))return;
+        ++samples;
+        const bool uniform=p[11]>.6f&&p[10]<.2f;
+        flat+=uniform; protectedDetail+=p[9]>.5f; rejectedEdge+=p[10]>.5f; affected+=p[12]>0;
+        for(int k=0;k<3;++k)predicted[k]+=p[k];
+        for(int k=0;k<2;++k){
+            const double a=p[3+k],b=p[5+k];
+            input[k]+=a*a; output[k]+=(a+b)*(a+b); correction[k]+=b*b;
+            authority[k]+=p[7+k];
+            projection[k]-=a*b;
+            synthesis[k]+=double(p[14+k])*p[14+k];
+            if(uniform){flatInput+=a*a;flatOutput+=(a+b)*(a+b);}
+        }
+    }
+};
+
 struct SpectraResidentColorTransformResult {
+    std::array<ChromaBandMeasurement,4> chromaBands{};
+    bncam::chroma::ResidualLevels chromaLevels{};
+    double reductionGpuMs=-1.;
     std::array<double,12> sampledGains{}; // Y,RG,BG for fine,4,8,16
     bool baselinePhysicalLumaApplied = false;
     double directionalSupport=0,crossScale=0,flatAuthority=0,textureAuthority=0;
     double hfDelta=0,midDelta=0,rgDelta=0,bgDelta=0,bandRg=0,bandBg=0;
-    double bandAffected=0,bandRetention=1,detailReductionMs=0;
+    double bandAffected=0,detailReductionMs=0;
     int executedLevels=0;
     double lumaHfAuthority=0,lumaMidAuthority=0,lumaStructure=0,lumaAffected=0;
     double lumaMaxRgError=0,lumaMaxBgError=0;

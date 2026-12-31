@@ -15,7 +15,7 @@ class ProfileExposurePriorityRepeatingSourceContractTest {
     fun profilePriorityOwnsRepeatingExposureWithoutSessionRebuild() {
         val source = manager()
         val refresh = source.substringAfter("private fun refreshActiveProfileExposurePreferences(")
-            .substringBefore("/** Invalidate only the RAW preview calibration")
+            .substringBefore("fun notifyViewfinderLiveTuningChanged(")
         val apply = source.substringAfter("private fun applyExposurePolicy(builder: CaptureRequest.Builder)")
             .substringBefore("private fun cancelFocusTimingJobs()")
 

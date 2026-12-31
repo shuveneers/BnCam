@@ -45,6 +45,9 @@ struct Estimate {
     double sampleSupport = 0.0;
     double mixedLightScore = 0.0;
     double priorDisagreement = 0.0;
+    double chromaticDiversity = 0.0;
+    double uniformity = 1.0;
+    double ambiguity = 1.0;
     double confidence = 0.0;
     double dataAuthority = 0.0;
     double logGainMadR = 0.0;
@@ -321,12 +324,35 @@ inline Estimate resolve(
     out.logGainSpanB = detail::weightedPercentile(tileB, 0.90) -
             detail::weightedPercentile(tileB, 0.10);
 
+    // Tiles from one wall are correlated observations, even at very high pixel count.
+    // Count support outside a noise-sized ball around the dominant chromaticity.
+    // Independent spatial coverage is measured in a 4x3 grid of larger regions.
+    double variation = 0.0, distant = 0.0;
+    unsigned regions = 0;
+    for (int i = 0; i < kAwbTileCount; ++i) {
+        const auto& tile = tiles[i];
+        if (tile.accepted < 8u || tile.weight < 1.0) continue;
+        const double distance = std::hypot(tile.sumLogR / tile.weight - dataLogR,
+                                           tile.sumLogB / tile.weight - dataLogB);
+        distant += detail::smoothstep(0.18, 0.38, distance);
+        variation += detail::smoothstep(0.025, 0.095, distance);
+        if (distance < 0.08)
+            regions |= 1u << ((i / kAwbTileColumns / 4) * 4 + i % kAwbTileColumns / 4);
+    }
+    int coverage = 0;
+    for (; regions; regions &= regions - 1) ++coverage;
+    out.uniformity = std::clamp(1.0 - variation / out.validTileCount, 0.0, 1.0);
+    out.chromaticDiversity = detail::smoothstep(0.025, 0.30, 1.0 - out.uniformity);
     const double robustDispersion = std::hypot(out.logGainMadR, out.logGainMadB);
     const double spanDispersion = 0.5 * std::hypot(out.logGainSpanR, out.logGainSpanB);
     out.mixedLightScore = std::clamp(
             0.35 * detail::smoothstep(0.055, 0.24, robustDispersion) +
             0.65 * detail::smoothstep(0.18, 0.70, spanDispersion),
             0.0, 1.0);
+    // A weighted median can sit on one of two equal modes and report zero MAD.
+    // Count the separated population independently of that median's local spread.
+    out.mixedLightScore = std::max(out.mixedLightScore,
+            detail::smoothstep(0.10, 0.45, distant / out.validTileCount));
     out.mixedIllumination = out.mixedLightScore >= 0.40;
 
     out.dataGainsRgb = {
@@ -356,16 +382,21 @@ inline Estimate resolve(
     const double neutralConfidence = std::sqrt(std::max(
             0.0, out.relativeNeutralEvidence * out.acceptedExposureFraction));
     const double mixedPenalty = 1.0 - 0.78 * out.mixedLightScore;
-    const double disagreementPenalty = 1.0 - 0.30 * detail::smoothstep(
-            0.30, 0.95, out.priorDisagreement);
+    const double evidence = out.chromaticDiversity * detail::smoothstep(1.0, 6.0, coverage);
+    const double conflict = detail::smoothstep(0.065, 0.30, out.priorDisagreement);
+    out.ambiguity = 1.0 - evidence * (1.0 - conflict * out.uniformity) * (1.0 - out.mixedLightScore);
     const double supportConfidence = std::sqrt(std::max(
             0.0, out.sampleSupport * out.tileSupport));
     out.confidence = std::clamp(
-            supportConfidence * neutralConfidence * mixedPenalty * disagreementPenalty,
+            supportConfidence * neutralConfidence * mixedPenalty * (1.0 - out.ambiguity),
             0.0, 1.0);
     out.dataAuthority = std::clamp(0.88 * out.confidence, 0.0,
             out.mixedIllumination ? 0.48 : 0.88);
 
+    // Only the unanchored fallback may actually consume this estimate. Bound the
+    // joint displacement in log-chroma space, preserving its direction.
+    if (out.priorDisagreement > 0.0)
+        out.dataAuthority = std::min(out.dataAuthority, 0.08 / out.priorDisagreement);
     const double finalLogR = priorLogR + out.dataAuthority * (dataLogR - priorLogR);
     const double finalLogB = priorLogB + out.dataAuthority * (dataLogB - priorLogB);
     out.finalGainsRgb = {
@@ -378,6 +409,27 @@ inline Estimate resolve(
             ? "READY_MIXED_LIGHT_CAMERA2_ANCHORED"
             : "READY_CONFIDENCE_WEIGHTED_CAMERA2_ANCHORED";
     return out;
+}
+
+enum class Owner { Exact, Recent, Gains, Explicit, Scene };
+
+inline void applyOwner(Estimate& estimate, Owner owner, std::array<double, 3> prior) {
+    if (owner == Owner::Scene) {
+        estimate.priorValid = false;
+        if (estimate.dataReady) estimate.status = estimate.dataAuthority > 0.0
+                ? "BOUNDED_SCENE_FALLBACK" : "AMBIGUOUS_SCENE_NO_CORRECTION";
+        return;
+    }
+    estimate.priorGainsRgb = estimate.finalGainsRgb = prior;
+    estimate.dataAuthority = 0.0;
+    estimate.method = "RESOLVED_WB_OBSERVER_ONLY";
+    switch (owner) {
+        case Owner::Exact: estimate.status = "READY_EXACT_CAMERA2_PAIR_UNMODIFIED"; break;
+        case Owner::Recent: estimate.status = "READY_RECENT_CAMERA2_PAIR_UNMODIFIED"; break;
+        case Owner::Gains: estimate.status = "READY_CAMERA2_GAINS_STATIC_CCM"; break;
+        case Owner::Explicit: estimate.status = "READY_EXPLICIT_LENS_AWB_HARD_AUTHORITY"; break;
+        case Owner::Scene: break;
+    }
 }
 
 }  // namespace bncam::awb

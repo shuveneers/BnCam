@@ -89,9 +89,7 @@ RAW_FN float rawConeGain(float r,float g,float b,float y) {
     return rawChromaGain(1.0f+lower/y,0.94f);
 }
 
-// Luminance and the dominant endpoint share the same monotone curve. A
-// single secant transports both opponent axes. For an almost neutral
-// input use the local slope to avoid cancellation in the divided difference.
+// Local slope of the unchanged Y curve for nearly achromatic highlights.
 RAW_FN float rawShoulderSlope(float x,float reserve) {
     if (x<=0.60f) return 1.0f;
     if (x<1.0f) return 0.16f/((x-0.20f)*(x-0.20f));
@@ -101,15 +99,29 @@ RAW_FN float rawShoulderSlope(float x,float reserve) {
     float f=room/(room+max(0.0f,slope*(x-1.10f)-0.156f));
     return slope*f*f;
 }
-RAW_FN float rawOpponentGain(float y,float target,float peak,float reserve) {
+// Preserve C/L through the luminance map while the opponent ray fits.
+// Negative excursions are dealt with by rawConeGain. For the upper face
+// the geometric limit is (1-target)/(peak-y). Keep part of the old peak
+// headroom for highlight gradients, then approach that limit with a C1 knee.
+RAW_FN float rawOpponentGain(float y,float target,float peak,float reserve,float spread) {
     if (peak<=0.60f) return 1.0f;
+    float desired=target/y;
     float span=max(0.0f,peak-y);
-    float secant=(rawShoulder(peak,reserve)-target)/max(span,1.e-7f);
+    float endpoint=rawShoulder(peak,reserve);
+    float cap=endpoint+(0.53f-0.16f*reserve)*(1.0f-endpoint);
+    float ratio=span*desired/max(1.e-12f,cap-target);
+    float color=desired*rawChromaGain(ratio,0.90f);
+    // Keep near-white light and its residual noise on the luminance slope.
+    // A narrow transition exaggerates small differences in pale highlights.
+    float evidence=rawUnitRamp(0.24f,0.65f,spread/peak);
+    if (evidence>=1.0f) return color;
+    float secant=(endpoint-target)/max(span,1.e-7f);
     if (span<0.002f) {
         float slope=rawShoulderSlope(y+0.5f*span,reserve);
         secant=slope+(secant-slope)*rawUnitRamp(0.0005f,0.002f,span);
     }
-    return max(0.0f,min(target/y,secant));
+    float grey=max(0.0f,min(desired,secant));
+    return grey+(color-grey)*evidence;
 }
 
 // After creative controls, impose BOTH bounds with one scalar. An already
@@ -126,6 +138,23 @@ RAW_FN float rawOutputGain(float r,float g,float b,float y,float prior) {
 #undef RAW_FN
 
 #ifndef __cplusplus
+float profileContrastCurve(float value, float signedControl) {
+    float v = clamp(value, 0.0, 1.0);
+    float factor = exp2(clamp(signedControl, -1.0, 1.0) * 0.75);
+    if (abs(factor - 1.0) < 1.0e-4) return v;
+    if (v < 0.5) return 0.5 * pow(max(0.0, 2.0 * v), factor);
+    return 1.0 - 0.5 * pow(max(0.0, 2.0 * (1.0 - v)), factor);
+}
+
+vec3 rawProfileContrast(vec3 rgb, float contrast) {
+    float contrastControl = clamp(contrast, -1.0, 1.0);
+    if (abs(contrastControl) < 1.0e-4) return rgb;
+    float y = max(0.0, dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
+    float mappedY = profileContrastCurve(y, contrastControl);
+    float scale = y > 1.0e-6 ? mappedY / y : 1.0;
+    return rgb * scale;
+}
+
 vec3 rawDisplayTone(vec3 rgb,float reserve) {
     if (any(isnan(rgb)) || any(isinf(rgb))) return vec3(0.0);
     float y=rawY(rgb.r,rgb.g,rgb.b);
@@ -133,7 +162,7 @@ vec3 rawDisplayTone(vec3 rgb,float reserve) {
     float cone=rawConeGain(rgb.r,rgb.g,rgb.b,y);
     float peak=y+cone*(rawPeak(rgb.r,rgb.g,rgb.b,y)-y);
     float target=rawShoulder(y,reserve);
-    float gain=cone*rawOpponentGain(y,target,peak,reserve);
+    float gain=cone*rawOpponentGain(y,target,peak,reserve,cone*(max(rgb.r,max(rgb.g,rgb.b))-min(rgb.r,min(rgb.g,rgb.b))));
     return vec3(target)+(rgb-vec3(y))*gain;
 }
 vec3 rawOutputGamut(vec3 rgb,vec3 original) {

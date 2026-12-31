@@ -19,7 +19,7 @@ class LightroomLegacyToneRawPreviewRemovalSourceContractTest {
         val preview = source("src/main/cpp/RawPreview.cpp")
         val backend = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.cpp")
         val header = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.h")
-        val shader = source("src/main/cpp/vulkan/shaders/raw_preview.comp")
+        val shader = source("src/main/cpp/vulkan/shaders/raw_preview_image.comp")
 
         val config = renderer.substringAfter("data class RawPreviewRenderConfig(").substringBefore(")")
         assertFalse(config.contains("shadowLift"))
@@ -40,6 +40,6 @@ class LightroomLegacyToneRawPreviewRemovalSourceContractTest {
         assertFalse(header.contains("userSoftBlackAnchor"))
         assertFalse(backend.contains("userBlackAnchorBits"))
         assertFalse(shader.contains("USER_BLACK_ANCHOR_INDEX"))
-        assertTrue(shader.contains("profileBlacks"))
+        assertTrue(shader.contains("photoControls("))
     }
 }

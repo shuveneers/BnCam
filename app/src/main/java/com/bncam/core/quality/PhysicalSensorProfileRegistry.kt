@@ -435,6 +435,7 @@ class PhysicalSensorProfileRegistry(private val cameraManager: CameraManager) {
             lensShadingGainFactors = shading?.gainFactors,
             aeState = metadata.get(CaptureResult.CONTROL_AE_STATE),
             awbState = metadata.get(CaptureResult.CONTROL_AWB_STATE),
+            flashFired = metadata.get(CaptureResult.FLASH_STATE) == CaptureResult.FLASH_STATE_FIRED,
             afState = metadata.get(CaptureResult.CONTROL_AF_STATE),
             sceneFlicker = metadata.get(CaptureResult.STATISTICS_SCENE_FLICKER),
             lensState = metadata.get(CaptureResult.LENS_STATE),

@@ -4,6 +4,8 @@ import android.hardware.HardwareBuffer
 import android.os.SystemClock
 import android.util.Log
 import com.bncam.core.debug.RawPreviewFirstActivationTrace
+import com.bncam.core.quality.RawColorHistory
+import com.bncam.core.quality.PhotographicProfile
 import com.bncam.core.engine.ImageUtils
 import com.bncam.core.quality.RawColorTransformEngine
 import com.bncam.core.runtime.RawPreviewResolutionPolicy
@@ -53,6 +55,11 @@ data class RawPreviewRenderConfig(
     val rotationDegrees: Int,
     val isBootstrap: Boolean = false,
     val preserveExactCamera2Pair: Boolean = false,
+    val lensId: String = "",
+    val manualMatrix: FloatArray? = null,
+    val colorBinding: com.bncam.core.quality.CalibrationProfileBinding? = null,
+    val calibrate: ((FloatArray) -> FloatArray?)? = null,
+    val photoRevision: Long = 0L,
     val calibrationSensorId: String = "",
     val staticBlackLevels: FloatArray? = null,
     val staticWhiteLevel: Int = 0,
@@ -253,7 +260,8 @@ class RawPreviewRenderer(
         val renderMatrix: FloatArray,
         val camera2PriorWb: FloatArray,
         val camera2PriorMatrix: FloatArray,
-        val exactPair: ExactFrameColorPair?
+        val frame: RawColorHistory.Frame,
+        val owner: String, val timestamp: Long, val preserveScale: Boolean
     )
 
     private val executor = ScheduledThreadPoolExecutor(1) { runnable ->
@@ -291,18 +299,20 @@ class RawPreviewRenderer(
     private val backendPrepared = AtomicBoolean(false)
     private val backendPreparedAtNs = AtomicLong(0L)
     private data class ExactFrameColorPair(
+        val lensId: String,
         val wbGains: FloatArray,
         val colorMatrix: FloatArray
     )
 
-    private val liveWhiteBalanceOverride = AtomicReference<FloatArray?>(null)
     private val liveWhiteBalanceColorPair = AtomicReference<ExactFrameColorPair?>(null)
     // System-AWB RAW preview must consume WB + CCM from the same sensor timestamp. A WB-only
     // convergence override can otherwise pair one frame's gains with another frame's matrix.
-    private val exactFrameColorPairs = ConcurrentHashMap<RawPreviewFrameMetadataCache.Key, ExactFrameColorPair>()
+    val colorHistory = RawColorHistory()
+    private class Observation(val frame: RawColorHistory.Frame, val gains: FloatArray?, val matrix: FloatArray?)
+    private val exactFrameColorPairs = ConcurrentHashMap<RawPreviewFrameMetadataCache.Key, Observation>()
     private val frameMetadata = RawPreviewFrameMetadataCache()
-    private val autoWhiteBalanceColorPair = AtomicReference<ExactFrameColorPair?>(null)
-    @Volatile private var colorAuditStartedMs = 0L
+    private val photos = com.bncam.core.quality.PreviewPhotoState()
+    private var photoRevision = 0L
     private var lastColorAuditMs = 0L
     private val latestOfferedSensorTimestampNs = AtomicLong(Long.MIN_VALUE)
     private val lastRendererOfferElapsedNs = AtomicLong(0L)
@@ -647,12 +657,19 @@ class RawPreviewRenderer(
         val now = SystemClock.elapsedRealtimeNanos()
         val result = synchronized(pendingRequestLock) {
             pendingFrames.poll(
-                ready = { !it.config.preserveExactCamera2Pair ||
-                    liveWhiteBalanceOverride.get() != null ||
-                    exactFrameColorPairs.containsKey(metadataKey(it)) ||
-                    // Some HALs supply valid calibration without an exact WB/CCM pair.
-                    // Fall back to the configured pair as a unit after the metadata grace period.
-                    (!it.config.isBootstrap && now - it.offeredElapsedNs >= METADATA_PAIR_GRACE_NS) },
+                // Choose only after BOTH halves have arrived. Popping on color alone and
+                // requeuing would discard a ready older frame and starve native fence polls.
+                ready = { frame ->
+                    val key = metadataKey(frame)
+                    RawPreviewPairing.ready(
+                        ageNs = now - frame.offeredElapsedNs,
+                        colorReady = !frame.config.preserveExactCamera2Pair ||
+                            liveWhiteBalanceColorPair.get()?.lensId == frame.config.lensId ||
+                            exactFrameColorPairs.containsKey(key),
+                        calibrationReady = frame.config.calibrationSensorId.isBlank() ||
+                            frameMetadata.hasExact(key, now)
+                    )
+                },
                 expired = { !isCurrent(it) || (it.config.preserveExactCamera2Pair &&
                     now - it.offeredElapsedNs > COLOR_PAIR_MAX_WAIT_NS) }
             )
@@ -744,27 +761,11 @@ class RawPreviewRenderer(
      * frame, so WB slider/AWB convergence does not require rebuilding the preview calibration or
      * touching Camera2 session state.
      */
-    fun updateWhiteBalanceGains(gains: FloatArray?) {
-        // Gain-only is retained only as a compatibility/clear boundary. Live manual WB uses
-        // updateWhiteBalanceColorPair so the sensor WB diagonal and its post-WB CCM change atomically.
+    fun clearLiveWhiteBalance() {
         liveWhiteBalanceColorPair.set(null)
-        if (gains == null) {
-            liveWhiteBalanceOverride.set(null)
-            return
-        }
-        if (gains.size < 4 || gains.take(4).any { !it.isFinite() || it !in 0.25f..6.0f }) {
-            Log.w(TAG, "RAW_PREVIEW_LIVE_WB_REJECTED gains=${gains.joinToString(prefix = "[", postfix = "]")}")
-            return
-        }
-        liveWhiteBalanceOverride.set(gains.copyOf(4))
     }
 
-    fun updateWhiteBalanceColorPair(gains: FloatArray?, colorMatrix: FloatArray?) {
-        if (gains == null || colorMatrix == null) {
-            liveWhiteBalanceColorPair.set(null)
-            liveWhiteBalanceOverride.set(null)
-            return
-        }
+    fun updateWhiteBalanceColorPair(gains: FloatArray, colorMatrix: FloatArray, lensId: String) {
         if (gains.size < 4 || gains.take(4).any { !it.isFinite() || it !in 0.25f..6.0f } ||
             colorMatrix.size < 9 ||
             !RawColorTransformEngine.validateSensorToLinearSrgbMatrix(colorMatrix.copyOf(9)).valid
@@ -772,30 +773,16 @@ class RawPreviewRenderer(
             Log.w(TAG, "RAW_PREVIEW_LIVE_COLOR_PAIR_REJECTED")
             return
         }
-        val pair = ExactFrameColorPair(gains.copyOf(4), colorMatrix.copyOf(9))
-        liveWhiteBalanceOverride.set(pair.wbGains.copyOf())
+        val pair = ExactFrameColorPair(lensId, gains.copyOf(4), colorMatrix.copyOf(9))
         liveWhiteBalanceColorPair.set(pair)
     }
 
-    fun updateExactFrameCamera2ColorPair(
-        sensorTimestampNs: Long,
-        generation: Int,
-        sensorId: String,
-        source: ViewfinderEffectiveSource,
-        gains: FloatArray,
-        colorMatrix: FloatArray
-    ) {
-        if (sensorTimestampNs <= 0L || sensorId.isBlank() || gains.size < 4 || colorMatrix.size < 9 ||
-            gains.take(4).any { !it.isFinite() || it !in 0.25f..6.0f } ||
-            !RawColorTransformEngine.validateSensorToLinearSrgbMatrix(colorMatrix.copyOf(9)).valid
-        ) {
-            return
-        }
-        val key = RawPreviewFrameMetadataCache.Key(generation, sensorId, source, sensorTimestampNs)
-        exactFrameColorPairs[key] = ExactFrameColorPair(
-            wbGains = gains.copyOf(4),
-            colorMatrix = colorMatrix.copyOf(9)
-        )
+    fun recordCameraColor(frame: RawColorHistory.Frame, source: ViewfinderEffectiveSource,
+                          gains: FloatArray?, matrix: FloatArray?, trusted: Boolean) {
+        colorHistory.observe(frame, gains, matrix, trusted)
+        if (closed || frame.timestamp <= 0L) return
+        val key = RawPreviewFrameMetadataCache.Key(frame.generation, frame.sensor, source, frame.timestamp)
+        exactFrameColorPairs[key] = Observation(frame, gains, matrix)
         if (hasPendingRequest()) scheduleDrain()
         if (exactFrameColorPairs.size > 24) {
             val oldest = exactFrameColorPairs.keys.minByOrNull { it.timestampNs }
@@ -817,31 +804,32 @@ class RawPreviewRenderer(
         if (hasPendingRequest()) scheduleDrain()
     }
 
-    fun clearExactFrameCamera2ColorPairs() {
-        exactFrameColorPairs.clear()
-    }
+    // A settings emission and a slow calibration rebuild may complete in either order.
+    // Always overlay the last matching immutable plan, including on bootstrap.
+    @Synchronized fun bindProfile(profileId: String, token: Long) = photos.bind(profileId, token)
 
-    /** System-Auto temporal render pair. Exact Camera2 timestamp pairs remain stored separately
-     * so the physical estimator keeps an independent metadata prior. */
-    fun updateAutoWhiteBalanceColorPair(gains: FloatArray?, colorMatrix: FloatArray?) {
-        if (gains == null || colorMatrix == null) {
-            autoWhiteBalanceColorPair.set(null)
-            return
+    @Synchronized fun updatePhotographic(profileId: String, token: Long, plan: PhotographicProfile) {
+        if (!photos.update(profileId, token, plan)) return
+        val current = activeConfig ?: return
+        if (current.profileId == profileId && current.photographic != plan) {
+            activeConfig = current.copy(photographic = plan, photoRevision = ++photoRevision)
+            configRevision.incrementAndGet()
         }
-        if (gains.size < 4 || colorMatrix.size < 9 ||
-            gains.take(4).any { !it.isFinite() || it !in 0.25f..6.0f } ||
-            !RawColorTransformEngine.validateSensorToLinearSrgbMatrix(colorMatrix.copyOf(9)).valid
-        ) return
-        autoWhiteBalanceColorPair.set(
-            ExactFrameColorPair(gains.copyOf(4), colorMatrix.copyOf(9))
-        )
     }
 
-    fun clearAutoWhiteBalanceColorPair() {
-        autoWhiteBalanceColorPair.set(null)
+    @Synchronized fun updateLiveColorTuning() {
+        val current = activeConfig ?: return
+        val contrast = com.bncam.core.quality.ViewfinderLiveTuning.snapshot().contrastOffset
+        if (current.profileContrast != contrast) activeConfig = current.copy(profileContrast = contrast)
     }
 
-    fun configure(config: RawPreviewRenderConfig?) {
+    @Synchronized fun configure(candidate: RawPreviewRenderConfig?) {
+        val config = candidate?.let {
+            val plan = photos.resolve(it.profileId, it.photographic)
+            if (activeConfig?.photographic != plan || activeConfig?.profileId != it.profileId) photoRevision++
+            it.copy(photographic = plan, photoRevision = photoRevision,
+                profileContrast = com.bncam.core.quality.ViewfinderLiveTuning.snapshot().contrastOffset)
+        }
         if (config != null && !config.isSafeForNativePreview()) {
             Log.e(
                 TAG,
@@ -856,14 +844,15 @@ class RawPreviewRenderer(
         val previous = activeConfig
         val routeChanged = config == null || previous == null ||
             previous.pipelineGeneration != config.pipelineGeneration ||
-            previous.source != config.source || previous.profileId != config.profileId
+            previous.source != config.source || previous.profileId != config.profileId ||
+            previous.calibrationSensorId != config.calibrationSensorId
         activeConfig = config
         if (routeChanged) {
-            colorAuditStartedMs = SystemClock.elapsedRealtime()
-            liveWhiteBalanceOverride.set(null)
-            exactFrameColorPairs.clear()
-            frameMetadata.clear()
-            autoWhiteBalanceColorPair.set(null)
+            // The first result may arrive before the first profile build. Retain observations
+            // already keyed to the new route, even when replacing a bootstrap configuration.
+            exactFrameColorPairs.keys.removeAll { key -> config == null || key.generation != config.pipelineGeneration ||
+                key.sensorId != config.calibrationSensorId || key.source != config.source }
+            if (config == null) frameMetadata.clear()
             configRevision.incrementAndGet()
             latestOfferedSensorTimestampNs.set(Long.MIN_VALUE)
             clearPendingRequests()
@@ -983,7 +972,12 @@ class RawPreviewRenderer(
         val accepted = runCatching {
             executor.schedule({
                 drainScheduled.set(false)
-                drainLatest()
+                try {
+                    drainLatest()
+                } catch (error: Exception) {
+                    Log.e(TAG, "RAW_PREVIEW_DRAIN_FAILED", error)
+                    if (hasPendingRequest() || pendingGpuRequests.isNotEmpty()) scheduleDrain(5L)
+                }
             }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
         }.isSuccess
         if (!accepted) drainScheduled.set(false)
@@ -994,6 +988,9 @@ class RawPreviewRenderer(
         reclaimCompletedGpuOutputSlots()
         // Finish the sole interop probe before considering another fresh frame. A second frame
         // would otherwise see PROBING as CPU fallback and eagerly compile the legacy pipeline.
+        // This executor serializes submissions. Only an actual pending native request
+        // can own a probe between drain calls, including after an edit or route switch.
+        gpuInteropController.recoverAbandonedProbe(pendingGpuRequests.isNotEmpty())
         val probing = gpuInteropController.snapshot().mode == RawPreviewGpuInteropMode.PROBING
         val pendingFirst = if (probing) pendingGpuRequests.poll() else null
         val fresh = if (pendingFirst == null && availableOutputSlots.isNotEmpty() &&
@@ -1004,13 +1001,6 @@ class RawPreviewRenderer(
             return
         }
         val polling = pending != null
-        if (!polling && isCurrent(request) && request.config.calibrationSensorId.isNotBlank() &&
-            !frameMetadata.hasExact(metadataKey(request), SystemClock.elapsedRealtimeNanos()) &&
-            SystemClock.elapsedRealtimeNanos() - request.offeredElapsedNs < METADATA_PAIR_GRACE_NS
-        ) {
-            requeueWaitingForMetadata(request)
-            return
-        }
         val slot = pending?.slot ?: acquireOutputSlot()
         if (slot == null) {
             droppedBusy++
@@ -1101,6 +1091,41 @@ class RawPreviewRenderer(
                 cropWidth = requestGeometry?.cropWidth ?: 0,
                 cropHeight = requestGeometry?.cropHeight ?: 0
             )
+            val colors = request.resolvedColors ?: run {
+                val liveColorPair = liveWhiteBalanceColorPair.get()?.takeIf { it.lensId == request.config.lensId }
+                val liveWb = liveColorPair?.wbGains
+                val input = exactFrameColorPairs.remove(metadataKey(request))
+                val config = request.config
+                val frame = input?.frame ?: RawColorHistory.Frame(config.calibrationSensorId,
+                    config.pipelineGeneration, request.sensorTimestampNs, calibration.iso ?: 0,
+                    calibration.exposureNs ?: 0L)
+                val camera = colorHistory.recent(frame, input?.gains, input?.matrix)
+                val display = colorHistory.forDisplay(camera, config.wbGains, config.colorMatrix,
+                    if (camera.paired || input == null) null else config.colorBinding?.staticForGains(camera.gains),
+                    config.manualMatrix, input != null)
+                val prior = camera.gains ?: floatArrayOf(1f, 1f, 1f, 1f)
+                val matrix = checkNotNull(display.matrix)
+                val scene = if (display.gains == null && liveWb == null) colorHistory.fallback(frame) else null
+                // A configured pair includes its profile correction. Do not apply it twice.
+                val calibrated = if (liveWb == null && display.owner != "DISPLAY_CONFIG")
+                    config.calibrate?.invoke(prior) else null
+                val owner = when {
+                    liveWb != null -> "LIVE_MANUAL"
+                    calibrated != null -> "EXPLICIT_CALIBRATION"
+                    else -> display.owner
+                }
+                ResolvedColors(
+                    renderWb = liveWb ?: calibrated ?: display.gains ?: scene ?: prior,
+                    renderMatrix = config.manualMatrix ?: liveColorPair?.colorMatrix ?: matrix,
+                    camera2PriorWb = prior, camera2PriorMatrix = matrix, frame = frame,
+                    owner = owner, timestamp = display.timestamp,
+                    preserveScale = camera.gains != null && display.owner != "DISPLAY_CONFIG" && liveWb == null && calibrated == null
+                ).also { request.resolvedColors = it }
+            }
+            val effectiveWbGains = colors.renderWb
+            val effectiveColorMatrix = colors.renderMatrix
+            val camera2PriorWbGains = colors.camera2PriorWb
+            val camera2PriorColorMatrix = colors.camera2PriorMatrix
             val interopSnapshot = RawPreviewInteropCapabilities.latest
             val interopEglGeneration = pending?.interopEglGeneration ?: (interopSnapshot?.eglGeneration ?: -1)
             val gpuDecision = if (polling) null else gpuInteropController.decision(
@@ -1152,46 +1177,6 @@ class RawPreviewRenderer(
                 slot.ensureCpuRgbaBuffer(bytes.toInt()).apply { clear() }
             }
 
-            val colors = request.resolvedColors ?: run {
-                val liveColorPair = liveWhiteBalanceColorPair.get()
-                val liveWb = liveColorPair?.wbGains?.copyOf() ?: liveWhiteBalanceOverride.get()?.copyOf()
-                // Keep the exact Camera2 prior associated with this submitted sensor frame.
-                val exactFramePair = if (liveWb == null) {
-                    exactFrameColorPairs.remove(metadataKey(request))
-                } else {
-                    null
-                }
-                val autoPair = if (liveWb == null && !request.config.preserveExactCamera2Pair)
-                    autoWhiteBalanceColorPair.get() else null
-                val auditNow = SystemClock.elapsedRealtime()
-                if (com.bncam.BuildConfig.DEBUG && auditNow - colorAuditStartedMs < 8_000L &&
-                    auditNow - lastColorAuditMs >= 250L) {
-                    lastColorAuditMs = auditNow
-                    val owner = when {
-                        liveWb != null -> "EXPLICIT_LIVE"
-                        autoPair != null -> "TEMPORAL_AUTO"
-                        exactFramePair != null -> "EXACT_TIMESTAMP"
-                        else -> "CONFIG_FALLBACK"
-                    }
-                    Log.i(TAG, "RAW_PREVIEW_COLOR_OWNER generation=${request.config.pipelineGeneration} " +
-                        "ageMs=${auditNow-colorAuditStartedMs} owner=$owner bootstrap=${request.config.isBootstrap} " +
-                        "timestamp=${request.sensorTimestampNs} sensor=${request.config.calibrationSensorId} " +
-                        "wb=${(liveWb ?: autoPair?.wbGains ?: exactFramePair?.wbGains ?: request.config.wbGains).contentToString()} " +
-                        "ccm=${(liveColorPair?.colorMatrix ?: autoPair?.colorMatrix ?: exactFramePair?.colorMatrix ?: request.config.colorMatrix).contentToString()}")
-                }
-                ResolvedColors(
-                    renderWb = (liveWb ?: autoPair?.wbGains ?: exactFramePair?.wbGains ?: request.config.wbGains).copyOf(),
-                    renderMatrix = (liveColorPair?.colorMatrix ?: autoPair?.colorMatrix ?: exactFramePair?.colorMatrix ?: request.config.colorMatrix).copyOf(),
-                    camera2PriorWb = (exactFramePair?.wbGains ?: request.config.wbGains).copyOf(),
-                    camera2PriorMatrix = (exactFramePair?.colorMatrix ?: request.config.colorMatrix).copyOf(),
-                    exactPair = exactFramePair
-                ).also { request.resolvedColors = it }
-            }
-            val exactFramePair = colors.exactPair
-            val effectiveWbGains = colors.renderWb
-            val effectiveColorMatrix = colors.renderMatrix
-            val camera2PriorWbGains = colors.camera2PriorWb
-            val camera2PriorColorMatrix = colors.camera2PriorMatrix
             RawPreviewFirstActivationTrace.nativeRenderStarted(
                 source = request.config.source.name,
                 generation = request.config.pipelineGeneration,
@@ -1210,7 +1195,11 @@ class RawPreviewRenderer(
                 camera2PriorWbGains = camera2PriorWbGains,
                 colorMatrix = effectiveColorMatrix,
                 exposureGain = calibration.displayGain,
-                preserveExactWb = request.config.preserveExactCamera2Pair && exactFramePair != null,
+                preserveExactWb = colors.preserveScale,
+                colorBindingKey = request.config.colorBinding?.takeIf { it.sensorAuthorityId == colors.frame.sensor }
+                    ?.nativeColorKey.orEmpty(),
+                pairedColor = colors.owner == "CAMERA2_EXACT" || colors.owner == "CAMERA2_RECENT",
+                manualMatrix = request.config.manualMatrix != null || colors.owner == "LIVE_MANUAL",
                 captureSensitivityIso = calibration.iso ?: request.config.captureSensitivityIso,
                 captureExposureTimeNs = calibration.exposureNs ?: request.config.captureExposureTimeNs,
                 physicalGreenNoiseSo = request.config.physicalGreenNoiseSo,
@@ -1476,10 +1465,7 @@ class RawPreviewRenderer(
                 physicalAwbPriorDisagreement = result.getOrElse(609) { 0 } / 1_000_000.0f,
                 physicalAwbValidTileCount = result.getOrElse(610) { 0 },
                 physicalAwbAcceptedSampleCount = result.getOrElse(611) { 0 },
-                // Physical scene evidence may update the temporal owner only when the RAW frame
-                // carried an exact Camera2 WB+CCM prior from the same sensor timestamp. Missing
-                // metadata never turns the current temporal render pair into its own estimator prior.
-                physicalAwbDataReady = result.getOrElse(612) { 0 } != 0 && exactFramePair != null,
+                physicalAwbDataReady = result.getOrElse(612) { 0 } != 0,
                 spatialExposureTileCount = result.getOrElse(613) { 0 },
                 spatialExposureSceneP10 = result.getOrElse(614) { 0 } / 1_000_000.0f,
                 spatialExposureSceneP25 = result.getOrElse(615) { 0 } / 1_000_000.0f,
@@ -1520,6 +1506,20 @@ class RawPreviewRenderer(
                 normalizedRawMax = frame.normalizedRawMax,
                 sceneP50 = frame.spatialExposureSceneP50
             )
+            val config = request.config
+            val preview = RawColorHistory.Preview(colors.frame, config.profileId, colors.owner, "",
+                effectiveWbGains, result.getOrElse(625) { 0 } / 1e6f, config.photoRevision, colors.timestamp,
+                result.getOrElse(626) { 0 } / 1e6f,
+                if (colors.owner == "SCENE_FALLBACK" && frame.physicalAwbDataReady && frame.physicalAwbDataAuthority > 0f)
+                    floatArrayOf(frame.physicalAwbFinalRgb[0], 1f, 1f, frame.physicalAwbFinalRgb[2]) else null)
+            colorHistory.published(preview)
+            val auditNow = SystemClock.elapsedRealtime()
+            if (com.bncam.BuildConfig.DEBUG && auditNow - lastColorAuditMs >= 1500L) {
+                lastColorAuditMs = auditNow
+                Log.i(TAG, "RAW_PREVIEW_COLOR_OWNER owner=${preview.owner} generation=${config.pipelineGeneration}/${preview.revision} " +
+                    "ts=${frame.sensorTimestampNs} color=${preview.colorTimestamp} gains=${preview.gains.contentToString()} " +
+                    "profile=${preview.profile} requested=${config.photographic.whitePoint} whitePoint=${preview.whitePoint} probe=${preview.midProbe} transfer=sRGB_photo_v1")
+            }
             onFrame(frame)
             delivered = true
             logDiagnostics(frame)
@@ -1742,6 +1742,7 @@ class RawPreviewRenderer(
             append(",demosaic=connected")
             append(",wbCcm=").append(if (calibrationConnected) "connected" else "invalid")
             append(",exposure=connected")
+            append(",whitePoint=").append(config.photographic.whitePoint)
             append(",saturation=").append(config.profileSaturation)
             append(",captureDetail=").append(if (captureDetailNeutral) "intentionally_preview_neutral" else "active")
             append(",rawDenoise=removed")
@@ -1776,7 +1777,7 @@ class RawPreviewRenderer(
         return request.configRevision == configRevision.get() &&
             current != null &&
             current.pipelineGeneration == request.config.pipelineGeneration &&
-            current.source == request.config.source
+            current.photoRevision == request.config.photoRevision && current.source == request.config.source
     }
 
     private fun releaseRequest(request: Request) {
@@ -1902,11 +1903,6 @@ class RawPreviewRenderer(
         request.config.source, request.sensorTimestampNs
     )
 
-    private fun requeueWaitingForMetadata(request: Request) {
-        enqueuePendingRequest(request)
-        if (hasPendingRequest()) scheduleDrain(2L)
-    }
-
     private fun resolveCalibration(request: Request): ResolvedCalibration {
         val config = request.config
         val match = frameMetadata.match(metadataKey(request), SystemClock.elapsedRealtimeNanos())
@@ -1981,7 +1977,6 @@ class RawPreviewRenderer(
         const val MAX_QUARANTINED_GPU_BACKINGS_PER_SLOT = 2
         const val MAX_PENDING_REQUESTS = 4
         const val COLOR_PAIR_MAX_WAIT_NS = 150_000_000L
-        const val METADATA_PAIR_GRACE_NS = 20_000_000L
         const val DIAGNOSTIC_INTERVAL_MS = 2_000L
         const val CONFIG_DIAGNOSTIC_INTERVAL_MS = 5_000L
     }

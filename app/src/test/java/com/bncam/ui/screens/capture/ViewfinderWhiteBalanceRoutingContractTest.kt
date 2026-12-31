@@ -35,13 +35,13 @@ class ViewfinderWhiteBalanceRoutingContractTest {
     }
 
     @Test
-    fun `cached same generation hal gains let kelvin drag update yuv immediately`() {
+    fun yuvCompensationUsesCurrentPhysicalResultForTheSelectedLens() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-        val commit = manager.substringAfter("private fun commitLiveWhiteBalanceTarget(")
-            .substringBefore("fun setViewfinderWhiteBalance(")
-        assertTrue(commit.contains("latestLiveWhiteBalanceBaseGeneration == pipelineGeneration"))
-        assertTrue(commit.contains("publishLiveWhiteBalanceDisplayCompensation(baseGains, targetSensorGains)"))
-        assertTrue(manager.contains("latestLiveWhiteBalanceBaseGeneration = sessionGeneration"))
-        assertTrue(manager.contains("nowMs - lastLiveWhiteBalanceDisplayUpdateMs < 16L"))
+        val update = manager.substringAfter("private fun updateLiveWhiteBalanceDisplayCompensation(")
+            .substringBefore("private fun applyLiveWhiteBalancePolicy")
+        assertTrue(update.contains("identity.selectedLensId != liveWhiteBalanceTargetCameraId"))
+        assertTrue(update.contains("previewCaptureResult(result, identity.physicalCameraId) ?: return"))
+        assertTrue(update.contains("baseCameraGains = floatArrayOf(base.red, base.greenEven, base.greenOdd, base.blue)"))
+        assertTrue(update.contains("targetGains = target"))
     }
 }

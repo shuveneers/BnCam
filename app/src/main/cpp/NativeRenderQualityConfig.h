@@ -139,6 +139,8 @@ struct NativeRenderQualityConfig {
     float wbGreenOdd = 1.0f;
     float wbBlue = 1.0f;
     bool wbFromMetadata = false;
+    bool recentColorPair = false;
+    bool manualMatrix = false;
 
     // Color matrix
     float colorMatrix[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};

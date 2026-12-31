@@ -1,6 +1,9 @@
 #include "RawPreview.h"
+#include "PreviewColorNoise.h"
+#include "RawColorTrace.h"
 #include "PhysicalAwbEstimator.h"
 #include "RawCameraColorCharacterizationOwnership.h"
+#include "RawCameraAdaptiveColorAuthority.h"
 #include "RawCameraColorProfileRegistry.h"
 #include "RawCameraColorProfileResolver.h"
 #include "RawCameraDngForwardTransform.h"
@@ -8,6 +11,8 @@
 
 #if defined(BNCAM_ENABLE_RAW_PREVIEW_CPU_REFERENCE)
 #include "Demosaic.h"
+#include "SoftHighlightTone.h"
+#include "vulkan/shaders/RawBaselineColor.glsl"
 #include "ProfileColorManagement.h"
 #include <opencv2/imgproc.hpp>
 #endif
@@ -152,9 +157,7 @@ cv::Mat cpuDemosaicFallback(
     }
 }
 
-void applyCpuAwbCcm(cv::Mat& rgb, const NativeRenderQualityConfig& quality) {
-    const float green = std::max(1.0e-4f, 0.5f * (quality.wbGreenEven + quality.wbGreenOdd));
-    const float wb[3] = {quality.wbRed / green, 1.0f, quality.wbBlue / green};
+void applyCpuAwbCcm(cv::Mat& rgb, const std::array<float,3>& wb, const std::array<float,9>& matrix) {
     cv::parallel_for_(cv::Range(0, rgb.rows), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             cv::Vec3f* row = rgb.ptr<cv::Vec3f>(y);
@@ -164,9 +167,10 @@ void applyCpuAwbCcm(cv::Mat& rgb, const NativeRenderQualityConfig& quality) {
                 const float g = value[1] * wb[1];
                 const float b = value[2] * wb[2];
                 row[x] = cv::Vec3f(
-                        std::max(0.0f, quality.colorMatrix[0] * r + quality.colorMatrix[1] * g + quality.colorMatrix[2] * b),
-                        std::max(0.0f, quality.colorMatrix[3] * r + quality.colorMatrix[4] * g + quality.colorMatrix[5] * b),
-                        std::max(0.0f, quality.colorMatrix[6] * r + quality.colorMatrix[7] * g + quality.colorMatrix[8] * b));
+                        matrix[0] * r + matrix[1] * g + matrix[2] * b,
+                        matrix[3] * r + matrix[4] * g + matrix[5] * b,
+                        matrix[6] * r + matrix[7] * g + matrix[8] * b);
+                for (int c=0;c<3;++c) if (!std::isfinite(row[x][c])) row[x][c]=0.f;
             }
         }
     });
@@ -248,15 +252,10 @@ std::array<float, 4096> identityPreviewLut() {
 void toneAndPackPreview(
         const cv::Mat& rgb,
         const NativeRenderQualityConfig& quality,
-        float exposureGain,
+        float exposureGain, float reserve, float shot, float readNoise,
         std::uint8_t* outputRgba,
         RawPreviewResult& result
 ) {
-    constexpr int lutSize = 4096;
-    static const auto toneLut = identityPreviewLut();
-    const bool profileColorActive =
-            std::abs(quality.profileColorSaturation) >= 1.0e-4f ||
-            std::abs(quality.profileColorContrast) >= 1.0e-4f;
     std::atomic<int> rgbMinimum{255};
     std::atomic<int> rgbMaximum{0};
     std::atomic<std::uint64_t> rgbSum{0u};
@@ -272,39 +271,25 @@ void toneAndPackPreview(
             const cv::Vec3f* row = rgb.ptr<cv::Vec3f>(y);
             std::uint8_t* destination = outputRgba + static_cast<std::size_t>(y) * rgb.cols * 4u;
             for (int x = 0; x < rgb.cols; ++x) {
-                float r = std::max(0.0f, row[x][0] * exposureGain);
-                float g = std::max(0.0f, row[x][1] * exposureGain);
-                float b = std::max(0.0f, row[x][2] * exposureGain);
-                float luma = std::max(1.0e-6f, 0.2126f * r + 0.7152f * g + 0.0722f * b);
-                constexpr float shoulderStart = 0.68f;
-                if (luma > shoulderStart) {
-                    constexpr float headroom = 1.0f - shoulderStart;
-                    const float mapped = shoulderStart + headroom * (luma - shoulderStart) /
-                            ((luma - shoulderStart) + headroom);
-                    const float scale = mapped / luma;
-                    r *= scale; g *= scale; b *= scale; luma = mapped;
+                const bncam::highlight::Rgb scene{row[x][0]*exposureGain,row[x][1]*exposureGain,row[x][2]*exposureGain};
+                const auto tone=bncam::tone::softHighlightTone(scene,reserve);
+                float r=tone.r, g=tone.g, b=tone.b;
+                if (std::max({scene.r,scene.g,scene.b})>1.f) ++localCommonScalePixels;
+                if (std::abs(quality.profileColorContrast)>=1.e-4f) {
+                    const float y=bncam::tone::rawY(r,g,b);
+                    const float k=y>1.e-6f?bncamProfileContrastCurve(y,quality.profileColorContrast)/y:1.f;
+                    r*=k;g*=k;b*=k;
                 }
-                // Preserve WB/CCM channel ratios when a RAW_SENSOR highlight exceeds display
-                // gamut. Independent final clamping was the source of magenta highlights.
-                const float maximumChannel = std::max(r, std::max(g, b));
-                if (maximumChannel > 1.0f) {
-                    const float commonScale = 1.0f / maximumChannel;
-                    r *= commonScale;
-                    g *= commonScale;
-                    b *= commonScale;
-                    luma *= commonScale;
-                    ++localCommonScalePixels;
-                }
-                const float position = std::clamp(luma * static_cast<float>(lutSize - 1),
-                                                  0.0f, static_cast<float>(lutSize - 1));
-                const int first = static_cast<int>(position);
-                const int second = std::min(lutSize - 1, first + 1);
-                const float mapped = toneLut[static_cast<std::size_t>(first)] * (1.0f - (position - first)) +
-                        toneLut[static_cast<std::size_t>(second)] * (position - first);
-                const float scale = mapped / std::max(luma, 1.0e-6f);
-                r *= scale; g *= scale; b *= scale;
-                if (profileColorActive) applyBncamProfileColorManagement(r, g, b, quality);
-                bncam::photo::linear(quality.photographic,r,g,b,(2.f*x+1)/rgb.cols-1.f,(2.f*y+1)/rgb.rows-1.f);
+                const float lum=bncam::tone::rawY(r,g,b);
+                const float sigma=std::min(.05f,exposureGain*std::sqrt(std::max(0.f,shot*row[x][1]+readNoise)));
+                const float gain=bncam::baseline::rawSceneColorGain(r,g,b,lum,sigma,
+                        bncam::baseline::rawSceneSaturation(scene.r,scene.g,scene.b));
+                r=lum+(r-lum)*gain;g=lum+(g-lum)*gain;b=lum+(b-lum)*gain;
+                applyBncamProfileColorManagement(r,g,b,quality,false,false);
+                auto mapped=bncam::tone::softHighlightGamut({r,g,b},tone);
+                r=mapped.r;g=mapped.g;b=mapped.b;
+                bncam::photo::photoRawTone(quality.photographic,r,g,b);
+                bncam::photo::linear(quality.photographic,r,g,b,(2.f*x+1)/rgb.cols-1.f,(2.f*y+1)/rgb.rows-1.f,true);
                 const std::uint8_t output[3] = {
                         quantizePreviewSrgb(r),
                         quantizePreviewSrgb(g),
@@ -488,7 +473,7 @@ RawPreviewResult renderRawPreviewRgba(
     const auto previewProfileRegistry =
             bncam::color::RawCameraColorProfileRegistry::instance().snapshot();
     const auto previewProfileResolution = bncam::color::resolveRawCameraColorProfile(
-            previewProfileRegistry, {previewEffectiveCcm, previewRequest.wbRgb});
+            previewProfileRegistry, {previewEffectiveCcm, previewRequest.wbRgb, parameters.colorBindingKey});
     const bncam::color::RawCameraNativeHueSatProfile* previewProfile = nullptr;
     if (previewProfileResolution.profileIndex < previewProfileRegistry.profiles.size()) {
         previewProfile = &previewProfileRegistry.profiles[previewProfileResolution.profileIndex];
@@ -516,11 +501,24 @@ RawPreviewResult renderRawPreviewRgba(
                     previewHueSatMapAvailable,
                     previewHueSatMapAvailable && previewProfile != nullptr && previewProfile->valid(),
                     true});
-    const bool previewCalibratedMatrixActive = previewCharacterizationPlan.calibratedMatrixApply;
-    const bool previewCalibratedHueSatMapActive = previewCharacterizationPlan.calibratedHueSatMapApply;
+    const bool previewCalibratedMatrixActive = !parameters.quality.manualMatrix &&
+            previewCharacterizationPlan.calibratedMatrixApply;
+    const bool previewCalibratedHueSatMapActive = previewCalibratedMatrixActive &&
+            previewCharacterizationPlan.calibratedHueSatMapApply;
+    const auto authority = bncam::color::resolveRawAdaptiveColorAuthority({
+            parameters.pairedColor, previewCalibratedMatrixActive && previewForwardTransform.ready,
+            previewCalibratedHueSatMapActive, previewEffectiveCcm, previewForwardTransform.postWbToLinearSrgb,
+            previewProfileResolution.wbFitLogRmse});
     previewRequest.colorMatrix = previewCalibratedMatrixActive
-            ? previewForwardTransform.postWbToLinearSrgb
+            ? (authority.ready ? authority.effectivePostWbMatrix : previewForwardTransform.postWbToLinearSrgb)
             : previewEffectiveCcm;
+    if (parameters.colorNoiseAvailable) {
+        const auto so = bncam::baseline::previewColorNoise(parameters.colorNoiseSo,
+                previewRequest.wbRgb, previewRequest.colorMatrix);
+        // Existing display-only S/O slots, in units of raw green signal.
+        previewRequest.physicalGreenNoiseS = so[0];
+        previewRequest.physicalGreenNoiseO = so[1];
+    }
     previewRequest.calibratedHueSatMapEnabled = previewCalibratedHueSatMapActive;
     if (previewCalibratedHueSatMapActive && previewProfile != nullptr) {
         previewRequest.hueSatHueDivisions = static_cast<std::uint32_t>(
@@ -626,6 +624,8 @@ RawPreviewResult renderRawPreviewRgba(
         result.gtmLowerMidLift = previewGpu.gtmLowerMidLift;
         result.gtmContrastStrength = previewGpu.gtmContrastStrength;
         result.gtmDynamicRangePressure = previewGpu.gtmDynamicRangePressure;
+        result.appliedWhitePoint = previewGpu.appliedWhitePoint;
+        result.whitePointMidProbe = previewGpu.whitePointMidProbe;
         result.ltmStrength = previewGpu.ltmStrength;
         result.ltmMaxLiftEv = previewGpu.ltmMaxLiftEv;
         result.ltmMaxCompressEv = previewGpu.ltmMaxCompressEv;
@@ -730,6 +730,20 @@ RawPreviewResult renderRawPreviewRgba(
         result.inputAhbUsage = previewGpu.inputAhbUsage;
         result.inputInteropStatus = previewGpu.inputInteropStatus;
         result.success = true;
+#ifndef NDEBUG
+        static thread_local unsigned traceIndex = 0;
+        static thread_local std::string previousBinding;
+        if (previousBinding != parameters.colorBindingKey || traceIndex++ % 120 == 0) {
+            previousBinding = parameters.colorBindingKey;
+            const auto trace = bncam::color::colorTrace(previewRequest.colorMatrix, previewRequest.wbRgb,
+                    previewRequest.greenEvenOddRatio, previewForwardTransform, previewCalibratedMatrixActive);
+            __android_log_print(ANDROID_LOG_DEBUG, "BnCamRawPreview",
+                    "Vulkan binding=%s profiles=%zu matches=%d reason=%s paired=%d weight=%g %s",
+                    parameters.colorBindingKey.c_str(), previewProfileRegistry.profiles.size(),
+                    previewProfileResolution.candidates, previewProfileResolution.status.c_str(),
+                    parameters.pairedColor, authority.profileWeight, trace.c_str());
+        }
+#endif
         result.width = previewWidth;
         result.height = previewHeight;
         result.renderMicroseconds = static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -842,12 +856,8 @@ RawPreviewResult renderRawPreviewRgba(
         colorRequest.frameWidth = demosaicRequest.frameWidth;
         colorRequest.frameHeight = demosaicRequest.frameHeight;
         colorRequest.residentDemosaicGeneration = demosaic.residentDemosaicGeneration;
-        const float green = std::max(1.0e-4f, 0.5f *
-                (parameters.quality.wbGreenEven + parameters.quality.wbGreenOdd));
-        colorRequest.wbRgb = {parameters.quality.wbRed / green, 1.0f,
-                              parameters.quality.wbBlue / green};
-        std::copy(std::begin(parameters.quality.colorMatrix),
-                  std::end(parameters.quality.colorMatrix), colorRequest.colorMatrix.begin());
+        colorRequest.wbRgb = previewRequest.wbRgb;
+        colorRequest.colorMatrix = previewRequest.colorMatrix;
         colorRequest.deferFullReadback = false;
         const auto colorStarted = std::chrono::steady_clock::now();
         auto color = runtime.executeSpectraResidentAwbCcm(colorRequest);
@@ -861,7 +871,7 @@ RawPreviewResult renderRawPreviewRgba(
     }
     if (rgb.empty()) {
         rgb = cpuDemosaicFallback(normalized, parameters.cfaPattern, parameters.demosaicMode);
-        applyCpuAwbCcm(rgb, parameters.quality);
+        applyCpuAwbCcm(rgb, previewRequest.wbRgb, previewRequest.colorMatrix);
     }
 
     const std::size_t requiredBytes = rgb.total() * 4u;
@@ -875,7 +885,8 @@ RawPreviewResult renderRawPreviewRgba(
     result.sceneMidtone = exposure.midtone;
     const auto tonePackStarted = std::chrono::steady_clock::now();
     toneAndPackPreview(
-            rgb, parameters.quality, result.appliedExposureGain, outputRgba, result);
+            rgb, parameters.quality, result.appliedExposureGain, 0.f,
+            previewRequest.physicalGreenNoiseS, previewRequest.physicalGreenNoiseO, outputRgba, result);
     result.tonePackMicroseconds = static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - tonePackStarted).count());
 

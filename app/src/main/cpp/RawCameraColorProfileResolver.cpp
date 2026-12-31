@@ -8,7 +8,7 @@ namespace bncam::color {
 namespace {
 
 constexpr float kMaxMatrixShapeDistance = 0.30f;
-constexpr float kAmbiguousMatrixDistanceMargin = 0.020f;
+
 constexpr float kMaxDualWbFitLogRmse = 0.30f;
 
 using Mat3 = std::array<float, 9>;
@@ -200,6 +200,10 @@ RawCameraColorProfileResolution resolveRawCameraColorProfile(
         const RawCameraProfileRegistrySnapshot& registry,
         const RawCameraColorProfileResolveRequest& request) noexcept {
     RawCameraColorProfileResolution out{};
+    if (request.bindingKey.empty()) {
+        out.status = "NO_VERIFIED_SENSOR_BINDING";
+        return out;
+    }
     if (registry.profiles.empty()) return out;
 
     std::size_t bestIndex = std::numeric_limits<std::size_t>::max();
@@ -207,7 +211,8 @@ RawCameraColorProfileResolution resolveRawCameraColorProfile(
     float secondDistance = std::numeric_limits<float>::infinity();
     for (std::size_t i = 0; i < registry.profiles.size(); ++i) {
         const auto& p = registry.profiles[i];
-        if (!p.valid()) continue;
+        if (p.bindingKey != request.bindingKey || !p.valid()) continue;
+        ++out.candidates;
         const float d = rawCameraColorMatrixShapeDistance(request.currentEffectiveCcm, p.discoveryEffectiveCcm);
         if (d < bestDistance) {
             secondDistance = bestDistance;
@@ -220,15 +225,15 @@ RawCameraColorProfileResolution resolveRawCameraColorProfile(
     out.matrixShapeDistance = bestDistance;
     out.secondBestMatrixShapeDistance = secondDistance;
     if (bestIndex == std::numeric_limits<std::size_t>::max()) {
-        out.status = "NO_VALID_REGISTERED_PROFILE";
+        out.status = "NO_VALID_PROFILE_FOR_SENSOR_FINGERPRINT";
         return out;
     }
     if (!(bestDistance <= kMaxMatrixShapeDistance)) {
         out.status = "CURRENT_CCM_DOES_NOT_MATCH_ANY_DISCOVERED_PROFILE";
         return out;
     }
-    if (std::isfinite(secondDistance) && secondDistance - bestDistance < kAmbiguousMatrixDistanceMargin) {
-        out.status = "AMBIGUOUS_PROFILE_IDENTITY_FROM_CURRENT_CCM";
+    if (out.candidates != 1) {
+        out.status = "DUPLICATE_SENSOR_BINDING";
         return out;
     }
 

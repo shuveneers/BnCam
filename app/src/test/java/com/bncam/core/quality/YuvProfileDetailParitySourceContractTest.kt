@@ -27,23 +27,22 @@ class YuvProfileDetailParitySourceContractTest {
             assertTrue(shader.contains(control))
         }
         assertTrue(shader.contains("profileDetailedYAtOutput"))
-        assertTrue(shader.contains("if (amount <= 1.0e-6) return center"))
+        assertTrue(shader.contains("float sharpDelta = detailedY - baseToneY"))
         assertTrue(native.contains("applyYuvProfileDetailCpuFallback"))
     }
 
     @Test
     fun `yuv detail remains luma only and bounded`() {
         val shader = source("src/main/cpp/vulkan/shaders/yuv_single_frame_isp.comp")
-        assertTrue(shader.contains("float highPass = center - localMean"))
-        assertTrue(shader.contains("float maskGate"))
-        assertTrue(shader.contains("float tonalGate"))
-        assertTrue(shader.contains("float cap = 0.040"))
+        assertTrue(shader.contains("float targetY = clamp(managedY + sharpDelta, 0.0, 1.0)"))
+        assertTrue(shader.contains("managed *= targetY / managedY"))
+        assertTrue(shader.contains("compressProfileColorToUnitGamutPreserveLuma(managed)"))
         assertFalse(shader.contains("profileDetailChroma"))
     }
 
     @Test
     fun `yuv push constants stay within Vulkan minimum guarantee`() {
         val backend = source("src/main/cpp/vulkan/VulkanYuvSingleFrameBackend.cpp")
-        assertTrue(backend.contains("static_assert(sizeof(IspPush) == 112u)"))
+        assertTrue(backend.contains("static_assert(sizeof(IspPush) == 128u)"))
     }
 }

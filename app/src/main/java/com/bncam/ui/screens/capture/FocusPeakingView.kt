@@ -729,26 +729,21 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
                 runCatching {
                     queueEvent {
                         if (detached || displayedGeneration != generation) return@queueEvent
-                        retirePinnedDisplayedGpuFrameOnGlThread()
+                        // An EGL timestamp timeout does not invalidate the displayed texture.
+                        // Retain its fence owner until a replacement has actually been drawn.
                         synchronized(presentationLock) { pendingPresentations.clear() }
-                        if (rawTextureIds.any { it != 0 }) {
-                            GLES20.glDeleteTextures(RAW_GL_TEXTURE_SLOTS, rawTextureIds, 0)
-                        }
-                        rawTextureIds.fill(0)
-                        rawTextureSlotWidths.fill(0)
-                        rawTextureSlotHeights.fill(0)
-                        rawTextureUploadCursor = 0
-                        GLES20.glGenTextures(RAW_GL_TEXTURE_SLOTS, rawTextureIds, 0)
-                        rawTextureIds.forEach { textureId ->
-                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                        for (slot in rawTextureIds.indices) {
+                            if (rawTextureIds[slot] == rawTextureId) continue
+                            GLES20.glDeleteTextures(1, rawTextureIds, slot)
+                            rawTextureSlotWidths[slot] = 0
+                            rawTextureSlotHeights[slot] = 0
+                            GLES20.glGenTextures(1, rawTextureIds, slot)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rawTextureIds[slot])
                             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
                             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
                             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                         }
-                        rawTextureId = rawTextureIds[0]
-                        rawTextureGeneration = -1
-                        displayReady = false
                         Log.w(
                             "BnCamRawPreview",
                             "RAW_PREVIEW_DISPLAY_REBIND generation=$generation eglGeneration=$currentEglGeneration reason=$reason"
@@ -974,7 +969,8 @@ class FocusPeakingView(context: Context) : GLSurfaceView(context), GLSurfaceView
                                 frame.sensorTimestampNs,
                                 SystemClock.elapsedRealtimeNanos()
                             )
-                            rawTextureSlotWidths[uploadSlot] = frame.width
+                            // Never sub-upload CPU pixels into a previous EGLImage sibling.
+                            rawTextureSlotWidths[uploadSlot] = if (frame.gpuResidentOutputUsed) 0 else frame.width
                             rawTextureSlotHeights[uploadSlot] = frame.height
                             rawTextureId = uploadTextureId
                             rawTextureUploadCursor = (uploadSlot + 1) % RAW_GL_TEXTURE_SLOTS

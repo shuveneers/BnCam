@@ -491,7 +491,7 @@ object RawCameraColorProfileRepository {
         val discovery = snapshot.discoveryEffectiveCcm ?: return false
         return runCatching {
             RawCameraColorProfileNativeBridge.nativeInstallProfile(
-                profileId = snapshot.calibrationProfileId,
+                bindingKey = profileBindingKey(snapshot),
                 sourcePriority = entry.priority,
                 calibrationIlluminant1 = snapshot.calibrationIlluminant1,
                 calibrationIlluminant2 = snapshot.calibrationIlluminant2,

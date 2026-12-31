@@ -48,8 +48,10 @@ class Phase4SensorColorNeutralitySourceContractTest {
         val calibration = File(appDir, "src/main/java/com/bncam/core/quality/SensorCalibration.kt").readText()
 
         assertTrue("calibration_transform_missing" in engine)
-        assertTrue("val actualSensorToReference = invert3x3(calibration)" in engine)
-        assertTrue("multiply3x3(forward, actualSensorToReference)" in engine)
+        assertTrue("val h = stableInverse(a)" in engine)
+        assertTrue("multiplyMatrixVector(h, n)" in engine)
+        assertTrue("h[it] * n[it % 3] / ref[it / 3]" in engine)
+        assertTrue("multiply3x3(forward, compensated)" in engine)
         assertTrue("resolveActualSensorForwardMatrixToLinearSrgb(" in calibration)
         assertFalse("inverse(SENSOR_COLOR_TRANSFORM1) ->" in calibration)
         assertFalse("inverse(SENSOR_COLOR_TRANSFORM2) ->" in calibration)
@@ -83,7 +85,10 @@ class Phase4SensorColorNeutralitySourceContractTest {
         assertTrue("validateSensorToLinearSrgbMatrix(colorMatrix)" in renderer)
         assertTrue("validateSensorToLinearSrgbMatrix(colorMatrix.copyOf(9))" in renderer)
         assertTrue("validateSensorToLinearSrgbMatrix(it).valid" in wbState)
-        assertTrue("validateSensorToLinearSrgbMatrix(matrix.copyOf(9)).valid" in calibration)
+        val policy = File(appDir, "src/main/java/com/bncam/core/quality/RawColorHistory.kt").readText()
+        assertTrue("RawColorHistory.resolve(frame" in calibration)
+        assertTrue("colorHistory.recent(frame" in renderer)
+        assertTrue("validateExactFrameCamera2ColorTransform(m).valid" in policy)
         assertFalse("MAX_MATRIX_ELEMENT" in wbState)
     }
 
@@ -93,7 +98,7 @@ class Phase4SensorColorNeutralitySourceContractTest {
         val renderer = File(appDir, "src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt").readText()
         val calibration = File(appDir, "src/main/java/com/bncam/core/quality/SensorCalibration.kt").readText()
         assertTrue("val targetColorMatrix = targetColorSolution?.mPostCompensated" in manager)
-        assertTrue("updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix)" in manager)
+        assertTrue("updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix, cameraId)" in manager)
         assertTrue("liveColorPair?.colorMatrix" in renderer)
         assertTrue("liveManualWhiteBalance?.mPostCompensated" in calibration)
         assertTrue("Live Kelvin uses coherent Camera2 calibration-derived WB + post-WB sensor-to-linear-sRGB matrix" in calibration)

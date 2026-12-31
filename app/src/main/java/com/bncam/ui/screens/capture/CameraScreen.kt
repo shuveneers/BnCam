@@ -1267,14 +1267,16 @@ fun CameraScreen(
     val isoAssignmentActive = dedicatedIsoSlider
     val shutterAssignmentActive = dedicatedShutterSlider
 
-    LaunchedEffect(
-        assignedIsoValue, assignedShutterNs, isoAssignmentActive, shutterAssignmentActive, activeLens.id
-    ) {
+    fun submitExposurePair() {
         bnCameraManager.setManualIsoAndShutter(
             iso = assignedIsoValue.takeIf { isoAssignmentActive },
             shutterSpeedNs = assignedShutterNs.takeIf { shutterAssignmentActive },
             cameraId = activeLens.id
         )
+    }
+
+    LaunchedEffect(isoAssignmentActive, shutterAssignmentActive, activeLens.id) {
+        submitExposurePair()
     }
 
     LaunchedEffect(flashMode) {
@@ -1315,35 +1317,23 @@ fun CameraScreen(
         }
     }
 
-    // Smooth the physical actuators instead of handing every raw pointer sample directly to Camera2.
-    // The UI value remains immediate; only the hardware command is interpolated over a short window.
+    // Send the final target from the input callback. CameraBackground coalesces rapid
+    // writes. The shutter never waits for a UI animation or for AF/AE convergence.
     val evSliderActive = leftSliderAssignment == ViewfinderSliderAssignment.EV ||
             rightSliderAssignment == ViewfinderSliderAssignment.EV
-    val evActuator = remember(activeLens.id) { Animatable(0f) }
-    LaunchedEffect(manualExposureValue, evSliderActive, activeLens.id) {
-        val target = if (evSliderActive) manualExposureValue else 0f
-        evActuator.animateTo(
-            targetValue = target,
-            animationSpec = tween(
-                durationMillis = 90,
-                easing = androidx.compose.animation.core.LinearEasing
-            )
-        ) { bnCameraManager.setExposure(value, activeLens.id) }
+    LaunchedEffect(evSliderActive, activeLens.id) {
+        bnCameraManager.setExposure(if (evSliderActive) manualExposureValue else 0f, activeLens.id)
     }
 
-    val focusActuator = remember(activeLens.id) { Animatable(0.5f) }
-    LaunchedEffect(manualFocusDistance, manualFocusOverrideActive, activeLens.id) {
-        if (!manualFocusOverrideActive) {
-            focusActuator.snapTo(manualFocusDistance)
-            return@LaunchedEffect
-        }
-        focusActuator.animateTo(
-            targetValue = manualFocusDistance.coerceIn(0f, 1f),
-            animationSpec = tween(
-                durationMillis = 110,
-                easing = androidx.compose.animation.core.LinearEasing
-            )
-        ) { bnCameraManager.setFocus(value, activeLens.id) }
+    fun applyExposure(value: Float) {
+        manualExposureValue = value
+        bnCameraManager.setExposure(value, activeLens.id)
+    }
+
+    fun applyManualFocus(value: Float) {
+        manualFocusOverrideActive = true
+        manualFocusDistance = value.coerceIn(0f, 1f)
+        bnCameraManager.setFocus(manualFocusDistance, activeLens.id)
     }
 
     val zoomActuator = remember(activeLens.id) { Animatable(1f) }
@@ -2483,8 +2473,7 @@ fun CameraScreen(
                 focusDistance = manualFocusDistance,
                 liveFocusDiopters = liveFocusDiopters,
                 onDistanceChange = { newValue ->
-                    manualFocusOverrideActive = true
-                    manualFocusDistance = newValue
+                    applyManualFocus(newValue)
                 },
                 onReset = {
                     manualFocusOverrideActive = false
@@ -2553,7 +2542,7 @@ fun CameraScreen(
                 liveRgbHistogram = liveRgbHistogram,
                 exposureValue = manualExposureValue,
                 onExposureChange = { newValue ->
-                    manualExposureValue = newValue
+                    applyExposure(newValue)
                 }
             )
 
@@ -2572,8 +2561,7 @@ fun CameraScreen(
                 whiteBalanceKelvin = liveViewfinderTuning.whiteBalanceKelvin,
                 whiteBalanceSupported = manualWhiteBalanceSupported,
                 onFocusChange = { newValue ->
-                    manualFocusOverrideActive = true
-                    manualFocusDistance = newValue
+                    applyManualFocus(newValue)
                     val diopters = maxFocusDiopters * (1f - newValue).let { it * it * it }
                     showSliderFeedback(if (maxFocusDiopters > 0f) "Focus ${String.format(Locale.US, "%.2f", diopters)} D" else "Focus ${Math.round(newValue * 100f)}%")
                 },
@@ -2584,7 +2572,7 @@ fun CameraScreen(
                     showSliderFeedback("Focus Auto")
                 },
                 onExposureChange = {
-                    manualExposureValue = it
+                    applyExposure(it)
                     showSliderFeedback("EV ${if (it >= 0f) "+" else ""}${String.format(Locale.US, "%.2f", it)}")
                 },
                 onIsoChange = { fraction ->
@@ -2592,11 +2580,13 @@ fun CameraScreen(
                     assignedIsoValue = manualExposureBounds?.let { bounds ->
                         logarithmicIntValue(fraction, bounds.minIso, bounds.maxIso)
                     }
+                    submitExposurePair()
                     showSliderFeedback(assignedIsoValue?.let { "ISO $it" } ?: "ISO Auto")
                 },
                 onIsoReset = {
                     assignedIsoFraction = 0.5f
                     assignedIsoValue = null
+                    submitExposurePair()
                     showSliderFeedback("ISO Auto")
                 },
                 onShutterChange = { fraction ->
@@ -2604,11 +2594,13 @@ fun CameraScreen(
                     assignedShutterNs = manualExposureBounds?.let { bounds ->
                         logarithmicLongValue(fraction, bounds.minExposureNs, bounds.maxExposureNs)
                     }
+                    submitExposurePair()
                     showSliderFeedback(assignedShutterNs?.let(::formatShutterNs) ?: "Shutter Auto")
                 },
                 onShutterReset = {
                     assignedShutterFraction = 0.5f
                     assignedShutterNs = null
+                    submitExposurePair()
                     showSliderFeedback("Shutter Auto")
                 },
                 onZoomChange = { zoom ->
@@ -2674,8 +2666,7 @@ fun CameraScreen(
                 whiteBalanceKelvin = liveViewfinderTuning.whiteBalanceKelvin,
                 whiteBalanceSupported = manualWhiteBalanceSupported,
                 onFocusChange = { newValue ->
-                    manualFocusOverrideActive = true
-                    manualFocusDistance = newValue
+                    applyManualFocus(newValue)
                     val diopters = maxFocusDiopters * (1f - newValue).let { it * it * it }
                     showSliderFeedback(if (maxFocusDiopters > 0f) "Focus ${String.format(Locale.US, "%.2f", diopters)} D" else "Focus ${Math.round(newValue * 100f)}%")
                 },
@@ -2686,7 +2677,7 @@ fun CameraScreen(
                     showSliderFeedback("Focus Auto")
                 },
                 onExposureChange = {
-                    manualExposureValue = it
+                    applyExposure(it)
                     showSliderFeedback("EV ${if (it >= 0f) "+" else ""}${String.format(Locale.US, "%.2f", it)}")
                 },
                 onIsoChange = { fraction ->
@@ -2694,11 +2685,13 @@ fun CameraScreen(
                     assignedIsoValue = manualExposureBounds?.let { bounds ->
                         logarithmicIntValue(fraction, bounds.minIso, bounds.maxIso)
                     }
+                    submitExposurePair()
                     showSliderFeedback(assignedIsoValue?.let { "ISO $it" } ?: "ISO Auto")
                 },
                 onIsoReset = {
                     assignedIsoFraction = 0.5f
                     assignedIsoValue = null
+                    submitExposurePair()
                     showSliderFeedback("ISO Auto")
                 },
                 onShutterChange = { fraction ->
@@ -2706,11 +2699,13 @@ fun CameraScreen(
                     assignedShutterNs = manualExposureBounds?.let { bounds ->
                         logarithmicLongValue(fraction, bounds.minExposureNs, bounds.maxExposureNs)
                     }
+                    submitExposurePair()
                     showSliderFeedback(assignedShutterNs?.let(::formatShutterNs) ?: "Shutter Auto")
                 },
                 onShutterReset = {
                     assignedShutterFraction = 0.5f
                     assignedShutterNs = null
+                    submitExposurePair()
                     showSliderFeedback("Shutter Auto")
                 },
                 onZoomChange = { zoom ->
@@ -2836,12 +2831,14 @@ fun CameraScreen(
                         valuesList = dedicatedShutterValues,
                         onValueChange = { label ->
                             assignedShutterNs = parseShutterString(label)
+                            submitExposurePair()
                             assignedShutterFraction = assignedShutterNs?.let { ns ->
                                 logarithmicFraction(ns, manualExposureBounds.minExposureNs, manualExposureBounds.maxExposureNs)
                             } ?: 0.5f
                         },
                         onReset = {
                             assignedShutterNs = null
+                            submitExposurePair()
                             assignedShutterFraction = 0.5f
                         },
                         isIso = false,
@@ -2868,12 +2865,14 @@ fun CameraScreen(
                         valuesList = dedicatedIsoValues,
                         onValueChange = { label ->
                             assignedIsoValue = parseIsoString(label)
+                            submitExposurePair()
                             assignedIsoFraction = assignedIsoValue?.let { iso ->
                                 logarithmicFraction(iso.toLong(), manualExposureBounds.minIso.toLong(), manualExposureBounds.maxIso.toLong())
                             } ?: 0.5f
                         },
                         onReset = {
                             assignedIsoValue = null
+                            submitExposurePair()
                             assignedIsoFraction = 0.5f
                         },
                         isIso = true,
@@ -3099,9 +3098,10 @@ fun CameraPreview(
     val liveWbDisplayCompensation by bnCameraManager.liveWhiteBalanceDisplayCompensation.collectAsState()
     val viewfinderRebuildVisualState by bnCameraManager.viewfinderRebuildVisualState.collectAsState()
     val viewfinderRebuildOverlayAlpha by animateFloatAsState(
-        targetValue = if (viewfinderRebuildVisualState.active) 1f else 0f,
+        // Keep the last valid texture visible if presentation feedback is delayed.
+        targetValue = if (viewfinderRebuildVisualState.active) 0.30f else 0f,
         animationSpec = tween(durationMillis = if (viewfinderRebuildVisualState.active) 70 else 120),
-        label = "viewfinderProducerRebuildBlackTransition"
+        label = "viewfinderProducerRebuildDim"
     )
     val lensTransitionProgress = remember { Animatable(0f) }
     val lensTransitionScope = rememberCoroutineScope()

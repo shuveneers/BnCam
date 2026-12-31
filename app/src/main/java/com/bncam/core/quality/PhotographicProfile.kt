@@ -38,6 +38,7 @@ enum class PhotoControl(val page: PhotoPage, val title: String, val hint: String
 }
 
 data class PhotographicProfile private constructor(private val values: List<Float>) {
+    val whitePoint: Float get() = values[PhotoControl.WHITE_POINT.ordinal]
     fun transport(): FloatArray = values.toFloatArray()
     fun parameters() = PhotoControl.nativeControls.associate { it.key to values[it.ordinal] }
     companion object {
@@ -46,4 +47,26 @@ data class PhotographicProfile private constructor(private val values: List<Floa
         )
         val Neutral = from(emptyMap())
     }
+}
+
+/** A late calibration build must not overwrite an edit or resurrect a previous registration. */
+internal class PreviewPhotoState {
+    private var registration = 0L
+    private var profileId: String? = null
+    private var plan: PhotographicProfile? = null
+
+    fun bind(id: String, token: Long) {
+        registration = token
+        if (id != profileId) plan = null
+        profileId = id
+    }
+
+    fun update(id: String, token: Long, value: PhotographicProfile): Boolean {
+        if (id != profileId || token != registration) return false
+        plan = value
+        return true
+    }
+
+    fun resolve(id: String, fallback: PhotographicProfile): PhotographicProfile =
+        if (id == profileId) plan ?: fallback else fallback
 }

@@ -11,7 +11,8 @@ inline highlight::Rgb softHighlightTone(highlight::Rgb color,float reserve=0.f) 
     const float cone=rawConeGain(color.r,color.g,color.b,y);
     const float peak=y+cone*(rawPeak(color.r,color.g,color.b,y)-y);
     const float target=rawShoulder(y,reserve);
-    const float gain=cone*rawOpponentGain(y,target,peak,reserve);
+    const float spread=std::max({color.r,color.g,color.b})-std::min({color.r,color.g,color.b});
+    const float gain=cone*rawOpponentGain(y,target,peak,reserve,cone*spread);
     for (int c=0;c<3;c++) color[c]=target+(color[c]-y)*gain;
     return color;
 }

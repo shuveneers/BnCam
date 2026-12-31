@@ -71,7 +71,7 @@ class YuvMultiFrameGpuResidencySourceContractTest {
         assertTrue(header.contains("PersistentBuffer support_"))
         assertTrue(header.contains("PersistentBuffer accumulator_"))
         assertFalse(header.contains("std::vector<PersistentBuffer>"))
-        assertTrue(backend.contains("uploadStagingTo(support_.buffer"))
+        assertTrue(backend.contains("vkCmdCopyBuffer(command, staging_.buffer, support_.buffer"))
         assertTrue(backend.contains("YUV_MULTIFRAME_FUSION_ACCUMULATE"))
         assertTrue(backend.contains("YUV_MULTIFRAME_FUSION_FINALIZE"))
         assertTrue(backend.contains("const bool publicationReadback = !request.deferFullFrameReadback"))
@@ -108,10 +108,12 @@ class YuvMultiFrameGpuResidencySourceContractTest {
     @Test
     fun `Vulkan submission timeout does not free possibly live resources`() {
         val backend = source("src/main/cpp/vulkan/VulkanYuvMultiFrameBackend.cpp")
-
-        assertTrue(backend.contains("vkWaitForFences(device, 1u, &fence, VK_TRUE, 1'500'000'000ull)"))
-        assertTrue(backend.contains("out.submissionMayRemainInFlight = true"))
-        assertTrue(backend.contains("if (!out.submissionMayRemainInFlight) vkFreeCommandBuffers"))
+        val wait = backend.substringAfter("vkWaitForFences(device, 1u, &reusableFence_").substringBefore("return true;")
+        assertTrue(wait.contains("if (wait != VK_SUCCESS)"))
+        assertTrue(wait.contains("submissionResourcesUnsafe_ = true"))
+        assertTrue(wait.contains("out.submissionMayRemainInFlight = true"))
+        assertFalse(wait.contains("vkFreeCommandBuffers"))
+        assertTrue(backend.contains("if (submissionResourcesUnsafe_ || reusableFence_ == VK_NULL_HANDLE"))
     }
 
     @Test

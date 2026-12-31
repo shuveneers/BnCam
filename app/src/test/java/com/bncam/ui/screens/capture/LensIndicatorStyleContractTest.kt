@@ -48,7 +48,7 @@ class LensIndicatorStyleContractTest {
         val selector = source("src/main/java/com/bncam/ui/screens/capture/ViewfinderSelectors.kt")
         val popupList = selector.substringAfter("internal fun ViewfinderLensPopupList(")
             .substringBefore("internal fun ViewfinderLensList(")
-        assertTrue(popupList.contains("modifier = Modifier.size(72.dp)"))
+        assertTrue(popupList.contains("lens = activeLens"))
         assertTrue(popupList.contains("AnchorPopupPositionProvider(placeAbove = true"))
         assertTrue(popupList.contains("text = \"Active\""))
         assertTrue(popupList.contains("AccentPistachio.copy(alpha = 0.78f)"))

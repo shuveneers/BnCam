@@ -9,7 +9,7 @@ foreach(test IN ITEMS AdaptiveNoiseAuthorityTest PhysicalNoisePropagationTest Ph
         RawCfaLevelMappingTest PhysicalFilterOwnershipTest PhysicalNoiseNeuralConditioningContractTest
         RawSensorNeuralConditioningParityTest RawGreenSplitPolicyTest RawResidualCfaPedestalPolicyTest
         RawStatisticsTest RawDispatchTest CaptureNoiseReliability ObserverOutputTest SpectraTemporalFusionTest
-        IndependentNoiseMapsTest MultiscaleNoiseTest)
+        IndependentNoiseMapsTest MultiscaleNoiseTest RawColorTest ChromaReconstructionTest)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../main/cpp")
     # Assertions remain enabled in release test builds.

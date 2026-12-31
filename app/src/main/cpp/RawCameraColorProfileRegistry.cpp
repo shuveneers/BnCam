@@ -145,7 +145,7 @@ void RawCameraColorProfileRegistry::clear() noexcept {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_bncam_core_isp_raw10_RawCameraColorProfileNativeBridge_nativeInstallProfile(
         JNIEnv* env, jclass,
-        jstring profileId,
+        jstring bindingKey,
         jint sourcePriority,
         jint calibrationIlluminant1,
         jint calibrationIlluminant2,
@@ -165,7 +165,11 @@ Java_com_bncam_core_isp_raw10_RawCameraColorProfileNativeBridge_nativeInstallPro
         jfloatArray hueSatData2) {
     using namespace bncam::color;
     RawCameraNativeHueSatProfile p{};
-    p.profileId = readString(env, profileId);
+    p.bindingKey = readString(env, bindingKey);
+    const auto separator = p.bindingKey.rfind('|');
+    if (separator == std::string::npos || separator == 0 || p.bindingKey.size() - separator != 65)
+        return JNI_FALSE;
+    p.profileId = p.bindingKey.substr(0, separator);
     p.sourcePriority = sourcePriority;
     p.calibrationIlluminant1 = calibrationIlluminant1;
     p.calibrationIlluminant2 = calibrationIlluminant2;

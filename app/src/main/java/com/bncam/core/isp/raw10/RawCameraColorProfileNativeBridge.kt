@@ -4,7 +4,7 @@ package com.bncam.core.isp.raw10
 object RawCameraColorProfileNativeBridge {
     @JvmStatic
     external fun nativeInstallProfile(
-        profileId: String,
+        bindingKey: String,
         sourcePriority: Int,
         calibrationIlluminant1: Int,
         calibrationIlluminant2: Int,

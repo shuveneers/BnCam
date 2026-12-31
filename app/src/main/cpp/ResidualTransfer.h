@@ -12,7 +12,10 @@ inline double bandPowerRatio(int octave,int component,double removal,double pair
     // on diagonal predictors, so reserve .85 * (1+2)/(2*5) of the centre.
     // The whitened chroma mean includes its centre. Coarse synthesis has
     // a mean central bilinear contribution of .75 squared per level.
-    const double centre=octave==0?(component==0?1.-.85*.3:24./25.):std::pow(.5625,octave);
+    // Chroma now reports removal on the band itself. The central synthesis
+    // weight does not compound with depth: parent samples are interpolated DC.
+    const double centre=octave==0?(component==0?1.-.85*.3:24./25.):
+        (component==0?std::pow(.5625,octave):1.);
     const double a=std::clamp(removal,0.,1.)*centre;
     const double supportEnergy=octave==0&&component!=0?1./24.:.25;
     const double rho=std::clamp(pair,0.,1.);

@@ -44,9 +44,9 @@ class RawPreviewPhase1SourceContractTest {
     @Test
     fun queueRemainsBoundedLatestFrameWinsAndDuplicatesStayRejected() {
         val renderer = source("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt")
-        assertTrue(renderer.contains("const val MAX_PENDING_REQUESTS = 1"))
-        assertTrue(renderer.contains("private var pendingRequest: Request? = null"))
-        assertTrue(renderer.contains("pendingRequest.also { pendingRequest = request }"))
+        assertTrue(renderer.contains("pendingFrames.offer(request,"))
+        assertTrue(renderer.contains("MAX_PENDING_REQUESTS else 1"))
+        assertTrue(renderer.contains("pendingFrames.poll("))
         assertTrue(renderer.contains("RawPreviewDropReason.PREVIEW_DROP_REPLACED_BY_NEWER"))
         assertTrue(renderer.contains("latestOfferedSensorTimestampNs"))
         assertTrue(renderer.contains("sensorTimestampNs <= previous"))

@@ -1960,6 +1960,8 @@ RawPreviewGpuResult VulkanRawPreviewBackend::collectCompletedLocked(
     result.gtmLowerMidLift = readFloatStat(548u, 0.0f);
     result.gtmContrastStrength = readFloatStat(549u, 0.10f);
     result.gtmDynamicRangePressure = readFloatStat(550u, 0.0f);
+    result.appliedWhitePoint = readFloatStat(551u, 0.0f);
+    result.whitePointMidProbe = readFloatStat(552u, 0.0f);
     result.ltmStrength = readFloatStat(559u, 0.05f);
     result.ltmMaxLiftEv = readFloatStat(560u, 0.18f);
     result.ltmMaxCompressEv = readFloatStat(561u, 0.08f);

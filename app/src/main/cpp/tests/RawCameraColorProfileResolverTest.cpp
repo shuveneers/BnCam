@@ -7,6 +7,10 @@ using namespace bncam::color;
 static RawCameraNativeHueSatProfile profile(bool dual) {
     RawCameraNativeHueSatProfile p{};
     p.profileId = "lens/physical";
+    p.bindingKey = p.profileId + "|static";
+    p.forwardMatrix1 = p.forwardMatrix2 = {1,0,0,0,1,0,0,0,1};
+    p.hasForwardMatrix1 = true;
+    p.hasForwardMatrix2 = dual;
     p.sourcePriority = 300;
     p.calibrationIlluminant1 = 17;
     p.calibrationIlluminant2 = dual ? 21 : 0;
@@ -29,10 +33,11 @@ int main() {
         assert(p.valid());
         RawCameraProfileRegistrySnapshot s{{p}, 1};
         RawCameraColorProfileResolveRequest r{};
+        r.bindingKey = p.bindingKey;
         r.currentEffectiveCcm = p.discoveryEffectiveCcm;
         auto resolved = resolveRawCameraColorProfile(s, r);
         assert(resolved.ready);
-        assert(resolved.status == "READY_SINGLE_ILLUMINANT_HUESATMAP");
+        assert(resolved.status == "READY_SINGLE_ILLUMINANT_DNG_CHARACTERIZATION");
     }
     {
         auto p = profile(true);
@@ -41,11 +46,12 @@ int main() {
         assert(rawCameraPredictProfileWbRgb(p, 5000.0f, wb));
         RawCameraProfileRegistrySnapshot s{{p}, 1};
         RawCameraColorProfileResolveRequest r{};
+        r.bindingKey = p.bindingKey;
         r.currentEffectiveCcm = p.discoveryEffectiveCcm;
         r.currentWbRgb = wb;
         auto resolved = resolveRawCameraColorProfile(s, r);
         assert(resolved.ready);
-        assert(resolved.status == "READY_DUAL_ILLUMINANT_ADAPTIVE_HUESATMAP");
+        assert(resolved.status == "READY_DUAL_ILLUMINANT_DNG_CHARACTERIZATION");
         assert(std::abs(resolved.sceneCctKelvin - 5000.0f) < 80.0f);
         assert(resolved.hueSatWeightFirst >= 0.0f && resolved.hueSatWeightFirst <= 1.0f);
     }
@@ -53,6 +59,7 @@ int main() {
         auto p = profile(false);
         RawCameraProfileRegistrySnapshot s{{p}, 1};
         RawCameraColorProfileResolveRequest r{};
+        r.bindingKey = p.bindingKey;
         r.currentEffectiveCcm = {0,1,0, 1,0,0, 0,0,1};
         auto resolved = resolveRawCameraColorProfile(s, r);
         assert(!resolved.ready);

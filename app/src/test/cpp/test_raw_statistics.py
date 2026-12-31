@@ -26,13 +26,16 @@ def buffer(n):
     vkBindBufferMemory(dev,b,mem,0)
     return b,mem,vkMapMemory(dev,mem,0,n,0)
 class Kernel:
-    def __init__(self,name,sizes):
+    def __init__(self,name,sizes,specialize=False):
         code=(Path(sys.argv[1])/(name+'.spv')).read_bytes()
         module=vkCreateShaderModule(dev,VkShaderModuleCreateInfo(codeSize=len(code),pCode=code),None)
         bindings=[VkDescriptorSetLayoutBinding(binding=i,descriptorType=storage,descriptorCount=1,stageFlags=compute) for i in range(len(sizes))]
         sl=vkCreateDescriptorSetLayout(dev,VkDescriptorSetLayoutCreateInfo(pBindings=bindings),None)
         self.layout=vkCreatePipelineLayout(dev,VkPipelineLayoutCreateInfo(pSetLayouts=[sl],pPushConstantRanges=[VkPushConstantRange(stageFlags=compute,size=128)]),None)
-        stage=VkPipelineShaderStageCreateInfo(stage=compute,module=module,pName='main')
+        flag=ffi.new("uint32_t *",1)
+        spec=VkSpecializationInfo(pMapEntries=[VkSpecializationMapEntry(constantID=0,offset=0,size=4)],
+                                    dataSize=4,pData=flag) if specialize else None
+        stage=VkPipelineShaderStageCreateInfo(stage=compute,module=module,pName='main',pSpecializationInfo=spec)
         self.pipe=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,[VkComputePipelineCreateInfo(stage=stage,layout=self.layout)],None)[0]
         self.ds=vkAllocateDescriptorSets(dev,VkDescriptorSetAllocateInfo(descriptorPool=dp,pSetLayouts=[sl]))[0]
         self.buffers=[buffer(n) for n in sizes]

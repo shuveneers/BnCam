@@ -102,24 +102,12 @@ cv::Vec3f protectStill(const cv::Mat& raw, int pattern, int x, int y, cv::Vec3f 
     return rgb;
 }
 
-int reflectIndex(int value, int length) {
-    if (length <= 1) return 0;
-    // scipy.ndimage's "reflect" mode, used by the Colour Science bilinear oracle, is
-    // half-sample symmetric and corresponds to OpenCV BORDER_REFLECT.
-    return cv::borderInterpolate(value, length, cv::BORDER_REFLECT);
-}
-
-float sampleBilinearChannelReflect(
-        const cv::Mat& mosaic,
-        int pattern,
-        int x,
-        int y,
-        int channel
-) {
-    const int reflectedX = reflectIndex(x, mosaic.cols);
-    const int reflectedY = reflectIndex(y, mosaic.rows);
-    if (cfaColorAt(pattern, reflectedX, reflectedY) != channel) return 0.0f;
-    return mosaic.ptr<float>(reflectedY)[reflectedX];
+// Replicating a Bayer edge changes both CFA phase and the DC gain of a
+// constant colour. Reflect about the last sample to keep same-colour taps.
+float phaseSample(const cv::Mat& m,int x,int y) {
+    if(unsigned(x)>=unsigned(m.cols))x=cv::borderInterpolate(x,m.cols,cv::BORDER_REFLECT_101);
+    if(unsigned(y)>=unsigned(m.rows))y=cv::borderInterpolate(y,m.rows,cv::BORDER_REFLECT_101);
+    return m.ptr<float>(y)[x];
 }
 
 float finiteSceneLinear(float value) {
@@ -131,11 +119,11 @@ float finiteSceneLinear(float value) {
 
 // Malvar-He-Cutler 2004 Eq. (8): green at a red or blue sample.
 float greenAtRedOrBlue(const cv::Mat& m, int x, int y) {
-    const float c = sampleClamped(m, x, y);
-    const float axial1 = sampleClamped(m, x - 1, y) + sampleClamped(m, x + 1, y) +
-                         sampleClamped(m, x, y - 1) + sampleClamped(m, x, y + 1);
-    const float axial2 = sampleClamped(m, x - 2, y) + sampleClamped(m, x + 2, y) +
-                         sampleClamped(m, x, y - 2) + sampleClamped(m, x, y + 2);
+    const float c = phaseSample(m, x, y);
+    const float axial1 = phaseSample(m, x - 1, y) + phaseSample(m, x + 1, y) +
+                         phaseSample(m, x, y - 1) + phaseSample(m, x, y + 1);
+    const float axial2 = phaseSample(m, x - 2, y) + phaseSample(m, x + 2, y) +
+                         phaseSample(m, x, y - 2) + phaseSample(m, x, y + 2);
     return finiteSceneLinear((4.0f * c + 2.0f * axial1 - axial2) * MHC_SCALE);
 }
 
@@ -147,12 +135,12 @@ float greenAtRedOrBlue(const cv::Mat& m, int x, int y) {
 //       0 -1   0 -1  0
 //       0  0  .5  0  0
 float chromaAtGreenHorizontal(const cv::Mat& m, int x, int y) {
-    const float c = sampleClamped(m, x, y);
-    const float horizontal1 = sampleClamped(m, x - 1, y) + sampleClamped(m, x + 1, y);
-    const float horizontal2 = sampleClamped(m, x - 2, y) + sampleClamped(m, x + 2, y);
-    const float vertical2 = sampleClamped(m, x, y - 2) + sampleClamped(m, x, y + 2);
-    const float diagonals = sampleClamped(m, x - 1, y - 1) + sampleClamped(m, x + 1, y - 1) +
-                            sampleClamped(m, x - 1, y + 1) + sampleClamped(m, x + 1, y + 1);
+    const float c = phaseSample(m, x, y);
+    const float horizontal1 = phaseSample(m, x - 1, y) + phaseSample(m, x + 1, y);
+    const float horizontal2 = phaseSample(m, x - 2, y) + phaseSample(m, x + 2, y);
+    const float vertical2 = phaseSample(m, x, y - 2) + phaseSample(m, x, y + 2);
+    const float diagonals = phaseSample(m, x - 1, y - 1) + phaseSample(m, x + 1, y - 1) +
+                            phaseSample(m, x - 1, y + 1) + phaseSample(m, x + 1, y + 1);
     return finiteSceneLinear(
             (5.0f * c + 4.0f * horizontal1 - horizontal2 - diagonals + 0.5f * vertical2) *
             MHC_SCALE
@@ -161,12 +149,12 @@ float chromaAtGreenHorizontal(const cv::Mat& m, int x, int y) {
 
 // Transpose of the preceding kernel: requested chroma samples are vertical.
 float chromaAtGreenVertical(const cv::Mat& m, int x, int y) {
-    const float c = sampleClamped(m, x, y);
-    const float vertical1 = sampleClamped(m, x, y - 1) + sampleClamped(m, x, y + 1);
-    const float vertical2 = sampleClamped(m, x, y - 2) + sampleClamped(m, x, y + 2);
-    const float horizontal2 = sampleClamped(m, x - 2, y) + sampleClamped(m, x + 2, y);
-    const float diagonals = sampleClamped(m, x - 1, y - 1) + sampleClamped(m, x + 1, y - 1) +
-                            sampleClamped(m, x - 1, y + 1) + sampleClamped(m, x + 1, y + 1);
+    const float c = phaseSample(m, x, y);
+    const float vertical1 = phaseSample(m, x, y - 1) + phaseSample(m, x, y + 1);
+    const float vertical2 = phaseSample(m, x, y - 2) + phaseSample(m, x, y + 2);
+    const float horizontal2 = phaseSample(m, x - 2, y) + phaseSample(m, x + 2, y);
+    const float diagonals = phaseSample(m, x - 1, y - 1) + phaseSample(m, x + 1, y - 1) +
+                            phaseSample(m, x - 1, y + 1) + phaseSample(m, x + 1, y + 1);
     return finiteSceneLinear(
             (5.0f * c + 4.0f * vertical1 - vertical2 - diagonals + 0.5f * horizontal2) *
             MHC_SCALE
@@ -175,11 +163,11 @@ float chromaAtGreenVertical(const cv::Mat& m, int x, int y) {
 
 // Malvar-He-Cutler 2004 Eq. (11): red at blue or blue at red.
 float oppositeAtRedOrBlue(const cv::Mat& m, int x, int y) {
-    const float c = sampleClamped(m, x, y);
-    const float diagonals = sampleClamped(m, x - 1, y - 1) + sampleClamped(m, x + 1, y - 1) +
-                            sampleClamped(m, x - 1, y + 1) + sampleClamped(m, x + 1, y + 1);
-    const float axial2 = sampleClamped(m, x - 2, y) + sampleClamped(m, x + 2, y) +
-                         sampleClamped(m, x, y - 2) + sampleClamped(m, x, y + 2);
+    const float c = phaseSample(m, x, y);
+    const float diagonals = phaseSample(m, x - 1, y - 1) + phaseSample(m, x + 1, y - 1) +
+                            phaseSample(m, x - 1, y + 1) + phaseSample(m, x + 1, y + 1);
+    const float axial2 = phaseSample(m, x - 2, y) + phaseSample(m, x + 2, y) +
+                         phaseSample(m, x, y - 2) + phaseSample(m, x, y + 2);
     return finiteSceneLinear((6.0f * c + 2.0f * diagonals - 1.5f * axial2) * MHC_SCALE);
 }
 
@@ -1673,10 +1661,10 @@ const char* demosaicAlgorithmName(DemosaicAlgorithm algorithm) {
     }
 }
 
-cv::Mat demosaicBilinearToRgb32f(
+static cv::Mat bilinearWithBorder(
         const cv::Mat& normalizedBayer,
         int effectiveCfaPattern,
-        DemosaicRunStats* stats
+        DemosaicRunStats* stats, int borderMode
 ) {
     const auto setupStart = DemosaicClock::now();
     if (normalizedBayer.empty() || normalizedBayer.type() != CV_32FC1) return {};
@@ -1692,6 +1680,11 @@ cv::Mat demosaicBilinearToRgb32f(
         stats->allocationReuse = scratchReused;
     }
 
+    auto sampleBilinearChannelReflect=[borderMode](const cv::Mat& m,int pattern,int x,int y,int channel){
+        x=cv::borderInterpolate(x,m.cols,borderMode);
+        y=cv::borderInterpolate(y,m.rows,borderMode);
+        return cfaColorAt(pattern,x,y)==channel?m.ptr<float>(y)[x]:0.f;
+    };
     const auto kernelStart = DemosaicClock::now();
     const int rows = normalizedBayer.rows;
     const int cols = normalizedBayer.cols;
@@ -1821,6 +1814,10 @@ cv::Mat demosaicBilinearToRgb32f(
                 : static_cast<uint64_t>(normalizedBayer.total()) * 12u;
     }
     return rgb;
+}
+
+cv::Mat demosaicBilinearToRgb32f(const cv::Mat& raw,int pattern,DemosaicRunStats* stats) {
+    return bilinearWithBorder(raw,pattern,stats,cv::BORDER_REFLECT_101);
 }
 
 cv::Mat demosaicMalvar2004ToRgb32f(
@@ -2337,11 +2334,9 @@ DemosaicValidationResult validateBilinearImplementation() {
     for (int pattern = CFA_RGGB; pattern <= CFA_BGGR; ++pattern) {
         const cv::Mat constant(11, 11, CV_32FC1, cv::Scalar(0.25f));
         const cv::Mat constantRgb = demosaicBilinearToRgb32f(constant, pattern);
-        // The Colour Science/scipy reflected border intentionally repeats edge mask samples;
-        // the constant-field invariant therefore applies to the non-border reconstruction.
-        for (int y = 1; y < constantRgb.rows - 1; ++y) {
+        for (int y = 0; y < constantRgb.rows; ++y) {
             const cv::Vec3f* row = constantRgb.ptr<cv::Vec3f>(y);
-            for (int x = 1; x < constantRgb.cols - 1; ++x) {
+            for (int x = 0; x < constantRgb.cols; ++x) {
                 result.constantFieldPassed = result.constantFieldPassed &&
                         nearlyEqual(row[x][0], 0.25f) &&
                         nearlyEqual(row[x][1], 0.25f) &&
@@ -2352,9 +2347,9 @@ DemosaicValidationResult validateBilinearImplementation() {
         for (int channel = 0; channel < 3; ++channel) {
             const cv::Mat channelMosaic = syntheticChannelMosaic(pattern, channel, 11);
             const cv::Mat channelRgb = demosaicBilinearToRgb32f(channelMosaic, pattern);
-            for (int y = 1; y < channelRgb.rows - 1; ++y) {
+            for (int y = 0; y < channelRgb.rows; ++y) {
                 const cv::Vec3f* row = channelRgb.ptr<cv::Vec3f>(y);
-                for (int x = 1; x < channelRgb.cols - 1; ++x) {
+                for (int x = 0; x < channelRgb.cols; ++x) {
                     for (int outputChannel = 0; outputChannel < 3; ++outputChannel) {
                         const float expected = outputChannel == channel ? 1.0f : 0.0f;
                         result.syntheticChannelsPassed =
@@ -2398,10 +2393,10 @@ DemosaicValidationResult validateBilinearImplementation() {
             }
         }
         const cv::Mat varyingRgb = demosaicBilinearToRgb32f(varying, pattern);
-        for (int y = 1; y < varying.rows - 1; ++y) {
+        for (int y = 0; y < varying.rows; ++y) {
             const float* input = varying.ptr<float>(y);
             const cv::Vec3f* output = varyingRgb.ptr<cv::Vec3f>(y);
-            for (int x = 1; x < varying.cols - 1; ++x) {
+            for (int x = 0; x < varying.cols; ++x) {
                 const int sampledChannel = cfaColorAt(pattern, x, y);
                 result.samplePreservationPassed =
                         result.samplePreservationPassed &&
@@ -2434,7 +2429,7 @@ DemosaicValidationResult validateBilinearImplementation() {
     cv::Mat referenceInput(2, 4, CV_32FC1);
     std::copy(referenceInputValues, referenceInputValues + 8, referenceInput.ptr<float>(0));
     const cv::Mat referenceRgb =
-            demosaicBilinearToRgb32f(referenceInput, CFA_RGGB);
+            bilinearWithBorder(referenceInput, CFA_RGGB, nullptr, cv::BORDER_REFLECT);
     const float expectedReference[24] = {
             0.69705884f, 0.17941177f, 0.09901961f,
             0.46176472f, 0.45098040f, 0.19803922f,
@@ -2460,13 +2455,13 @@ DemosaicValidationResult validateBilinearImplementation() {
     details << std::boolalpha
             << "passed=" << result.passed
             << ";patterns=RGGB,BGGR,GRBG,GBRG"
-            << ";constantFieldInterior=" << result.constantFieldPassed
+            << ";constantFieldFullFrame=" << result.constantFieldPassed
             << ";syntheticChannels=" << result.syntheticChannelsPassed
             << ";channelOrderRgb=" << result.channelOrderPassed
             << ";kernelImpulseWeights=" << result.kernelDcGainPassed
-            << ";samplePreservationInterior=" << result.samplePreservationPassed
+            << ";samplePreservationFullFrame=" << result.samplePreservationPassed
             << ";colourScienceReferenceVector=" << result.referenceVectorPassed
-            << ";borderMode=REFLECT";
+            << ";borderMode=REFLECT_101;oracleBorder=REFLECT";
     result.details = details.str();
     return result;
 }
@@ -2505,9 +2500,9 @@ DemosaicValidationResult validateMalvar2004Implementation() {
                     syntheticChannelMosaic(pattern, channel),
                     pattern
             );
-            for (int y = 2; y < rgb.rows - 2 && result.syntheticChannelsPassed; ++y) {
+            for (int y = 0; y < rgb.rows && result.syntheticChannelsPassed; ++y) {
                 const cv::Vec3f* row = rgb.ptr<cv::Vec3f>(y);
-                for (int x = 2; x < rgb.cols - 2; ++x) {
+                for (int x = 0; x < rgb.cols; ++x) {
                     if (!nearlyEqual(row[x][channel], 1.0f)) {
                         result.syntheticChannelsPassed = false;
                         break;

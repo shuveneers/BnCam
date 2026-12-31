@@ -29,9 +29,7 @@ class Phase5FinalHardeningSourceContractTest {
         ).readText()
         assertTrue(source.contains("likely in-focus detail using focus confidence"))
         assertTrue(source.contains("AF target when available"))
-        assertTrue(source.contains("during Frame Average metering"))
-        assertTrue(source.contains("Spot, Center and Highlight metering remain authoritative"))
-        assertTrue(source.contains("largest face; no depth claim"))
+        assertTrue(source.contains("apparently nearest detected face"))
     }
     @Test
     fun focusDataPresentationIsCompactDistanceOnly() {

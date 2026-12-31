@@ -9,12 +9,13 @@ class RawPreviewLiveColorContractTest {
     private val manager = File("src/main/java/com/bncam/core/engine/BnCameraManager.kt").readText()
 
     @Test
-    fun `raw preview has revisioned lightweight live color overrides`() {
-        assertTrue(source.contains("fun updateLiveColorTuning("))
-        assertTrue(source.contains("liveColor.saturationOffset - request.config.liveSaturationOffset"))
-        assertTrue(source.contains("liveColor.contrastOffset - request.config.liveContrastOffset"))
-        assertTrue(source.contains("profileSaturation = effectiveSaturation"))
-        assertTrue(source.contains("profileContrast = effectiveContrast"))
+    fun contrastEditsRetainCalibrationAndSurviveLateBuilds() {
+        val live = source.substringAfter("fun updateLiveColorTuning()").substringBefore("fun configure(")
+        assertTrue(live.contains("current.copy(profileContrast = contrast)"))
+        assertTrue(!live.contains("configRevision.incrementAndGet()"))
+        val configure = source.substringAfter("fun configure(candidate:").substringBefore("val previous = activeConfig")
+        assertTrue(configure.contains("ViewfinderLiveTuning.snapshot().contrastOffset"))
+        assertTrue(source.contains("profileContrast = request.config.profileContrast"))
     }
 
     @Test
@@ -24,5 +25,16 @@ class RawPreviewLiveColorContractTest {
         assertTrue(notify.contains("rawPreviewRenderer.updateLiveColorTuning("))
         assertTrue(!notify.contains("rawPreviewConfiguredGeneration = -1"))
         assertTrue(!notify.contains("rawPreviewConfigBuildInFlight = false"))
+    }
+
+    @Test fun captureKeepsPerFrameMetadataFlowingAndNeverWaitsForTheViewfinder() {
+        val callback = manager.substringAfter("ringBuffer.addMetadata(")
+            .substringBefore("override fun onCaptureBufferLost(")
+        val route = callback.substringAfter("if (targetViewfinderSource != ViewfinderEffectiveSource.YUV) {")
+        assertTrue(route.trimStart().startsWith("recordExactRawPreviewMetadata(result, sessionGeneration)"))
+        assertTrue(route.contains("if (!isCapturing || rawPreviewConfiguredGeneration != sessionGeneration)"))
+        val drain = source.substringAfter("private fun drainLatest()")
+        val color = drain.indexOf("colorHistory.forDisplay(")
+        assertTrue(color >= 0 && color < drain.indexOf("gpuInteropController.beginProbe("))
     }
 }

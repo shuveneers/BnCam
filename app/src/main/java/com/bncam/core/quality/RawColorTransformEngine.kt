@@ -132,6 +132,12 @@ object RawColorTransformEngine {
         if (!det.isFinite() || abs(det) < 1.0e-6f) {
             return SensorColorMatrixValidation(false, Float.MAX_VALUE, "singular_matrix", det, rowSums, Float.NaN, maxAbs, Float.NaN)
         }
+        val inverse = invert3x3(values)
+        if (inverse == null || rowAbs.max() * (0..2).maxOf { i ->
+                abs(inverse[3*i]) + abs(inverse[3*i+1]) + abs(inverse[3*i+2])
+            } > 1000f) {
+            return SensorColorMatrixValidation(false, Float.MAX_VALUE, "poorly_conditioned_matrix", det, rowSums, Float.NaN, maxAbs, Float.NaN)
+        }
         val meanRowSum = rowSums.average().toFloat()
         val neutralDeviation = if (abs(meanRowSum) > 1.0e-6f) {
             rowSums.maxOf { abs(it - meanRowSum) } / abs(meanRowSum)
@@ -355,7 +361,9 @@ object RawColorTransformEngine {
 
     fun resolveActualSensorForwardMatrixToLinearSrgb(
         forwardMatrix: FloatArray?,
-        calibrationTransform: FloatArray?
+        calibrationTransform: FloatArray?,
+        wbGains: FloatArray? = null,
+        analogBalance: FloatArray = floatArrayOf(1f, 1f, 1f)
     ): ActualSensorForwardMatrixResult {
         val forward = forwardMatrix
             ?.takeIf(::isFiniteMatrix)
@@ -370,10 +378,30 @@ object RawColorTransformEngine {
         if (!isFiniteMatrix(calibration)) {
             return ActualSensorForwardMatrixResult(null, false, "calibration_transform_invalid")
         }
-        val actualSensorToReference = invert3x3(calibration)
-            ?: return ActualSensorForwardMatrixResult(null, false, "calibration_transform_noninvertible")
-        val referenceToXyzD50 = multiply3x3(forward, actualSensorToReference)
-            ?: return ActualSensorForwardMatrixResult(null, true, "matrix_multiply_failed")
+        fun reject(reason: String) = ActualSensorForwardMatrixResult(null, false, reason)
+        fun norm(m: FloatArray) = (0..2).maxOf { i ->
+            kotlin.math.abs(m[3*i]) + kotlin.math.abs(m[3*i+1]) + kotlin.math.abs(m[3*i+2])
+        }
+        fun stableInverse(m: FloatArray) = invert3x3(m)?.takeIf { norm(m) * norm(it) <= 1000f }
+        if (stableInverse(forward) == null) return reject("forward_matrix_ill_conditioned")
+        if (analogBalance.size != 3 || analogBalance.any { !it.isFinite() || it <= 0f })
+            return reject("invalid_analog_balance")
+        val a = FloatArray(9) { analogBalance[it / 3] * calibration[it] }
+        val h = stableInverse(a) ?: return reject("calibration_transform_noninvertible")
+        // DNG ch. 6. Input is already balanced. Undo W, convert individual to
+        // reference coordinates, then balance at H*N. Scalar WB cancels here.
+        // Without WB only a diagonal calibration cancels independently of N.
+        if (wbGains == null && (0..8).any { it % 4 != 0 && a[it] != 0f })
+            return reject("missing_neutral")
+        val g = wbGains ?: floatArrayOf(1f, 1f, 1f)
+        if (g.size !in 3..4 || g.any { !it.isFinite() || it <= 0f }) return reject("invalid_neutral")
+        val green = if (g.size == 4) (g[1] + g[2]) * 0.5f else g[1]
+        val n = floatArrayOf(1f / g[0], 1f / green, 1f / g.last())
+        val ref = multiplyMatrixVector(h, n)
+        if (ref.any { !it.isFinite() || it <= 1e-7f }) return reject("invalid_reference_neutral")
+        val compensated = FloatArray(9) { h[it] * n[it % 3] / ref[it / 3] }
+        val referenceToXyzD50 = multiply3x3(forward, compensated)
+            ?: return reject("matrix_multiply_failed")
         val linearSrgb = multiply3x3(xyzD50ToLinearSrgbMatrix(), referenceToXyzD50)
             ?.takeIf { validateSensorToLinearSrgbMatrix(it).valid }
         return ActualSensorForwardMatrixResult(
@@ -382,7 +410,7 @@ object RawColorTransformEngine {
             calibrationLabel = if (linearSrgb == null) {
                 "linear_srgb_matrix_out_of_bounds"
             } else {
-                "inverse_device_calibration_applied"
+                "individual_to_reference_neutral_compensated"
             }
         )
     }

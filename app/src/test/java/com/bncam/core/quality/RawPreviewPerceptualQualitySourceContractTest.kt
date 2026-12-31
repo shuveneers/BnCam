@@ -13,23 +13,12 @@ class RawPreviewPerceptualQualitySourceContractTest {
     }
 
     @Test
-    fun rawPreviewUsesTruthfulLuminanceAndEdgeAwareDetailWithoutExtraFullFramePass() {
-        val shaders = listOf(
-            source("src/main/cpp/vulkan/shaders/raw_preview.comp"),
-            source("src/main/cpp/vulkan/shaders/raw_preview_image.comp")
-        )
-        shaders.forEach { shader ->
-            assertTrue(shader.contains("float directionalGreen ="))
-            assertTrue(shader.contains("float zipperAuthority = mix(0.58, 0.90"))
-            assertTrue(shader.contains("previewGreenStructureAt(int(sampleCoordinate.x), int(sampleCoordinate.y))"))
-            assertTrue(shader.contains("float sensorLuma = previewGreenStructureAt(x, y)"))
-            assertTrue(shader.contains("vec3 calibratedLumaRgb = colorTransform(vec3(sensorLuma))"))
-            assertTrue(shader.contains("float calibratedLuma = max(1.0e-4, dot(calibratedLumaRgb"))
-            assertTrue(shader.contains("float centreAxisWeight = mix(6.5, 1.6, noiseBlend)"))
-            assertTrue(shader.contains("float centreRecovery = 0.24 * structure * cleanAuthority"))
-            assertTrue(shader.contains("float authority = 0.27 * cleanSignal"))
-            assertFalse(shader.contains("vec3 rgb = colorTransform(vec3(raw));\n    float luma = clamp(dot(rgb"))
-            assertFalse(shader.contains("previewQualityFullFramePass"))
-        }
+    fun previewUsesSceneLuminanceWithoutCaptureSharpening() {
+        val shader = com.bncam.test.ProductionSource.native("vulkan/shaders/raw_preview_image.comp")
+        assertTrue(shader.contains("vec3 sensor = demosaicAt("))
+        assertTrue(shader.contains("dot(rgb,vec3(0.2126,0.7152,0.0722))"))
+        assertTrue(shader.contains("rawSceneColorGain("))
+        assertTrue(shader.contains("rawOutputGamut("))
+        assertFalse(shader.contains("profileDetailAmount"))
     }
 }

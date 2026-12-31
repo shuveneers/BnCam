@@ -50,8 +50,8 @@ class Phase6RawPreviewGpuResidencySourceContractTest {
         assertTrue(renderer.contains("fenceBackend.pollFence(handle)"))
         assertTrue(renderer.contains("pendingGpuOutputSlots"))
         assertTrue(renderer.contains("slot.pendingGlFenceHandle"))
-        assertTrue(renderer.contains("slot.quarantineGpuBuffer()"))
-        assertTrue(renderer.contains("RawPreviewGpuInteropStateMachine()"))
+        assertTrue(renderer.contains("slot.quarantineCurrentGpuBuffer()"))
+        assertTrue(renderer.contains("RawPreviewGpuInteropController()"))
         assertFalse(renderer.contains("gpuResidentOutputDisabled"))
         assertTrue(renderer.contains("closeAfterGlInteropFailure"))
     }
@@ -59,17 +59,12 @@ class Phase6RawPreviewGpuResidencySourceContractTest {
     @Test
     fun `GPU resident analysis reads only compact statistics and optional decimated luma`() {
         val backend = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.cpp")
-        val shader = source("src/main/cpp/vulkan/shaders/raw_preview_image.comp")
-        val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
+        assertTrue(backend.contains("PREVIEW_ANALYSIS_NV21_START_WORD"))
+        assertTrue(backend.contains("request.previewWidth / step"))
+        assertTrue(backend.contains("request.previewHeight / step"))
         val renderer = source("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt")
-
-        assertTrue(backend.contains("PREVIEW_STATS_BASE_WORDS"))
-        assertTrue(backend.contains("request.previewWidth / 4u"))
-        assertTrue(backend.contains("request.previewHeight / 4u"))
-        assertTrue(shader.contains("analysis"))
-        assertTrue(renderer.contains("analysisLuma"))
-        assertTrue(manager.contains("frame.displayLumaHistogram16"))
-        assertTrue(manager.contains("if (frame.gpuResidentOutputUsed) return null"))
+        assertTrue(renderer.contains("if (mlAnalysisRequested)"))
+        assertTrue(renderer.contains("slot.ensureAnalysisNv21Buffer"))
     }
 
     @Test
@@ -92,7 +87,7 @@ class Phase6RawPreviewGpuResidencySourceContractTest {
         val backend = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.cpp")
         val bootstrap = source("src/main/cpp/vulkan/VulkanRuntimeBootstrap.cpp")
 
-        assertTrue(backend.contains("desc.format != AHARDWAREBUFFER_FORMAT_BLOB"))
+        assertTrue(backend.contains("!rawPreviewBlobContract(desc.format"))
         assertTrue(backend.contains("AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER"))
         assertTrue(backend.contains("VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT"))
         assertTrue(backend.contains("RAW_PREVIEW_INPUT_FOREIGN_QUEUE_FAMILY_UNAVAILABLE"))
@@ -104,20 +99,13 @@ class Phase6RawPreviewGpuResidencySourceContractTest {
     @Test
     fun `unsupported direct RAW import has one layout validated byte staging fallback only`() {
         val backend = source("src/main/cpp/vulkan/VulkanRawPreviewBackend.cpp")
-        val rawPreview = source("src/main/cpp/RawPreview.cpp")
-
         assertTrue(backend.contains("AHardwareBuffer_lockPlanes"))
-        assertTrue(backend.contains("RAW_PREVIEW_INPUT_PLANE_ROW_STRIDE_MISMATCH"))
-        assertTrue(backend.contains("RAW_PREVIEW_INPUT_PLANE_PIXEL_STRIDE_MISMATCH"))
-        assertTrue(backend.contains("std::memcpy(inputStaging_.mapped, rawSource"))
+        val layout = backend.indexOf("const auto layout = rawPreviewInputLayout(")
+        val reject = backend.indexOf("if (!layout.valid())", layout)
+        val copy = backend.indexOf("copyRawPreviewRows(slot.inputStaging.mapped", reject)
+        assertTrue(layout >= 0 && reject > layout && copy > reject)
         assertTrue(backend.contains("AHardwareBuffer_unlock"))
-        assertTrue(backend.contains("toneLutBuffer_"))
-        assertTrue(backend.contains("dstBinding = 3u"))
-        assertFalse(backend.contains("paddedRawBytes"))
-
-        // Heavy OpenCV/CPU development remains compile-time reference tooling only.
-        assertTrue(rawPreview.contains("#if !defined(BNCAM_ENABLE_RAW_PREVIEW_CPU_REFERENCE)"))
-        assertTrue(rawPreview.contains("GPU_PREVIEW_FAILED_NO_CPU_FALLBACK"))
+        assertFalse(backend.contains("std::memcpy(inputStaging_.mapped, rawSource"))
     }
 
     @Test

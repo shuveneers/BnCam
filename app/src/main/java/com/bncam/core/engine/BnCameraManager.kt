@@ -136,12 +136,10 @@ import com.bncam.core.isp.raw.RawWhiteDomainBinding
 import com.bncam.core.isp.raw.LensShadingGrid
 import com.bncam.core.isp.raw10.RawCameraColorProfileRepository
 import com.bncam.core.quality.RawColorTransformEngine
+import com.bncam.core.quality.RawColorHistory
 import com.bncam.core.quality.AwbCalibrationEngine
 import com.bncam.core.quality.YuvAwbMapper
 import com.bncam.core.quality.ManualWhiteBalanceTarget
-import com.bncam.core.quality.StableWhiteBalanceSnapshot
-import com.bncam.core.quality.WhiteBalanceConvergence
-import com.bncam.core.quality.WhiteBalanceStateEngine
 import com.bncam.core.runtime.RawPipelineRuntimeOwner
 import com.bncam.core.runtime.RawPreviewAnalysisDemand
 import com.bncam.core.runtime.RawPreviewFastPathPolicy
@@ -149,7 +147,6 @@ import com.bncam.core.runtime.RawPreviewProducerAuthorityTracker
 import com.bncam.core.runtime.RawPreviewProducerKind
 import com.bncam.data.profile.CameraProfile
 import com.bncam.data.settings.SettingsRepository
-import com.bncam.data.settings.LensAwbCalibrationRuntimeRegistry
 import com.bncam.data.settings.CaptureSettingKeys
 import com.bncam.data.settings.parseCameraFormatCode
 import com.bncam.data.settings.rawPreviewFormatCompatibility
@@ -992,7 +989,6 @@ class BnCameraManager(private val context: Context) {
         capturePreviewContinuityTracker.repeatingRequestState(
             captureSession != null && currentCaptureRequest != null
         )
-        applyPhysicalRawPreviewAwbObservation(frame)
         runEnabledRawPreviewAnalysis(frame)
         com.bncam.core.debug.RawPreviewFirstActivationTrace.kotlinPublication(
             source = frame.source.name,
@@ -1346,10 +1342,7 @@ class BnCameraManager(private val context: Context) {
     @Volatile
     private var lastLiveWhiteBalanceSummary: String = "AUTO"
 
-    private val whiteBalanceStateEngine = WhiteBalanceStateEngine()
-
-    @Volatile
-    private var lastPhysicalAwbDiagnosticsMs: Long = 0L
+    private var photographicJob: Job? = null
 
     @Volatile private var metering = MeteringIntent(MeteringMode.AUTO_DEFAULT_AE)
     @Volatile private var spatialDiagnostics = "unobserved"
@@ -1427,6 +1420,7 @@ class BnCameraManager(private val context: Context) {
     private val _viewfinderRebuildVisualState = MutableStateFlow(ViewfinderRebuildVisualState())
     val viewfinderRebuildVisualState = _viewfinderRebuildVisualState.asStateFlow()
     val afGroundTruthOverlay = com.bncam.core.debug.AfGroundTruthTrace.overlay
+    @Volatile private var liveWhiteBalanceTargetCameraId: String? = null
     @Volatile private var liveWhiteBalanceTargetSensorGains: FloatArray? = null
     @Volatile private var lastLiveWhiteBalanceDisplayUpdateMs: Long = 0L
     val passiveFocusAchieved = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -1807,7 +1801,16 @@ class BnCameraManager(private val context: Context) {
                     it == ImageFormat.RAW10 || it == ImageFormat.RAW_SENSOR
                 } == true
         viewfinderStreamSetting = setting
+        if (viewfinderProfileId != profileId) lastRawPreviewConfigRefreshMs = 0L
         viewfinderProfileId = profileId
+        rawPreviewRenderer.bindProfile(profileId, registrationId)
+        photographicJob?.cancel()
+        photographicJob = rawPreviewScope.launch {
+            SettingsRepository(context).photographicFlow(profileId).collectLatest { plan ->
+                if (registrationId == activeViewfinderCallbackRegistrationId && profileId == viewfinderProfileId)
+                    rawPreviewRenderer.updatePhotographic(profileId, registrationId, plan)
+            }
+        }
         if (setting == ViewfinderStream.SELECTED_BUFFER &&
             traceIdentity != null &&
             (traceIdentity.bufferFormat == ImageFormat.RAW10 ||
@@ -1994,16 +1997,9 @@ class BnCameraManager(private val context: Context) {
         )
     }
 
-    /** Invalidate only the RAW preview calibration snapshot after a live creative control changes. */
+    /** Live offsets are display parameters. Keep the active lens calibration intact. */
     fun notifyViewfinderLiveTuningChanged() {
-        rawPreviewRouteRevision++
-        rawPreviewConfiguredGeneration = -1
-        rawPreviewConfigBuildInFlight = false
-        lastRawPreviewConfigRefreshMs = 0L
-        Log.i(
-            tag,
-            "VIEWFINDER_LIVE_TUNING_INVALIDATED generation=$pipelineGeneration revision=$rawPreviewRouteRevision"
-        )
+        rawPreviewRenderer.updateLiveColorTuning()
     }
 
     fun reportRawPreviewGlUploadTime(uploadTimeMs: Float) {
@@ -2019,6 +2015,7 @@ class BnCameraManager(private val context: Context) {
             return
         }
         activeViewfinderCallbackRegistrationId = 0L
+        photographicJob?.cancel()
         effectiveViewfinderListener = null
         rawPreviewFrameListener = null
         // Callback disposal is UI ownership only. Do not transiently reroute the persistent
@@ -2599,8 +2596,7 @@ class BnCameraManager(private val context: Context) {
         val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
         if (generation != pipelineGeneration || targetViewfinderSource == ViewfinderEffectiveSource.YUV) return
         val physicalResult = previewCaptureResult(result, identity.physicalCameraId) ?: return
-        val timestampNs = physicalResult.get(CaptureResult.SENSOR_TIMESTAMP)
-            ?: result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val timestampNs = physicalResult.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
         val map = physicalResult.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
         val columns = map?.columnCount ?: 0
         val rows = map?.rowCount ?: 0
@@ -2696,7 +2692,7 @@ class BnCameraManager(private val context: Context) {
 
         val current = rawPreviewRenderer.currentConfig
         if (rawPreviewConfiguredGeneration == generation &&
-            current != null && !current.isBootstrap &&
+            current != null && current.profileId == profileId && !current.isBootstrap &&
             nowMs - lastRawPreviewConfigRefreshMs < RAW_PREVIEW_CONFIG_REFRESH_MS
         ) return
         if (rawPreviewConfigBuildInFlight) return
@@ -2771,37 +2767,11 @@ class BnCameraManager(private val context: Context) {
                         "fallback_without_result"
                     )
                 }
-                val exactPreviewColorPair = calibrationResult?.let { current ->
-                    runCatching {
-                        current.get(CaptureResult.COLOR_CORRECTION_GAINS) != null &&
-                            current.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) != null
-                    }.getOrDefault(false)
-                } == true
-                val previewWbGains = if (quality.whiteBalanceGains.fromMetadata && !exactPreviewColorPair) {
-                    stabilizeRawPreviewAutoWb(quality.whiteBalanceGains.toNativeArray(), generation)
-                } else {
-                    // Exact Camera2 gains and transform are an atomic pair; never replace only
-                    // the WB half with a historical stable value.
-                    quality.whiteBalanceGains.toNativeArray()
-                }
-                val previewFrameGains = calibrationResult?.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let {
-                    floatArrayOf(it.red, it.greenEven, it.greenOdd, it.blue)
-                }
-                val previewFrameMatrix = calibrationResult?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-                    ?.let(RawColorTransformEngine::colorSpaceTransformToArray)
-                val defaultRawPreview = captureMode == CaptureStrategy.SINGLE_FRAME_ZSL &&
-                    !quality.profileNoiseTuning.spectraEnabled &&
-                    quality.finalCalibration?.awbExplicitDevelopedAuthority != true &&
-                    quality.finalCalibration?.override?.colorMode == "System" &&
-                    liveWhiteBalanceTargetSensorGains == null
-                val previewExactMatrix = com.bncam.core.quality.DefaultRawCamera2PairPolicy.resolve(
-                    defaultSingleRaw = defaultRawPreview,
-                    explicitWb = false,
-                    systemColor = true,
-                    appliedGains = previewFrameGains ?: floatArrayOf(),
-                    frameGains = previewFrameGains,
-                    frameMatrix = previewFrameMatrix
-                )
+                val awb = preferences.profileAwb
+                val calibration = if (AwbCalibrationEngine.hasExplicitDevelopedAuthority(awb))
+                    runCatching { AwbCalibrationEngine.resolve(awb, characteristics) }.getOrNull()?.takeIf { it.valid }
+                    else null
+                val cfa = quality.cfaPattern
                 val config = RawPreviewRenderConfig(
                     source = source,
                     pipelineGeneration = generation,
@@ -2811,9 +2781,16 @@ class BnCameraManager(private val context: Context) {
                     demosaicMode = previewDemosaic.bridgeMode,
                     blackLevels = previewDevelopedLevels.blackLevels,
                     whiteLevel = previewDevelopedLevels.whiteLevel,
-                    wbGains = if (previewExactMatrix != null) previewFrameGains!! else previewWbGains,
-                    colorMatrix = previewExactMatrix ?: quality.colorCorrectionMatrix.toNativeArray(),
-                    preserveExactCamera2Pair = defaultRawPreview,
+                    wbGains = quality.whiteBalanceGains.toNativeArray(),
+                    colorMatrix = quality.colorCorrectionMatrix.toNativeArray(),
+                    preserveExactCamera2Pair = true,
+                    manualMatrix = quality.finalCalibration?.override?.manualColorMatrix,
+                    colorBinding = quality.finalCalibration?.base?.calibrationProfileBinding
+                        ?.takeIf { it.sensorAuthorityId == calibrationCameraId && it.provenance.safeForCalibration },
+                    lensId = identity.selectedLensId,
+                    calibrate = calibration?.let { resolved ->
+                        { gains -> AwbCalibrationEngine.applyToCamera2Prior(gains, resolved, awb, cfa)?.gains }
+                    },
                     exposureGain = previewExposureGain,
                     captureSensitivityIso = sensitivityIso,
                     captureExposureTimeNs = exposureTimeNs,
@@ -2839,7 +2816,8 @@ class BnCameraManager(private val context: Context) {
                         ?.let { intArrayOf(it.left, it.top, it.width(), it.height()) }
                 )
                 if (generation == pipelineGeneration && source == targetViewfinderSource &&
-                    generation == targetViewfinderGeneration && routeRevision == rawPreviewRouteRevision
+                    generation == targetViewfinderGeneration && routeRevision == rawPreviewRouteRevision &&
+                    (viewfinderProfileId == "unknown" || profileId == viewfinderProfileId)
                 ) {
                     rawPreviewRenderer.configure(config)
                     rawPreviewConfiguredGeneration = generation
@@ -2883,7 +2861,9 @@ class BnCameraManager(private val context: Context) {
                 return floatArrayOf(
                     (0.5 * (s[1] + s[2])).toFloat(),
                     (0.5 * (o[1] + o[2])).toFloat(),
-                    snapshot.signalModelConfidence.coerceIn(0f, 1f)
+                    snapshot.signalModelConfidence.coerceIn(0f, 1f),
+                    // Append canonical red and blue for display noise projection.
+                    s[0].toFloat(), o[0].toFloat(), s[3].toFloat(), o[3].toFloat()
                 )
             }
         }
@@ -3021,6 +3001,7 @@ class BnCameraManager(private val context: Context) {
             lensShadingAlreadyApplied = characteristics.get(CameraCharacteristics.SENSOR_INFO_LENS_SHADING_APPLIED),
             lensMapActiveRect = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                 ?.let { intArrayOf(it.left, it.top, it.width(), it.height()) },
+            lensId = identity.selectedLensId,
             isBootstrap = true
         )
     }.onFailure { error ->
@@ -3368,10 +3349,9 @@ class BnCameraManager(private val context: Context) {
         val runPortrait = wantsPortraitAnalysis && shouldRunPortraitSegmentation()
         if (!runExposureAnalysis && !runQr && !wantsTrackingAnalysis && !runPortrait) return
 
-        val width = frame.width.coerceAtLeast(1)
-        val height = frame.height.coerceAtLeast(1)
-
-        if (runExposureAnalysis && frame.gpuResidentOutputUsed) {
+        // Both Vulkan transports return pre-edit compact statistics. Never resample
+        // developed RGBA into AE when the output transport is a host-visible buffer.
+        if (runExposureAnalysis && frame.displaySampleCount > 0) {
             val sampleCount = frame.displaySampleCount.coerceAtLeast(0)
             val safeSampleCount = sampleCount.coerceAtLeast(1).toFloat()
             val rawSamples = frame.rawSampleCount.coerceAtLeast(0)
@@ -3397,76 +3377,6 @@ class BnCameraManager(private val context: Context) {
                     } else null
                 )
             )
-        } else if (runExposureAnalysis) {
-            val expectedBytes = width.toLong() * height.toLong() * 4L
-            if (expectedBytes > 0L && expectedBytes <= frame.rgba.capacity().toLong()) {
-                val rgba = frame.rgba.duplicate()
-                val luma64 = IntArray(64)
-                val red64 = IntArray(64)
-                val green64 = IntArray(64)
-                val blue64 = IntArray(64)
-                var shadowCount = 0
-                var highlightCount = 0
-                var redClipCount = 0
-                var greenClipCount = 0
-                var blueClipCount = 0
-                var totalCount = 0
-                var highlightXSum = 0.0
-                var highlightYSum = 0.0
-                var highlightWeightSum = 0.0
-                val sampleStep = max(1, min(width, height) / 96)
-
-                for (y in 0 until height step sampleStep) {
-                    for (x in 0 until width step sampleStep) {
-                        val offset = (y * width + x) * 4
-                        if (offset < 0 || offset + 2 >= rgba.capacity()) continue
-                        val r = rgba.get(offset).toInt() and 0xFF
-                        val g = rgba.get(offset + 1).toInt() and 0xFF
-                        val b = rgba.get(offset + 2).toInt() and 0xFF
-                        val lum = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
-                        luma64[(lum * 64 / 256).coerceIn(0, 63)]++
-                        red64[(r * 64 / 256).coerceIn(0, 63)]++
-                        green64[(g * 64 / 256).coerceIn(0, 63)]++
-                        blue64[(b * 64 / 256).coerceIn(0, 63)]++
-                        if (r >= 251) redClipCount++
-                        if (g >= 251) greenClipCount++
-                        if (b >= 251) blueClipCount++
-                        if (lum < 30) shadowCount++
-                        if (lum > 220) {
-                            highlightCount++
-                            val weight = (lum - 219).toDouble()
-                            highlightXSum += x * weight
-                            highlightYSum += y * weight
-                            highlightWeightSum += weight
-                        }
-                        totalCount++
-                    }
-                }
-                val point = if (highlightWeightSum > 0.0) {
-                    NormalizedPoint(
-                        (highlightXSum / highlightWeightSum / max(1, width - 1)).toFloat(),
-                        (highlightYSum / highlightWeightSum / max(1, height - 1)).toFloat()
-                    ).bounded()
-                } else null
-                val safeCount = totalCount.coerceAtLeast(1).toFloat()
-                publishLiveExposureStatistics(
-                    ExposureStatistics(
-                        source = "${frame.source.name}_CPU_PREVIEW_FALLBACK",
-                        lumaHistogram64 = luma64,
-                        redHistogram64 = red64,
-                        greenHistogram64 = green64,
-                        blueHistogram64 = blue64,
-                        sampleCount = totalCount,
-                        shadowFraction = shadowCount / safeCount,
-                        highlightFraction = highlightCount / safeCount,
-                        redClipFraction = redClipCount / safeCount,
-                        greenClipFraction = greenClipCount / safeCount,
-                        blueClipFraction = blueClipCount / safeCount,
-                        rawNearClipFraction = null,
-                        highlightPoint = point
-                    )
-                )
-            }
         }
 
         if (runQr || wantsTrackingAnalysis || runPortrait) {
@@ -8391,7 +8301,8 @@ class BnCameraManager(private val context: Context) {
                             com.bncam.ui.screens.capture.RawPreviewHealthStage.CAMERA_CAPTURE_RESULT ->
                                 false // Existing Camera2 transport watchdog owns repeating/session recovery.
                             com.bncam.ui.screens.capture.RawPreviewHealthStage.RGB_OUTPUT ->
-                                false // Diagnostic only: never alter exposure/tone to hide a black-output fault.
+                                // Switch only the output transport after repeated signal-backed black frames.
+                                rawPreviewRenderer.forceCpuFallbackForHealth("impossible_black_output")
                             else -> false
                         }
                         if (recoveryAttempted) {
@@ -11508,9 +11419,10 @@ class BnCameraManager(private val context: Context) {
                             // The Image callback is the single owner of live-preview submission.
                             // Metadata refreshes calibration only; submitting the paired buffer here
                             // processed and presented every SENSOR_TIMESTAMP a second time.
-                            if (targetViewfinderSource != ViewfinderEffectiveSource.YUV && !isCapturing) {
-                                ensureRawPreviewConfig(result, sessionGeneration)
+                            if (targetViewfinderSource != ViewfinderEffectiveSource.YUV) {
                                 recordExactRawPreviewMetadata(result, sessionGeneration)
+                                if (!isCapturing || rawPreviewConfiguredGeneration != sessionGeneration)
+                                    ensureRawPreviewConfig(result, sessionGeneration)
                             }
                         }
                     }
@@ -12443,6 +12355,7 @@ class BnCameraManager(private val context: Context) {
         // Stop accepting new UI publication immediately. Camera/resource retirement itself stays
         // serialized on sessionTransitionScope and cannot race an in-flight lens/session change.
         activeViewfinderCallbackRegistrationId = 0L
+        photographicJob?.cancel()
         effectiveViewfinderListener = null
         rawPreviewFrameListener = null
         histogramAnalysisEnabled = false
@@ -13041,251 +12954,33 @@ class BnCameraManager(private val context: Context) {
             return if (rect.width() > 0 && rect.height() > 0) MeteringRectangle(rect, weight) else null
         }
 
-        private fun stabilizeRawPreviewAutoWb(
-            targetGains: FloatArray,
-            generation: Int
-        ): FloatArray {
-            if (targetGains.size < 4 || targetGains.take(4).any { !it.isFinite() || it <= 0f }) {
-                return targetGains
-            }
-            val identity = synchronized(pipelineLock) { activePipelineIdentity }
-            val scopeKey = identity?.physicalCameraId ?: identity?.logicalCameraId
-            val stable = scopeKey?.let { whiteBalanceStateEngine.snapshot(it) }
-            // Same-lens session generations intentionally retain the last stable state. The
-            // generation parameter remains part of this boundary for diagnostics and to make it
-            // explicit that cross-lens inheritance is forbidden by the state engine's scope key.
-            if (stable != null) {
-                if (stable.pipelineGeneration != generation) {
-                    Log.d(tag, "RAW_PREVIEW_WB_RETAINED_ACROSS_GENERATION scope=$scopeKey from=${stable.pipelineGeneration} to=$generation")
-                }
-                return stable.copyGains()
-            }
-            return targetGains.copyOf(4)
-        }
-
-        private fun applyPhysicalRawPreviewAwbObservation(frame: RawPreviewFrame) {
-            if (liveWhiteBalanceTargetSensorGains != null || !frame.physicalAwbDataReady) return
-            if (frame.pipelineGeneration != pipelineGeneration || frame.sensorTimestampNs <= 0L) return
+        private fun updateAutoWhiteBalanceState(result: TotalCaptureResult, generation: Int) {
             val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
-            if (identity.bufferFormat != ImageFormat.RAW10 && identity.bufferFormat != ImageFormat.RAW_SENSOR) return
-            val finalRgb = frame.physicalAwbFinalRgb
-            if (finalRgb.size < 3 || finalRgb.any { !it.isFinite() || it <= 0f }) return
-            val scopeKey = identity.physicalCameraId ?: identity.logicalCameraId
-
-            // Lens ID AWB Calibration is the sole persistent calibration owner. Sensor-calibrated
-            // RG/BG calibration constrains the physical scene solution without replacing scene
-            // evidence. Camera2 exact-frame Gr/Gb remains the fallback green-site calibration.
-            val runtimeCalibration = LensAwbCalibrationRuntimeRegistry.resolve(scopeKey)
-            val characteristics = liveWhiteBalanceCharacteristics(scopeKey)
-                ?: identity.logicalCameraId.takeIf { it != scopeKey }?.let(::liveWhiteBalanceCharacteristics)
-            val resolvedCalibration = characteristics?.let {
-                AwbCalibrationEngine.resolve(runtimeCalibration.settings, it)
-            }
-            val priorGains = frame.camera2PriorWbGains
-            val priorGrGb = if (
-                priorGains.size >= 4 && priorGains[1].isFinite() && priorGains[2].isFinite() &&
-                priorGains[1] > 1.0e-4f && priorGains[2] > 1.0e-4f
-            ) {
-                (priorGains[1] / priorGains[2]).coerceIn(0.50f, 2.0f)
-            } else 1.0f
-            val importedGrGbRatio = resolvedCalibration?.grGbRatio?.takeIf { it.isFinite() && it in 0.50f..2.0f }
-            val cfaPattern = characteristics?.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-            // QcColorCalibration GR/GB is semantic Gr/Gb. Camera2 RGGB vectors use
-            // greenEven/greenOdd, so GBRG/BGGR require the reciprocal mapping.
-            val calibratedEvenOddRatio = importedGrGbRatio?.let { grGb ->
-                AwbCalibrationEngine.semanticGrGbToCamera2EvenOdd(grGb, cfaPattern ?: -1)
-            }
-            val greenEvenOddRatio = calibratedEvenOddRatio ?: priorGrGb
-            val greenRoot = sqrt(greenEvenOddRatio.coerceAtLeast(1.0e-6f))
-            val sceneGains = floatArrayOf(
-                finalRgb[0],
-                greenRoot,
-                1.0f / greenRoot,
-                finalRgb[2]
+            if (generation != pipelineGeneration) return
+            val source = ViewfinderEffectiveSource.fromImageFormat(identity.bufferFormat)
+            if (source == ViewfinderEffectiveSource.YUV) return
+            val metadata = previewCaptureResult(result, identity.physicalCameraId) ?: return
+            val frame = RawColorHistory.Frame(
+                identity.physicalCameraId ?: identity.logicalCameraId, generation,
+                metadata.get(CaptureResult.SENSOR_TIMESTAMP) ?: return,
+                metadata.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0,
+                metadata.get(CaptureResult.FLASH_STATE) == CaptureResult.FLASH_STATE_FIRED
             )
-            val calibrationAuthority = if (resolvedCalibration?.valid == true) {
-                val staticAuthority = AwbCalibrationEngine.staticPriorAuthority(runtimeCalibration.settings)
-                val evidenceAuthority = frame.physicalAwbConfidence.coerceIn(0f, 1f) *
-                    (0.50f + 0.50f * frame.physicalAwbDataAuthority.coerceIn(0f, 1f))
-                // Explicit Custom/trim calibration must remain visible when the physical observer is accepted;
-                // Sensor Auto stays evidence-weighted to avoid over-constraining weak scenes.
-                if (staticAuthority >= 0.999f) 1.0f else (staticAuthority * evidenceAuthority).coerceIn(0f, staticAuthority)
-            } else 0f
-            val finalGains = if (resolvedCalibration != null) {
-                AwbCalibrationEngine.constrainPhysicalGains(
-                    physicalGains = sceneGains,
-                    calibration = resolvedCalibration,
-                    authority = calibrationAuthority
-                )
-            } else sceneGains
-
-            val before = whiteBalanceStateEngine.snapshot(scopeKey)
-            val after = whiteBalanceStateEngine.observePhysical(
-                scopeKey = scopeKey,
-                pipelineGeneration = frame.pipelineGeneration,
-                finalGains = finalGains,
-                colorMatrix = frame.camera2PriorColorMatrix,
-                confidence = frame.physicalAwbConfidence,
-                dataAuthority = frame.physicalAwbDataAuthority,
-                neutralSupport = frame.physicalAwbNeutralSupport,
-                mixedLightScore = frame.physicalAwbMixedLightScore,
-                priorDisagreement = frame.physicalAwbPriorDisagreement,
-                validTileCount = frame.physicalAwbValidTileCount,
-                dataReady = frame.physicalAwbDataReady,
-                sensorTimestampNs = frame.sensorTimestampNs,
-                calibrationSource = resolvedCalibration?.source ?: "UNAVAILABLE",
-                calibrationFingerprint = resolvedCalibration?.fingerprint ?: "UNAVAILABLE",
-                calibrationAuthority = calibrationAuthority,
-                grGbRatio = importedGrGbRatio,
-                greenEvenOddRatio = greenEvenOddRatio
-            ) ?: return
-            val matrix = after.copyColorMatrix()
-            if (matrix != null) {
-                rawPreviewRenderer.updateAutoWhiteBalanceColorPair(after.copyGains(), matrix)
+            val gains = metadata.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let {
+                floatArrayOf(it.red, it.greenEven, it.greenOdd, it.blue)
             }
-
-            val nowMs = android.os.SystemClock.elapsedRealtime()
-            val meaningfulTransition = before?.source != after.source ||
-                before?.sceneChangeDetected != after.sceneChangeDetected
-            if (meaningfulTransition || nowMs - lastPhysicalAwbDiagnosticsMs >= 1_000L) {
-                lastPhysicalAwbDiagnosticsMs = nowMs
-                val prior = frame.physicalAwbPriorRgb
-                val data = frame.physicalAwbDataRgb
-                val applied = after.copyGains()
-                val matrixTruth = RawColorTransformEngine.validateSensorToLinearSrgbMatrix(
-                    frame.camera2PriorColorMatrix
-                )
-                val matrixRowSums = matrixTruth.rowSums.joinToString(
-                    prefix = "[", postfix = "]"
-                ) { "%.4f".format(Locale.US, it) }
-                Log.i(
-                    tag,
-                    "BNCAM_PHYSICAL_AWB scope=$scopeKey generation=${frame.pipelineGeneration} " +
-                        "priorRgb=${prior.joinToString(prefix = "[", postfix = "]") { "%.4f".format(Locale.US, it) }} " +
-                        "dataRgb=${data.joinToString(prefix = "[", postfix = "]") { "%.4f".format(Locale.US, it) }} " +
-                        "finalRgb=${finalRgb.joinToString(prefix = "[", postfix = "]") { "%.4f".format(Locale.US, it) }} " +
-                        "appliedRggb=${applied.joinToString(prefix = "[", postfix = "]") { "%.4f".format(Locale.US, it) }} " +
-                        "calibration=${resolvedCalibration?.source ?: "unavailable"} " +
-                        "calibrationFp=${resolvedCalibration?.fingerprint ?: "unavailable"} " +
-                        "calibrationAuthority=${"%.3f".format(Locale.US, calibrationAuthority)} " +
-                        "grGbRatio=${"%.5f".format(Locale.US, importedGrGbRatio ?: Float.NaN)} " +
-                        "greenEvenOddRatio=${"%.5f".format(Locale.US, greenEvenOddRatio)} " +
-                        "confidence=${"%.3f".format(Locale.US, frame.physicalAwbConfidence)} " +
-                        "dataAuthority=${"%.3f".format(Locale.US, frame.physicalAwbDataAuthority)} " +
-                        "neutralSupport=${"%.3f".format(Locale.US, frame.physicalAwbNeutralSupport)} " +
-                        "validTiles=${frame.physicalAwbValidTileCount} accepted=${frame.physicalAwbAcceptedSampleCount} " +
-                        "mixedLightScore=${"%.3f".format(Locale.US, frame.physicalAwbMixedLightScore)} " +
-                        "priorDisagreement=${"%.3f".format(Locale.US, frame.physicalAwbPriorDisagreement)} " +
-                        "ccmValid=${matrixTruth.valid} ccmDet=${"%.5f".format(Locale.US, matrixTruth.determinant)} " +
-                        "ccmRowSums=$matrixRowSums ccmNeutralAxisDeviation=${"%.4f".format(Locale.US, matrixTruth.neutralAxisDeviation)} " +
-                        "temporalDelta=${"%.3f".format(Locale.US, after.temporalDelta)} " +
-                        "sceneChange=${after.sceneChangeDetected} source=${after.source}"
-                )
-            }
+            val transform = metadata.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            val matrix = transform?.let(RawColorTransformEngine::colorSpaceTransformToArray)
+            val state = metadata.get(CaptureResult.CONTROL_AWB_STATE)
+            rawPreviewRenderer.recordCameraColor(frame, source, gains, matrix,
+                state != CaptureResult.CONTROL_AWB_STATE_SEARCHING && state != CaptureResult.CONTROL_AWB_STATE_INACTIVE)
         }
 
-        private fun updateAutoWhiteBalanceState(
-            result: TotalCaptureResult,
-            generation: Int
-        ) {
-            val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
-            val scopeKey = identity.physicalCameraId ?: identity.logicalCameraId
-            val calibrationResult = previewCaptureResult(result, identity.physicalCameraId)
-                ?: run {
-                    Log.w(
-                        "SensorAuthority",
-                        "PHYSICAL_METADATA_UNAVAILABLE context=WB_OBSERVATION " +
-                            "physicalCameraId=${identity.physicalCameraId ?: "none"} " +
-                            "frameNumber=${result.frameNumber}; skipping WB observation"
-                    )
-                    return
-                }
-            val gains = calibrationResult.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return
-            val awbState = calibrationResult.get(CaptureResult.CONTROL_AWB_STATE)
-            val convergence = when (awbState) {
-                CaptureResult.CONTROL_AWB_STATE_CONVERGED -> WhiteBalanceConvergence.CONVERGED
-                CaptureResult.CONTROL_AWB_STATE_LOCKED -> WhiteBalanceConvergence.LOCKED
-                CaptureResult.CONTROL_AWB_STATE_SEARCHING -> WhiteBalanceConvergence.SEARCHING
-                CaptureResult.CONTROL_AWB_STATE_INACTIVE -> WhiteBalanceConvergence.INACTIVE
-                else -> WhiteBalanceConvergence.UNKNOWN
-            }
-            val camera2Gains = floatArrayOf(gains.red, gains.greenEven, gains.greenOdd, gains.blue)
-            val transform = calibrationResult.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-            val camera2Matrix = transform?.let(RawColorTransformEngine::colorSpaceTransformToArray)
-
-            // Developed preview uses the same Lens ID AWB calibration as capture. Keep the raw
-            // exact-frame Camera2 pair separately below as the physical estimator prior so the
-            // calibrated render path can never feed itself back into scene observation.
-            val runtimeAwb = LensAwbCalibrationRuntimeRegistry.resolve(scopeKey)
-            val awbCharacteristics = liveWhiteBalanceCharacteristics(scopeKey)
-                ?: identity.logicalCameraId.takeIf { it != scopeKey }?.let(::liveWhiteBalanceCharacteristics)
-            val resolvedAwb = awbCharacteristics?.let {
-                runCatching { AwbCalibrationEngine.resolve(runtimeAwb.settings, it) }.getOrNull()
-            }
-            val calibratedCamera2Prior = if (resolvedAwb?.valid == true && awbCharacteristics != null) {
-                AwbCalibrationEngine.applyToCamera2Prior(
-                    camera2Gains = camera2Gains,
-                    calibration = resolvedAwb,
-                    settings = runtimeAwb.settings,
-                    cfaPattern = awbCharacteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-                        ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
-                )
-            } else {
-                null
-            }
-            val developedCamera2Gains = calibratedCamera2Prior?.gains ?: camera2Gains
-            val before = whiteBalanceStateEngine.snapshot(scopeKey)
-            val after = whiteBalanceStateEngine.observe(
-                scopeKey = scopeKey,
-                pipelineGeneration = generation,
-                gains = developedCamera2Gains,
-                convergence = convergence,
-                colorMatrix = camera2Matrix,
-                sensorTimestampNs = calibrationResult.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L,
-                calibrationSource = calibratedCamera2Prior?.calibrationSource ?: "CAMERA2_EXACT_FRAME",
-                calibrationFingerprint = calibratedCamera2Prior?.calibrationFingerprint ?: "UNAVAILABLE",
-                calibrationAuthority = calibratedCamera2Prior?.calibrationAuthority ?: 0f,
-                grGbRatio = calibratedCamera2Prior?.grGbRatio,
-                greenEvenOddRatio = calibratedCamera2Prior?.greenEvenOddRatio
-            )
-            if (liveWhiteBalanceTargetSensorGains == null) {
-                val timestampNs = calibrationResult.get(CaptureResult.SENSOR_TIMESTAMP)
-                    ?: 0L
-                if (camera2Matrix != null && timestampNs > 0L) {
-                    // Exact timestamp-matched Camera2 metadata remains the independent physical
-                    // prior. The temporal render pair is stored separately so filtered output can
-                    // never feed itself back into PhysicalAwbEstimator.
-                    rawPreviewRenderer.updateExactFrameCamera2ColorPair(
-                        sensorTimestampNs = timestampNs,
-                        generation = generation,
-                        sensorId = scopeKey,
-                        source = targetViewfinderSource,
-                        gains = camera2Gains,
-                        colorMatrix = camera2Matrix
-                    )
-                    val temporalMatrix = after?.copyColorMatrix()
-                    if (after != null && temporalMatrix != null) {
-                        rawPreviewRenderer.updateAutoWhiteBalanceColorPair(
-                            after.copyGains(), temporalMatrix
-                        )
-                    }
-                }
-            }
-            if (after != null && (before == null || (after.sceneChangeDetected && before?.sceneChangeDetected != true))) {
-                Log.i(
-                    tag,
-                    "BNCAM_AWB_TEMPORAL scope=$scopeKey generation=$generation " +
-                        "confidence=${after.confidence} samples=${after.acceptedSampleCount} " +
-                        "convergence=${after.convergence} temporalDelta=${after.temporalDelta} " +
-                        "sceneChange=${after.sceneChangeDetected}"
-                )
-            }
-        }
-
-        private fun stableAutoWhiteBalanceSnapshotForActiveCamera(): StableWhiteBalanceSnapshot? {
+        private fun stableAutoWhiteBalanceSnapshotForActiveCamera(): RawColorHistory.Snapshot? {
             val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return null
-            val scopeKey = identity.physicalCameraId ?: identity.logicalCameraId
-            return whiteBalanceStateEngine.snapshot(scopeKey)?.takeIf { it.confidence >= 0.55f }
+            return rawPreviewRenderer.colorHistory.snapshot(
+                identity.physicalCameraId ?: identity.logicalCameraId, pipelineGeneration)
         }
 
         /**
@@ -13343,22 +13038,14 @@ class BnCameraManager(private val context: Context) {
                 if (requestEpoch != liveWhiteBalanceRequestEpoch.get()) return@launch
 
                 requestedLiveWhiteBalanceKelvin = requestedKelvin
+                liveWhiteBalanceTargetCameraId = cameraId
                 liveWhiteBalanceTargetSensorGains = targetSensorGains?.copyOf(4)
                 if (targetSensorGains != null && targetColorMatrix != null) {
                     // Live Kelvin is a temporary viewfinder/capture override. It does not belong
                     // to a profile and does not mutate the per-lens AWB calibration.
-                    rawPreviewRenderer.clearExactFrameCamera2ColorPairs()
-                    rawPreviewRenderer.clearAutoWhiteBalanceColorPair()
-                    rawPreviewRenderer.updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix)
+                    rawPreviewRenderer.updateWhiteBalanceColorPair(targetSensorGains, targetColorMatrix, cameraId)
                 } else {
-                    rawPreviewRenderer.updateWhiteBalanceGains(null)
-                    val stable = stableAutoWhiteBalanceSnapshotForActiveCamera()
-                    val stableMatrix = stable?.copyColorMatrix()
-                    if (stable != null && stableMatrix != null) {
-                        rawPreviewRenderer.updateAutoWhiteBalanceColorPair(stable.copyGains(), stableMatrix)
-                    } else {
-                        rawPreviewRenderer.clearAutoWhiteBalanceColorPair()
-                    }
+                    rawPreviewRenderer.clearLiveWhiteBalance()
                     lastRawPreviewConfigRefreshMs = 0L
                 }
                 if (targetSensorGains == null) {
@@ -13376,7 +13063,7 @@ class BnCameraManager(private val context: Context) {
             setViewfinderWhiteBalance(kelvin, cameraId)
         }
 
-        private fun updateLiveWhiteBalanceDisplayCompensation(result: CaptureResult) {
+        private fun updateLiveWhiteBalanceDisplayCompensation(result: TotalCaptureResult) {
             // Live manual WB supplies an explicit absolute target. System Auto remains
             // continuously estimated by Camera2; BnCam no longer owns a separate AWB-lock state.
             val target = liveWhiteBalanceTargetSensorGains ?: run {
@@ -13386,10 +13073,17 @@ class BnCameraManager(private val context: Context) {
                 return
             }
             val identity = synchronized(pipelineLock) { activePipelineIdentity } ?: return
-            if (identity.bufferFormat != ImageFormat.YUV_420_888) return
+            if (identity.selectedLensId != liveWhiteBalanceTargetCameraId ||
+                !(effectiveViewfinderSource == ViewfinderEffectiveSource.YUV &&
+                    targetViewfinderSource == ViewfinderEffectiveSource.YUV)) {
+                if (_liveWhiteBalanceDisplayCompensation.value.active)
+                    _liveWhiteBalanceDisplayCompensation.value = LiveWhiteBalanceDisplayCompensation()
+                return
+            }
             val nowMs = android.os.SystemClock.elapsedRealtime()
-            if (nowMs - lastLiveWhiteBalanceDisplayUpdateMs < 33L) return
-            val base = result.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return
+            if (nowMs - lastLiveWhiteBalanceDisplayUpdateMs < 16L) return
+            val calibrationResult = previewCaptureResult(result, identity.physicalCameraId) ?: return
+            val base = calibrationResult.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return
             val relative = YuvAwbMapper.resolve(
                 baseCameraGains = floatArrayOf(base.red, base.greenEven, base.greenOdd, base.blue),
                 targetGains = target
@@ -14275,7 +13969,7 @@ class BnCameraManager(private val context: Context) {
         val handler = backgroundHandler ?: return
 
         try {
-            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val chars = getCachedCameraCharacteristics(cameraId)
             val minFocus =
                 chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
 

@@ -16,8 +16,7 @@ class RawPreviewArchitectureContractTest {
         val ring = source("src/main/java/com/bncam/core/buffer/FrameRingBuffer.kt")
         val native = source("src/main/cpp/native-lib.cpp")
 
-        assertTrue(ring.contains("withBorrowedCompleteFrame"))
-        assertTrue(ring.contains("withBorrowedImageFrame"))
+        assertTrue(ring.contains("fun withBorrowedImageFrame("))
         assertTrue(manager.contains("withBorrowedImageFrame"))
         assertFalse(manager.contains("offerRawPreviewForTimestamp"))
         assertTrue(native.contains("AHardwareBuffer_acquire"))
@@ -31,20 +30,10 @@ class RawPreviewArchitectureContractTest {
     fun previewIsLatestFrameWinsDownscaledAndDoesNotRunCaptureJpeg() {
         val renderer = source("src/main/java/com/bncam/ui/screens/capture/RawPreviewRenderer.kt")
         val previewNative = source("src/main/cpp/RawPreview.cpp")
-
-        assertTrue(renderer.contains("pendingRequest.getAndSet"))
-        assertTrue(renderer.contains("latestOfferedSensorTimestampNs"))
+        assertTrue(renderer.contains("pendingFrames.offer("))
+        assertTrue(renderer.contains("RawPreviewResolutionPolicy.tier("))
         assertTrue(renderer.contains("duplicateOfferRejected"))
-        assertFalse(renderer.contains("MIN_FRAME_INTERVAL_MS"))
-        assertTrue(renderer.contains("RAW_PREVIEW_DROPPED_BUSY"))
-        assertTrue(previewNative.contains("PREVIEW_MAX_WIDTH"))
-        assertTrue(previewNative.contains("PREVIEW_MAX_HEIGHT"))
-        assertTrue(previewNative.contains("executeSpectraResidentDemosaic"))
-        assertTrue(previewNative.contains("executeSpectraResidentAwbCcm"))
-        assertTrue(previewNative.contains("PREVIEW_MAX_WIDTH = 1024"))
-        assertTrue(previewNative.contains("vulkanRgb = std::move(color.outputRgb)"))
-        assertFalse(previewNative.contains("wrapped.clone()"))
-        assertFalse(previewNative.contains("cv::rotate"))
+        assertTrue(previewNative.contains("executeRawPreview("))
         assertFalse(previewNative.contains("renderRawBaselineJpeg"))
         assertFalse(previewNative.contains("imencode"))
     }
@@ -83,7 +72,7 @@ class RawPreviewArchitectureContractTest {
         val view = source("src/main/java/com/bncam/ui/screens/capture/FocusPeakingView.kt")
 
         assertTrue(view.contains("fun setRawDisplayZoom(zoom: Float)"))
-        assertTrue(camera.contains("digitalZoom = { currentZoomLevelState.floatValue }"))
+        assertTrue(camera.contains("digitalZoom = { currentZoomLevelState.value }"))
         assertTrue(camera.contains("view.setRawDisplayZoom(digitalZoom())"))
         assertTrue(view.contains("digitalZoom = rawDisplayZoom"))
         assertTrue(view.contains("if (useRaw) {\n                RawPreviewTextureTransform.coordinates"))
@@ -103,15 +92,13 @@ class RawPreviewArchitectureContractTest {
 
 
     @Test
-    fun selectedBufferKeepsCanonicalWarmRawUntilCustomInputIsProvenAndRetainsCalibrationAcrossDisplaySwitches() {
+    fun customPreviewRequiresFreshPresentedFramesBeforeSuppressingRing() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
-
-        assertTrue(manager.contains("customRawPreviewInputReadyGeneration"))
-        assertTrue(manager.contains("if (customInputProven) return"))
+        assertTrue(manager.contains("if (isCustomRawPreviewFresh(generation)) return"))
+        assertTrue(manager.contains("rawPreviewProducerAuthorityTracker.maySuppressCanonical(generation, inputFresh)"))
+        assertTrue(manager.contains("rawPreviewProducerAuthorityTracker.customFramePresented(generation)"))
         assertTrue(manager.contains("preserveResidentRawConfig = canPreserveResidentRawConfig"))
         assertTrue(manager.contains("val keepResidentRawConfig = preserveResidentRawConfig"))
-        assertTrue(manager.contains("targetViewfinderSource != source || targetViewfinderGeneration != generation"))
-        assertFalse(manager.contains("if (customRawPreviewBinding?.generation == generation && customRawPreviewReader != null) return"))
     }
 
     @Test
@@ -153,8 +140,8 @@ class RawPreviewArchitectureContractTest {
         assertFalse(camera.contains("key(cameraId)"))
         val transition = camera.substringAfter("// 1B. CAMERA TARGET TRANSITION").substringBefore("// 2. SOFT RESET")
         assertFalse(transition.contains("clearPreviewForCameraTransition()"))
-        assertTrue(manager.contains("FIRST_VALID_RAW_VULKAN_FRAME"))
-        assertTrue(manager.contains("FIRST_VALID_YUV_SURFACE_FRAME"))
+        assertTrue(manager.contains("FIRST_PRESENTED_RAW_FRAME"))
+        assertTrue(manager.contains("FIRST_PRESENTED_YUV_FRAME"))
         assertTrue(view.contains("surfaceTexture?.updateTexImage()"))
         assertTrue(view.contains("onYuvFrameAvailable?.invoke(surfaceTimestampNs)"))
     }
