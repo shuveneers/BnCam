@@ -43,3 +43,28 @@ DirectionResult lumaDirection(float left,float right,float r,float power,
     result.structure=structure;
     return result;
 }
+
+// Recover local contrast only where two scales corroborate real structure.
+// The 24 neighbours exclude the centre so an isolated spike cannot qualify.
+// A plane, a single hard step and alternating one-pixel lines lack the
+// combination of scatter, two-sided headroom and cross-scale evidence.
+#ifdef __cplusplus
+inline
+#endif
+float textureResidual(float sum,float squares,float sx,float sy,float v,
+        float center,float low,float high,float agreement,float structure) {
+    float mean=sum/24.f;
+    float plane=(sx*sx+sy*sy)/50.f;
+    float power=max(0.f,squares-sum*mean-plane)/21.f;
+    float floorY=max(v,1.e-8f);
+    float resolved=lumaRamp((power-1.6f*floorY)/(3.6f*floorY));
+    float repeatable=lumaRamp((agreement+.36f*structure-.055f)/.22f);
+    float span=high-low;
+    float light=max(center,.004f);
+    float edge=1.f-lumaRamp((span/light-.85f)/1.15f);
+    float trust=resolved*repeatable*edge*lumaRamp((center-.006f)/.025f);
+    // Keep detail inside the measured neighbourhood, even at the crest
+    // of a leaf against the sky. Limit the relative luma change as well.
+    float cap=min(.085f*light,.012f);
+    return trust*clamp(-.32f*mean,max(-cap,.45f*low),min(cap,.45f*high));
+}

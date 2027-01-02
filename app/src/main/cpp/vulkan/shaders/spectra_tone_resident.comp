@@ -136,7 +136,7 @@ vec3 applyProfileColor(vec3 rgb, ivec2 pixel,float sceneSat) {
     float saturation = profileColorRelativeSaturation(rgb);
 
     if (pc.isRawBayer != 0u) {
-        float gain=rawSceneColorGain(rgb.r,rgb.g,rgb.b,y,pc.reservedColor,sceneSat);
+        float gain=rawSceneColorGain(rgb.r,rgb.g,rgb.b,y,pc.reservedColor,sceneSat,pc.highlightReserve);
         if(((pixel.x|pixel.y)&31)==0)atomicAdd(telemetry[59],uint(round((gain-1.0)*4096.0)));
         rgb=vec3(y)+(rgb-vec3(y))*gain;
     } else if (pc.isRawBayer == 0u) {
@@ -331,10 +331,10 @@ float fllfJointDelta(
         weighted += w * fllfNodeDelta(offset, width, height, coord[i].x, coord[i].y);
         weightSum += w;
     }
-    // Hard boundaries are allowed to reject every coarse contributor. Falling back to
-    // ordinary bilinear interpolation here would re-introduce exactly the cross-edge
-    // correction the range weights rejected. Zero delta is the safe/local identity.
-    return weightSum > 1.0e-6 ? weighted / weightSum : 0.0;
+    // A very small weight sum means the guide crossed a boundary. Normalizing
+    // it back to full strength made an isolated node paint a whole patch.
+    // Fade to zero correction continuously, without borrowing across the edge.
+    return weighted / max(weightSum, 0.10);
 }
 
 float fllfGaussianGradientEv(uint offset, uint width, uint height, int x, int y) {
@@ -374,6 +374,9 @@ float fllfRemapBand(
     float scaleAuthority = smoothstep(1.65, 4.75, scaleStops);
     scaleAuthority = clamp(scaleAuthority + refinement * 0.28 * smoothstep(1.25, 3.25, scaleStops),
                            0.0, 1.0);
+
+    // A nearly collapsed octave cannot distinguish a local patch from DC.
+    scaleAuthority *= smoothstep(2.0, 7.0, float(min(levelWidth, levelHeight)));
 
     // Weak coefficients are detail/texture, not tone. Strong spatial edges are also preserved.
     // Edge protection is driven by the spatial Gaussian gradient rather than band magnitude, so a
@@ -484,8 +487,9 @@ void reconstructFllfCorrectionLevel(uvec2 gid) {
     uint dstH = fllfDestinationHeight();
     if (gid.x >= dstW || gid.y >= dstH) return;
 
-    vec2 coarseP = (vec2(gid) + vec2(0.5)) * vec2(srcW, srcH) /
-                   vec2(dstW, dstH) - vec2(0.5);
+    // Each Gaussian reduction is centred at 2*gid, including odd extents.
+    // Invert that sampling lattice exactly at every reconstruction level.
+    vec2 coarseP = vec2(gid) * 0.5;
     uint dstIndex = fllfDestinationOffset() + gid.y * dstW + gid.x;
     float fineLog = fllfGaussian[dstIndex];
     float coarseLog = fllfBilinearGaussian(fllfSourceOffset(), srcW, srcH, coarseP);
@@ -513,7 +517,7 @@ void reconstructFllfCorrectionLevel(uvec2 gid) {
 float sampleFllfFullResolutionCorrection(uvec2 gid) {
     uint w = (pc.frameWidth + 1u) / 2u;
     uint h = (pc.frameHeight + 1u) / 2u;
-    vec2 p = (vec2(gid) + vec2(0.5)) * 0.5 - vec2(0.5);
+    vec2 p = vec2(gid) * 0.5;
     float guideLog = fllfSceneLogLumaAt(int(gid.x), int(gid.y));
     float edgeStopEv = clamp(fllfParam(12u, 0.62), 0.40, 0.90);
     float correctionEv = fllfJointDelta(0u, w, h, p, guideLog, edgeStopEv);
@@ -705,7 +709,7 @@ void runTone(uvec2 gid) {
         rgb = applyProfileColor(rgb, ivec2(gid),rawSceneSaturation(preKhronos.r,preKhronos.g,preKhronos.b));
         rgb = compressToUnitGamutPreserveLuma(rgb,rendered);
         if (PHOTO_AT(12)>0.0 && pc.presenceReserved0!=0u) {
-            vec2 p=(vec2(gid)+0.5)*0.5-0.5;
+            vec2 p=vec2(gid)*0.5;
             float base=exp2(fllfBilinearGaussian(0u,(pc.frameWidth+1u)/2u,(pc.frameHeight+1u)/2u,p));
             rgb=photoLocalBalance(rgb,base*pc.exposureGain,max(0.0,fllfParam(19u,0.0)));
         }

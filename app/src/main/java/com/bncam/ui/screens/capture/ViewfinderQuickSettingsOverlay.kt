@@ -2,6 +2,8 @@ package com.bncam.ui.screens.capture
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -39,40 +41,8 @@ import androidx.compose.ui.unit.sp
 import com.bncam.core.capture.MeteringMode
 import com.bncam.core.capture.OutputPolicy
 import com.bncam.core.capture.ViewfinderMode
-
-internal object ViewfinderQuickSettingIds {
-    const val AE_CONTROL = "ae_control"
-    const val FLASH = "flash"
-    const val TIMER = "timer"
-    const val WATERMARK = "watermark"
-    const val OUTPUT = "output"
-    const val VIEWFINDER = "viewfinder"
-    const val GEOTAG = "geotag"
-    const val FOCUS_PEAKING = "focus_peaking"
-    const val METERING = "metering"
-    const val HISTOGRAM = "histogram"
-    const val FOCUS_TRACK = "focus_track"
-    const val HORIZON_LEVELER = "horizon_leveler"
-    const val FACE_DETECTION = "face_detection"
-
-    val all: List<String> = listOf(
-        FLASH,
-        TIMER,
-        WATERMARK,
-        OUTPUT,
-        VIEWFINDER,
-        GEOTAG,
-        FOCUS_PEAKING,
-        METERING,
-        HISTOGRAM,
-        FOCUS_TRACK,
-        HORIZON_LEVELER,
-        FACE_DETECTION,
-        AE_CONTROL
-    )
-
-    val defaults: List<String> = all.take(9)
-}
+import com.bncam.core.runtime.RawStreamPriority
+import com.bncam.data.settings.ViewfinderQuickSettingIds
 
 internal enum class QuickShotMode {
     PORTRAIT,
@@ -109,6 +79,22 @@ internal fun ViewfinderQuickSettingsOverlay(
     focusTrackingEnabled: Boolean,
     horizonLevelerEnabled: Boolean,
     faceDetectionEnabled: Boolean,
+    debugEnabled: Boolean,
+    onDebugEnabledChange: (Boolean) -> Unit,
+    centerCrosshair: Boolean,
+    onCenterCrosshairChange: (Boolean) -> Unit,
+    focusData: Boolean,
+    onFocusDataChange: (Boolean) -> Unit,
+    forceMaxBrightness: Boolean,
+    onForceMaxBrightnessChange: (Boolean) -> Unit,
+    cameraSounds: Boolean,
+    onCameraSoundsChange: (Boolean) -> Unit,
+    useHaptics: Boolean,
+    onUseHapticsChange: (Boolean) -> Unit,
+    rawPriority: RawStreamPriority,
+    onRawPriorityChange: (RawStreamPriority) -> Unit,
+    gridLines: String,
+    onGridLinesChange: (String) -> Unit,
     quickSettingAssignments: List<String>,
     viewfinderMode: ViewfinderMode,
     ultraHdrEnabled: Boolean,
@@ -125,6 +111,7 @@ internal fun ViewfinderQuickSettingsOverlay(
     onHorizonLevelerEnabledChange: (Boolean) -> Unit,
     onFaceDetectionEnabledChange: (Boolean) -> Unit,
     onQuickSettingAssigned: (slotIndex: Int, settingId: String) -> Unit,
+    onResetLayout: () -> Unit,
     onShotModeSelected: (QuickShotMode) -> Unit,
     onDismiss: () -> Unit,
     uiRotationDegrees: Float = 0f,
@@ -142,15 +129,7 @@ internal fun ViewfinderQuickSettingsOverlay(
     }
 
     val normalizedAssignments = remember(quickSettingAssignments) {
-        val result = quickSettingAssignments
-            .filter { it in ViewfinderQuickSettingIds.all }
-            .distinct()
-            .take(9)
-            .toMutableList()
-        ViewfinderQuickSettingIds.all.forEach { id ->
-            if (result.size < 9 && id !in result) result += id
-        }
-        result
+        ViewfinderQuickSettingIds.resolve(quickSettingAssignments)
     }
 
     val meteringValues = listOf(
@@ -174,10 +153,37 @@ internal fun ViewfinderQuickSettingsOverlay(
         ViewfinderQuickSettingIds.FOCUS_TRACK -> "Focus track"
         ViewfinderQuickSettingIds.HORIZON_LEVELER -> "Horizon leveler"
         ViewfinderQuickSettingIds.FACE_DETECTION -> "Face detection"
+        ViewfinderQuickSettingIds.DEBUG -> "Debug"
+        ViewfinderQuickSettingIds.CROSSHAIR -> "Center crosshair"
+        ViewfinderQuickSettingIds.FOCUS_DATA -> "Focus data"
+        ViewfinderQuickSettingIds.MAX_BRIGHTNESS -> "Max brightness"
+        ViewfinderQuickSettingIds.SOUNDS -> "Camera sounds"
+        ViewfinderQuickSettingIds.HAPTICS -> "Haptics"
+        ViewfinderQuickSettingIds.RAW_PRIORITY -> "Preview priority"
+        ViewfinderQuickSettingIds.GRID -> "Grid lines"
         else -> "Setting"
     }
 
+    fun toggleTile(id: String, active: Boolean, change: (Boolean) -> Unit) =
+        QuickTileSpec(labelForId(id), if (active) "On" else "Off", active) { change(!active) }
+
     fun tileForId(id: String): QuickTileSpec = when (id) {
+        ViewfinderQuickSettingIds.DEBUG -> toggleTile(id, debugEnabled, onDebugEnabledChange)
+        ViewfinderQuickSettingIds.CROSSHAIR -> toggleTile(id, centerCrosshair, onCenterCrosshairChange)
+        ViewfinderQuickSettingIds.FOCUS_DATA -> toggleTile(id, focusData, onFocusDataChange)
+        ViewfinderQuickSettingIds.MAX_BRIGHTNESS -> toggleTile(id, forceMaxBrightness, onForceMaxBrightnessChange)
+        ViewfinderQuickSettingIds.SOUNDS -> toggleTile(id, cameraSounds, onCameraSoundsChange)
+        ViewfinderQuickSettingIds.HAPTICS -> toggleTile(id, useHaptics, onUseHapticsChange)
+        ViewfinderQuickSettingIds.RAW_PRIORITY -> QuickTileSpec(
+            labelForId(id), rawPriority.label, rawPriority == RawStreamPriority.FPS
+        ) {
+            onRawPriorityChange(if (rawPriority == RawStreamPriority.FPS)
+                RawStreamPriority.RESOLUTION else RawStreamPriority.FPS)
+        }
+        ViewfinderQuickSettingIds.GRID -> QuickTileSpec(labelForId(id), gridLines, gridLines != "Off") {
+            val options = listOf("Off", "3x3", "4x4", "Golden Ratio")
+            onGridLinesChange(options[(options.indexOf(gridLines) + 1) % options.size])
+        }
         ViewfinderQuickSettingIds.AE_CONTROL -> QuickTileSpec(
             "AE Control", exposureControlLabel, exposureControlLabel != "Standard Auto", onClick = onExposureControlToggle
         )
@@ -294,15 +300,17 @@ internal fun ViewfinderQuickSettingsOverlay(
         else -> null
     }
 
+    val panelScroll = rememberScrollState()
     Surface(
-        modifier = modifier.pointerInput(onDismiss) {
+        modifier = modifier.pointerInput(onDismiss, editingSlot, panelScroll) {
+            if (editingSlot != null) return@pointerInput
             var accumulatedVerticalDragPx = 0f
             val dismissThresholdPx = 48.dp.toPx()
             detectVerticalDragGestures(
                 onDragStart = { accumulatedVerticalDragPx = 0f },
                 onDragCancel = { accumulatedVerticalDragPx = 0f },
                 onDragEnd = {
-                    if (accumulatedVerticalDragPx <= -dismissThresholdPx) onDismiss()
+                    if (panelScroll.maxValue == 0 && accumulatedVerticalDragPx <= -dismissThresholdPx) onDismiss()
                     accumulatedVerticalDragPx = 0f
                 }
             ) { change, dragAmount ->
@@ -316,7 +324,9 @@ internal fun ViewfinderQuickSettingsOverlay(
         shadowElevation = 12.dp
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(12.dp).then(
+                if (editingSlot == null) Modifier.verticalScroll(panelScroll) else Modifier
+            ),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             Row(
@@ -336,6 +346,15 @@ internal fun ViewfinderQuickSettingsOverlay(
                     modifier = Modifier.rotate(uiRotationDegrees)
                 )
 
+                if (editMode && editingSlot == null && normalizedAssignments != ViewfinderQuickSettingIds.defaults) {
+                    Text(
+                        text = "Reset layout",
+                        color = AccentPistachio,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable(onClick = onResetLayout)
+                            .padding(vertical = 10.dp).rotate(uiRotationDegrees)
+                    )
+                }
                 val editorActive = editMode || editingSlot != null
                 Surface(
                     shape = CircleShape,
@@ -377,29 +396,34 @@ internal fun ViewfinderQuickSettingsOverlay(
             when {
                 editingSlot != null -> {
                     val slot = editingSlot!!
-                    ViewfinderQuickSettingIds.all.chunked(3).forEach { rowIds ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            rowIds.forEach { id ->
-                                val selected = normalizedAssignments.getOrNull(slot) == id
-                                QuickTile(
-                                    tile = QuickTileSpec(
-                                        label = labelForId(id),
-                                        value = if (selected) "Assigned" else "",
-                                        active = selected,
-                                        onClick = {
-                                            onQuickSettingAssigned(slot, id)
-                                            editingSlot = null
-                                        }
-                                    ),
-                                    uiRotationDegrees = uiRotationDegrees,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            repeat(3 - rowIds.size) {
-                                Box(modifier = Modifier.weight(1f).height(70.dp))
+                    Column(
+                        modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        ViewfinderQuickSettingIds.all.chunked(3).forEach { rowIds ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowIds.forEach { id ->
+                                    val selected = normalizedAssignments.getOrNull(slot) == id
+                                    QuickTile(
+                                        tile = QuickTileSpec(
+                                            label = labelForId(id),
+                                            value = if (selected) "Assigned" else "",
+                                            active = selected,
+                                            onClick = {
+                                                onQuickSettingAssigned(slot, id)
+                                                editingSlot = null
+                                            }
+                                        ),
+                                        uiRotationDegrees = uiRotationDegrees,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                repeat(3 - rowIds.size) {
+                                    Box(modifier = Modifier.weight(1f).height(70.dp))
+                                }
                             }
                         }
                     }

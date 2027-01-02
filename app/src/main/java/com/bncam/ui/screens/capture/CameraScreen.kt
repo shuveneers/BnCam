@@ -63,6 +63,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.platform.LocalConfiguration
+import com.bncam.data.settings.ViewfinderQuickSettingIds
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
@@ -1895,6 +1898,13 @@ fun CameraScreen(
 
         if (quickSettingsExpanded) {
             val quickSettingsGapPx = with(LocalDensity.current) { 8.dp.roundToPx() }
+            val maxPanelHeight = LocalConfiguration.current.screenHeightDp.dp -
+                with(LocalDensity.current) { (quickSettingsAnchorBottomPx + quickSettingsGapPx).toDp() } - 16.dp
+            val debugEnabled by repository.enableShotLoggerFlow.collectAsState(initial = false)
+            val cameraSounds by repository.cameraSoundsFlow.collectAsState(initial = true)
+            val forceMaxBrightness by repository.forceMaxBrightnessFlow.collectAsState(initial = false)
+            val quickRawPriority by repository.rawStreamPriorityFlow.collectAsState(
+                initial = com.bncam.core.runtime.RawStreamPriority.DEFAULT)
             Popup(
                 alignment = Alignment.TopCenter,
                 offset = IntOffset(
@@ -1928,6 +1938,22 @@ fun CameraScreen(
                     focusTrackingEnabled = focusTracking,
                     horizonLevelerEnabled = horizonLeveler,
                     faceDetectionEnabled = faceDetection,
+                    debugEnabled = debugEnabled,
+                    onDebugEnabledChange = { enabled -> coroutineScope.launch { repository.setEnableShotLogger(enabled) } },
+                    centerCrosshair = centerCrosshair,
+                    onCenterCrosshairChange = { enabled -> coroutineScope.launch { repository.setCenterCrosshair(enabled) } },
+                    focusData = focusData,
+                    onFocusDataChange = { enabled -> coroutineScope.launch { repository.setFocusData(enabled) } },
+                    forceMaxBrightness = forceMaxBrightness,
+                    onForceMaxBrightnessChange = { enabled -> coroutineScope.launch { repository.setForceMaxBrightness(enabled) } },
+                    cameraSounds = cameraSounds,
+                    onCameraSoundsChange = { enabled -> coroutineScope.launch { repository.setCameraSounds(enabled) } },
+                    useHaptics = useHaptics,
+                    onUseHapticsChange = { enabled -> coroutineScope.launch { repository.setHapticFeedback(enabled) } },
+                    rawPriority = quickRawPriority,
+                    onRawPriorityChange = { value -> coroutineScope.launch { repository.setRawStreamPriority(value) } },
+                    gridLines = gridLines,
+                    onGridLinesChange = { value -> coroutineScope.launch { repository.setGridLines(value) } },
                     quickSettingAssignments = quickSettingAssignments,
                     viewfinderMode = viewfinderMode,
                     ultraHdrEnabled = ultraHdrGainmapEnabled,
@@ -1959,25 +1985,12 @@ fun CameraScreen(
                     onFocusTrackingEnabledChange = { enabled -> coroutineScope.launch { repository.setFocusTracking(enabled) } },
                     onHorizonLevelerEnabledChange = { enabled -> coroutineScope.launch { repository.setHorizonLeveler(enabled) } },
                     onFaceDetectionEnabledChange = { enabled -> coroutineScope.launch { repository.setFaceDetection(enabled) } },
+                    onResetLayout = {
+                        coroutineScope.launch { repository.setQuickSettingsAssignments(ViewfinderQuickSettingIds.defaults) }
+                    },
                     onQuickSettingAssigned = { slotIndex, settingId ->
-                        val normalized = quickSettingAssignments
-                            .filter { it in ViewfinderQuickSettingIds.all }
-                            .distinct()
-                            .toMutableList()
-                        ViewfinderQuickSettingIds.all.forEach { id ->
-                            if (normalized.size < 9 && id !in normalized) normalized += id
-                        }
-                        if (slotIndex in 0 until minOf(9, normalized.size)) {
-                            val previousId = normalized[slotIndex]
-                            val existingIndex = normalized.indexOf(settingId)
-                            if (existingIndex >= 0 && existingIndex != slotIndex) {
-                                normalized[existingIndex] = previousId
-                            }
-                            normalized[slotIndex] = settingId
-                            coroutineScope.launch {
-                                repository.setQuickSettingsAssignments(normalized.take(9))
-                            }
-                        }
+                        val normalized = ViewfinderQuickSettingIds.assign(quickSettingAssignments, slotIndex, settingId)
+                        coroutineScope.launch { repository.setQuickSettingsAssignments(normalized) }
                     },
                     onShotModeSelected = { mode ->
                         // The three Quick-settings shot modes behave as explicit On/Off buttons.
@@ -2011,6 +2024,7 @@ fun CameraScreen(
                     modifier = Modifier
                         .padding(horizontal = 8.dp)
                         .fillMaxWidth()
+                        .heightIn(max = maxPanelHeight.coerceAtLeast(160.dp))
                         .zIndex(20f)
                 )
             }
@@ -3139,17 +3153,14 @@ fun CameraPreview(
         }
     }
 
-    val rawPriority by repository.rawStreamPriorityFlow.collectAsState(
-        initial = com.bncam.core.runtime.RawStreamPriority.RESOLUTION)
-    // A priority change can require a different RAW ImageReader. Settings/profile
-    // edits that leave YUV/RAW10/RAW_SENSOR unchanged keep the warm ImageReader/ring buffer.
-    // Viewfinder-stream mode is tracked separately because YUV <-> Selected buffer is itself an
-    // explicit soft-reset boundary.
+    // Resolve the display size once per priority change. The capture size
+    // remains a property of the lens and file source, never of this setting.
+    val rawPriority by repository.rawStreamPriorityFlow.collectAsState(initial = null)
     fun pipelineUiKey(frameSource: String): String {
         val normalized = frameSource.uppercase()
         return when {
-            normalized.contains("RAW_SENSOR") -> "RAW_SENSOR/${rawPriority.name}"
-            normalized.contains("RAW10") -> "RAW10/${rawPriority.name}"
+            normalized.contains("RAW_SENSOR") -> "RAW_SENSOR"
+            normalized.contains("RAW10") -> "RAW10"
             else -> "YUV"
         }
     }
@@ -3410,7 +3421,8 @@ fun CameraPreview(
         // Physical lens changes retarget the serialized Camera2 pipeline without owning the
         // Surface. Same-logical physical switches are attempted first; a hard CameraDevice start
         // is reserved for routes that cannot retain the currently open logical device.
-        LaunchedEffect(cameraId, surfaceTexture, cameraOutputSurface) {
+        LaunchedEffect(cameraId, surfaceTexture, cameraOutputSurface, rawPriority) {
+            val displayPriority = rawPriority ?: return@LaunchedEffect
             val st = surfaceTexture ?: return@LaunchedEffect
             val outputSurface = cameraOutputSurface ?: return@LaunchedEffect
 
@@ -3455,13 +3467,13 @@ fun CameraPreview(
 
                 val metrics = context.resources.displayMetrics
                 val requiredShortSide = min(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1)
-                val displayAdequate = previewCandidateSizes.filter { size ->
-                    min(size.width, size.height) >= requiredShortSide
-                }
-                val adaptivePreviewSize = if (displayAdequate.isNotEmpty()) {
-                    displayAdequate.minByOrNull { it.width.toLong() * it.height.toLong() }
-                } else {
-                    previewCandidateSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                val adaptivePreviewSize = CameraStreamGeometryPolicy.selectDisplay(
+                    previewCandidateSizes.map { CameraStreamGeometryPolicy.Extent(it.width, it.height) },
+                    requiredShortSide,
+                    preferFps = displayPriority == com.bncam.core.runtime.RawStreamPriority.FPS
+                ) { size ->
+                    runCatching { map?.getOutputMinFrameDuration(SurfaceTexture::class.java,
+                        android.util.Size(size.width, size.height)) }.getOrNull() ?: 0L
                 }
 
                 if (adaptivePreviewSize != null) {
@@ -3470,7 +3482,8 @@ fun CameraPreview(
                     // being advertised by the new lens is insufficient: a retained 16:9 main-lens
                     // preview can otherwise force a 4:3 ultra-wide sensor into a cropped readout.
                     val retainedSize = configuredPreviewSurfaceSize?.takeIf { (width, height) ->
-                        previewCandidateSizes.any { it.width == width && it.height == height }
+                        width == adaptivePreviewSize.width && height == adaptivePreviewSize.height &&
+                            previewCandidateSizes.any { it.width == width && it.height == height }
                     }
                     val selectedWidth = retainedSize?.first ?: adaptivePreviewSize.width
                     val selectedHeight = retainedSize?.second ?: adaptivePreviewSize.height
@@ -3583,7 +3596,6 @@ fun CameraPreview(
         // ==========================================
         LaunchedEffect(
             preferredFormat,
-            rawPriority,
             viewfinderStream,
             activePipelineKey,
             isFirstLaunch,

@@ -102,7 +102,7 @@ def tone_checks(cpu,gpu):
     response=[]
     raw=np.tile(np.round(np.linspace(0,1023,256)),(128,1))
     inputs=np.broadcast_to(scene,(16,len(scene),3)).copy()
-    for setting in (0,.25,.5,.75,1):
+    for setting in (0,.25,.5,.75,1,1.075,1.15):
         output=cpu.render(scene,tone=setting)[:,18]
         curve=cpu.render(ramp,tone=setting)[:,18]
         gpuValues=gpu.tone(inputs,tone=setting)[0,:,0]
@@ -117,6 +117,9 @@ def tone_checks(cpu,gpu):
             assert output[5]>base[5] and output[10]<base[10]
         response.append(dict(tone=setting,input=grey,linear=output.tolist(),maxShaderDelta=float(max(abs(gpuValues-output))),
             previewCodes=np.round(preview[64,::16,1]*255).tolist()))
+    assert response[-1]['linear'][5]>response[4]['linear'][5]
+    assert response[-1]['linear'][10]<response[4]['linear'][10]
+    assert np.array_equal(cpu.render(scene,tone=2),cpu.render(scene,tone=1.15))
     controls=[]
     for bp in (0,.30,.60):
         for wp in (0,.39,.60):
@@ -181,7 +184,17 @@ def tone_checks(cpu,gpu):
     assert abs(local[-1]['full']-local[-1]['legacy'])<.001
     assert local[2]['full']>local[2]['legacy']
     assert all(r['fullSky']<r['legacySky'] for r in local)
-    return dict(tone=response,controls=controls,balance=balance,guided=guided,local=local)
+    # Centre at a multiple of 64 so every octave has mirror symmetry.
+    y,x=np.indices((385,385))
+    symmetry={}
+    for label,field in (("band",np.where(abs(x-192)<85,.068,.018)),
+                        ("ramp",.013+abs(x-192)*.0004),
+                        ("disk",np.where((x-192)**2+(y-192)**2<109**2,.033,.24))):
+        rgb=np.repeat(field[...,None],3,axis=2)
+        out=gpu.tone(rgb,fllf=params,tone=1)
+        symmetry[label]=float(np.max(np.abs(out-out[:,::-1])))
+        assert symmetry[label]<1.e-5
+    return dict(tone=response,controls=controls,balance=balance,guided=guided,local=local,symmetry=symmetry)
 
 def run(cpu,out):
     from gpu import Vulkan

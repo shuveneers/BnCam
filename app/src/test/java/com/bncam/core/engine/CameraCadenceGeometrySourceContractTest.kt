@@ -50,9 +50,9 @@ class CameraCadenceGeometrySourceContractTest {
         val exact = CameraStreamGeometryPolicy.RawMode(active, 33_333_333)
         val large = CameraStreamGeometryPolicy.RawMode(pixel, 66_666_666)
         val modes = listOf(fastScaled, exact, large)
-        assertEquals(exact, CameraStreamGeometryPolicy.selectRaw(modes, active, pixel, preferFps = true))
-        assertEquals(large, CameraStreamGeometryPolicy.selectRaw(modes, active, pixel, preferFps = false))
-        assertEquals(fastScaled, CameraStreamGeometryPolicy.selectRaw(listOf(fastScaled), active, pixel, true))
+        assertEquals(large, CameraStreamGeometryPolicy.selectRaw(modes, active, pixel))
+        assertEquals(exact, CameraStreamGeometryPolicy.selectRaw(listOf(exact,fastScaled), active, pixel))
+        assertEquals(fastScaled, CameraStreamGeometryPolicy.selectRaw(listOf(fastScaled), active, pixel))
     }
 
     @Test

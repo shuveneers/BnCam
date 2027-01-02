@@ -103,6 +103,9 @@ def run():
     if want('rendering','warm-recovery','hue-continuity','gamut-occupancy','highlight-colour','shadow-reliability','jpeg-transfer'):
         import phase5f
         result['phase5f']=phase5f.extra(cpu,gpu,data,out)
+    if suite=='regression' and gpu is not None:
+        import palette_check
+        result['palette']=palette_check.check(cpu,gpu)
     if want('dng-replay') and suite!='regression':
         for p in opt.input:
             if not p.exists():raise FileNotFoundError(p)

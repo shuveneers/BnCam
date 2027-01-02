@@ -42,7 +42,7 @@ PINLINE float photoDecodeTone(float x) {
 PINLINE float photoEncodeTone(float x) {
     return x<=0.0031308f ? 12.92f*x : 1.055f*pow(x,1.0f/2.4f)-0.055f;
 }
-PINLINE void photoRawTone(PARGS PF r,PF g,PF b) {
+PINLINE void photoBalance(PARGS PF r,PF g,PF b,bool raw) {
     if (PHOTO_AT(12)==0.0f) return;
     // Map the two endpoints through the monotone profile. Transport the
     // middle component by the same affine map, preserving opponent hue
@@ -50,7 +50,32 @@ PINLINE void photoRawTone(PARGS PF r,PF g,PF b) {
     float lo=min(r,min(g,b)), hi=max(r,max(g,b));
     float low=photoToneLinear(PVAL lo), high=photoToneLinear(PVAL hi);
     float gain=(high-low)/max(hi-lo,1.e-8f);
-    r=low+(r-lo)*gain; g=low+(g-lo)*gain; b=low+(b-lo)*gain;
+    if (!raw) {
+        r=low+(r-lo)*gain; g=low+(g-lo)*gain; b=low+(b-lo)*gain;
+        return;
+    }
+    float y=photoY(r,g,b);
+    float target=low+(y-lo)*gain;
+    // Keep the existing Tone luminance. Lifting a coloured shadow's
+    // smallest channel independently can turn a rich colour pastel.
+    // Recover the missing C/Y only where there is signal and room.
+    if (y>0.0f && hi>lo) {
+        float trust=photoGate((y-0.012f)/0.058f)*photoGate(((hi-lo)/hi-0.16f)/0.46f);
+        // A highly dominant channel carries little luminance. Limit
+        // recovery there so a gradual change of hue cannot fold a ramp.
+        trust*=1.0f-0.64f*photoGate((hi/y-2.5f)/1.3f);
+        float desired=target/max(y,1.e-8f);
+        // A broad taper keeps the crest of a saturated ramp smooth,
+        // even as the darkest channel passes out of the lifted toe.
+        float bright=photoGate((y-0.14f)/0.26f);
+        float margin=1.0f-photoGate((hi-0.42f)/(0.38f+0.20f*bright));
+        float room=(1.0f-target)/max(hi-y,1.e-8f);
+        gain+=0.88f*trust*margin*max(0.0f,min(desired,room)-gain);
+    }
+    r=target+(r-y)*gain; g=target+(g-y)*gain; b=target+(b-y)*gain;
+}
+PINLINE void photoRawTone(PARGS PF r,PF g,PF b) {
+    photoBalance(PVAL r,g,b,true);
 }
 PINLINE float photoOccupancy(float r,float g,float b,float y) {
     return max((max(r,max(g,b))-y)/max(1.0f-y,1.e-8f),
@@ -60,7 +85,7 @@ PINLINE void photoControls(PARGS PF r,PF g,PF b,float u,float v,bool raw) {
     if(PHOTO_AT((raw?14:13))==0.0f)return;
     if (!raw && PHOTO_AT(12)>0.0f) {
         r=photoDecodeTone(r); g=photoDecodeTone(g); b=photoDecodeTone(b);
-        photoRawTone(PVAL r,g,b);
+        photoBalance(PVAL r,g,b,false);
         r=photoEncodeTone(r); g=photoEncodeTone(g); b=photoEncodeTone(b);
     }
     float y=photoY(r,g,b);

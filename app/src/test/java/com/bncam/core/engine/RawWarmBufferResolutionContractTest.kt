@@ -38,12 +38,14 @@ class RawWarmBufferResolutionContractTest {
 
 
     @Test
-    fun rawPipelineUsesTheSelectedResolutionOrFpsPolicy() {
+    fun rawCaptureSizeIsIndependentOfPreviewPriority() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val identity = manager.substringAfter("private suspend fun buildPipelineIdentity")
             .substringBefore("private fun decidePipelineReset")
         assertTrue(identity.contains("CameraStreamGeometryPolicy.selectRaw("))
-        assertTrue(identity.contains("preferFps = rawPriority == RawStreamPriority.FPS"))
+        val master = identity.substringAfter("val availableSizes:").substringBefore("val bestSize =")
+        assertTrue("rawPriority" !in master && "preferFps" !in master)
+        assertTrue("standardMap.captureSizes(effectiveFormat)" in identity)
         assertTrue(identity.contains("standardSizes.filter { it.extent() == chosen.size }"))
     }
 

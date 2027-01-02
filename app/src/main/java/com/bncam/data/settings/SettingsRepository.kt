@@ -321,13 +321,6 @@ class SettingsRepository(private val context: Context) {
     private val activeProfileIdKey = stringPreferencesKey("active_profile_id")
     private val exposureControlKey = stringPreferencesKey("global_exposure_control")
     private val quickSettingsAssignmentsKey = stringPreferencesKey("vf_quick_settings_assignments")
-    private val supportedQuickSettingIds = listOf(
-        "flash", "timer", "watermark", "output", "viewfinder", "geotag",
-        "focus_peaking", "metering", "histogram", "focus_track",
-        "horizon_leveler", "face_detection", "ae_control"
-    )
-    private val defaultQuickSettingAssignments = supportedQuickSettingIds.take(9)
-
     // ShotLogger Toggles
     private val logSummaryKey = booleanPreferencesKey("log_summary")
     private val logActiveModeKey = booleanPreferencesKey("log_active_mode")
@@ -403,20 +396,7 @@ class SettingsRepository(private val context: Context) {
     val activeLensIdFlow: Flow<String?> = context.dataStore.data.map { it[activeLensIdKey] }
     val activeProfileIdFlow: Flow<String?> = context.dataStore.data.map { it[activeProfileIdKey] }
     val quickSettingsAssignmentsFlow: Flow<List<String>> = context.dataStore.data.map { preferences ->
-        val stored = preferences[quickSettingsAssignmentsKey]
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.filter { it in supportedQuickSettingIds }
-            ?.distinct()
-            .orEmpty()
-        val resolved = stored.take(9).toMutableList()
-        defaultQuickSettingAssignments.forEach { id ->
-            if (resolved.size < 9 && id !in resolved) resolved += id
-        }
-        supportedQuickSettingIds.forEach { id ->
-            if (resolved.size < 9 && id !in resolved) resolved += id
-        }
-        resolved.take(9)
+        ViewfinderQuickSettingIds.resolve(preferences[quickSettingsAssignmentsKey]?.split(',').orEmpty())
     }
 
     // --- SETTERS (Suspend functions) ---
@@ -450,14 +430,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setActiveLensId(lensId: String) = context.dataStore.edit { it[activeLensIdKey] = lensId }
     suspend fun setActiveProfileId(profileId: String) = context.dataStore.edit { it[activeProfileIdKey] = profileId }
     suspend fun setQuickSettingsAssignments(assignments: List<String>) = context.dataStore.edit { preferences ->
-        val resolved = assignments
-            .filter { it in supportedQuickSettingIds }
-            .distinct()
-            .take(9)
-            .toMutableList()
-        defaultQuickSettingAssignments.forEach { id ->
-            if (resolved.size < 9 && id !in resolved) resolved += id
-        }
+        val resolved = ViewfinderQuickSettingIds.resolve(assignments)
         preferences[quickSettingsAssignmentsKey] = resolved.joinToString(",")
     }
 

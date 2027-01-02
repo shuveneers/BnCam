@@ -23,7 +23,7 @@ object RawPipelineRuntimeProfileFactory {
         bufferHeight: Int,
         rowStride: Int,
         userSelectedRawStream: String = "AUTO",
-        rawPriority: RawStreamPriority = RawStreamPriority.RESOLUTION
+        rawPriority: RawStreamPriority = RawStreamPriority.DEFAULT
     ): RawPipelineRuntimeProfile? {
         return runCatching {
             val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager

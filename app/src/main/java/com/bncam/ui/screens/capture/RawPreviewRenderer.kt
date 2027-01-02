@@ -64,7 +64,7 @@ data class RawPreviewRenderConfig(
     val staticBlackLevels: FloatArray? = null,
     val staticWhiteLevel: Int = 0,
     val lensShadingAlreadyApplied: Boolean? = null,
-    val rawPriority: com.bncam.core.runtime.RawStreamPriority = com.bncam.core.runtime.RawStreamPriority.RESOLUTION,
+    val rawPriority: com.bncam.core.runtime.RawStreamPriority = com.bncam.core.runtime.RawStreamPriority.DEFAULT,
     val lensMapActiveRect: IntArray? = null
 )
 
@@ -1048,9 +1048,8 @@ class RawPreviewRenderer(
                 recordDrop(RawPreviewDropReason.STALE_GENERATION, request)
                 return
             }
-            // RAW viewfinder resolution is a product quality contract, not a load-shedding knob.
-            // Keep the established highest quality tier fixed. If rendering cannot keep cadence,
-            // the existing newest-frame-wins queue drops stale work instead of changing geometry.
+            // Decimate only the Vulkan preview target. The input plane and
+            // the visible crop used by the still pipeline remain full size.
             val tier = RawPreviewResolutionPolicy.tier(request.config.rawPriority)
             val targetMaxWidth = minOf(request.sourceWidth, tier.maxWidth)
             val targetMaxHeight = minOf(request.sourceHeight, tier.maxHeight)

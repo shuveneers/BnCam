@@ -51,6 +51,7 @@ static void colourAndDetail() {
     int dark=400*w+128;
     printf("R/G in shadows %.3f -> %.3f (target %.3f)\n",ratio(a,dark),ratio(both,dark),.016/.009);
     assert(std::abs(ratio(both,dark)-.016/.009)<.15);
+    printf("static shadow contrast %d -> %d codes\n",a[dark+4]-a[dark],both[dark+4]-both[dark]);
     assert(both[dark+4]-both[dark] > a[dark+4]-a[dark]);
     int blur=400*w+420;
     printf("sharp shadow edge %d -> %d codes with blurred support\n",a[blur]-a[blur-2],both[blur]-both[blur-2]);
@@ -71,7 +72,8 @@ static void colourAndDetail() {
         a[y*w+x]=q(.035f);
         l[y*w+x]=q(3.f*(.035f+.012f*x/w));
     }
-    assert(recover(f,both.data(),stats));
+    recover(f,both.data(),stats);
+    assert(std::equal(a.begin()+320*w,a.end(),both.begin()+320*w));
     int jump=0;
     for(int x=32;x<w-32;x+=2) {
         int i=400*w+x;
@@ -95,6 +97,11 @@ static void teleDrift() {
     }
     Field input{a.data(),(uint8_t*)s.data(),w,h,0,0,w*2,2,p};
     int stats[4]={};
+    // Quantization alone is too small to justify a transfer. Registration
+    // must still succeed, then recover a real one-code signal at that shift.
+    assert(!recover(input,out.data(),stats));
+    assert(stats[0]==62 && stats[1]==-24 && stats[3]==0 && out==a);
+    for(auto& v:s) if(v!=64) v+=3;
     assert(recover(input,out.data(),stats));
     fprintf(stderr,"tele drift %d %d, changed %d cells\n",stats[0],stats[1],stats[2]);
     assert(stats[0]==62 && stats[1]==-24);

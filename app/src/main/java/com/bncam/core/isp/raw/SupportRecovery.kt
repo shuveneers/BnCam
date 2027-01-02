@@ -12,6 +12,7 @@ import java.nio.ByteBuffer
 /** Optional extra captures are never eligible for anchor selection or temporal fusion. */
 @androidx.annotation.Keep
 internal object SupportRecovery {
+    external fun prepare()
     private external fun recover(anchor: ByteBuffer, first: ByteBuffer, second: ByteBuffer?,
         layout: IntArray, levels: FloatArray, stats: IntArray): ByteBuffer?
 
@@ -47,7 +48,7 @@ internal object SupportRecovery {
         val stats = IntArray(12)
         var count = 0
         var derived: NativeRaw16Buffer? = null
-        val trace = StringBuilder()
+        val trace = StringBuilder("policy=regional_v2 ")
         try {
             for (extra in extras) {
                 if (count == 2) break
@@ -111,7 +112,10 @@ internal object SupportRecovery {
             }
             for (j in 0 until count) {
                 val k = 4*j
+                val coverage = stats[k+2]*40000L/(original.width.toLong()*original.height)
+                val tile = if (levels[11*j+10]>1f) 16 else 32
                 trace.append("frame=$j shift=${stats[k]},${stats[k+1]} cells=${stats[k+2]} status=${stats[k+3]} ")
+                trace.append("windowPx=$tile changedBasisPoints=$coverage ")
             }
             val backend = if (stats[8] == 0) "VULKAN" else "CPU_FALLBACK"
             trace.append("supportBackend=$backend backendError=${stats[8]} uploadUs=${stats[9]} ")

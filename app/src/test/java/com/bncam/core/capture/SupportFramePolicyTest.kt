@@ -37,6 +37,15 @@ class SupportFramePolicyTest {
         assertEquals(listOf(10L,-10L,80L,-80L),events)
     }
 
+    @Test fun longerHandheldBracketLimitsMotionAndRespectsFlicker() {
+        fun plan(ns:Long, mains:RawFlickerFrequency) =
+            SupportFramePolicy.durations("+1",ns,10000,100_000_000,.5,.0,RawFlickerConstraint(mains))
+        assertEquals(listOf(4_999_996L,40_000_000L),plan(19_999_985,RawFlickerFrequency.HZ_50))
+        assertEquals(listOf(9_999_993L,60_000_000L),plan(39_999_974,RawFlickerFrequency.HZ_50))
+        assertEquals(listOf(12_499_996L,70_000_000L),plan(49_999_986,RawFlickerFrequency.HZ_50))
+        assertEquals(58_333_333L,plan(40_000_000,RawFlickerFrequency.HZ_60).last())
+    }
+
     @Test fun durationAndBias() {
         fun plan(bias:String, clip:Double=0.0,ns:Long=10_000_000L) =
             SupportFramePolicy.durations(bias,ns,10000,100_000_000,.5,clip,RawFlickerConstraint())

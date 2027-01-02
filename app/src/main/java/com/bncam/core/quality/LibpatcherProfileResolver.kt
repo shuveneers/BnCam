@@ -31,7 +31,7 @@ object LibpatcherProfileResolver {
         f(ProfileIspKeys.DETAIL_SHARPENING_ANTI_ZIPPER),
         f(ProfileIspKeys.DETAIL_SHARPENING_DETAIL),
         f(ProfileIspKeys.DETAIL_SHARPENING_LEGIBILITY)
-    ) + PhotoControl.nativeControls.map { f(it.key) }
+    ) + PhotoControl.nativeControls.map { f(it.key, it.defaultStrength) }
     val captureSpecs = listOf(
         i(CaptureSettingKeys.FUSION_FRAMES_YUV, 8),
         i(CaptureSettingKeys.FUSION_FRAMES_RAW10, 8),

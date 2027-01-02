@@ -36,7 +36,9 @@ object SupportFramePolicy {
         if (min <= 0 || ns !in min..max || ns > 250_000_000L) return emptyList()
         val short = (ns / 4).coerceAtLeast(min).takeIf { it <= ns*.71 }
         // Extra integration buys photons. Raising ISO alone does not.
-        val ceiling = minOf(max, 80_000_000L)
+        // Limit extra motion blur to about 20 ms on handheld captures.
+        // Leave room for complete flicker periods after sensor rounding.
+        val ceiling = minOf(max, 80_000_000L, ns + 20_001_000L)
         val long = if (ceiling > ns) flicker.constrainExposureNs(minOf(3*ns,ceiling),min,ceiling)
             .takeIf { it >= ns*1.35 } else null
         return when (bias) {

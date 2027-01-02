@@ -185,6 +185,7 @@ public:
     ) noexcept;
 
     /** Capture RAW10/RAW_SENSOR canonicalization. Full-frame pixel unpack/crop/domain mapping runs on Vulkan. */
+    void prepareSingleSupport() noexcept;
     SingleSupportResult executeSingleSupport(const SingleSupportRequest& request) noexcept;
     RawCaptureCanonicalizeResult executeRawCaptureCanonicalize(
             const RawCaptureCanonicalizeRequest& request

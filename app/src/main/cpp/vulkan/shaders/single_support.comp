@@ -112,64 +112,112 @@ void selectShift(int roundId){
 float confidence(ivec2 p,ivec2 d,int pitch){
     ivec2 lo=max(max(ivec2(0),-d),p-pitch),hi=min(min(pc.size,pc.size-d),p+pitch);
     if(any(greaterThanEqual(lo,hi)))return 0.;
-    float sum=0.,bias=0.,signal=0.; uint n=0u;
-    if(pc.gain<1.){
-        for(int y=lo.y;y<hi.y;y+=6)for(int x=lo.x;x<hi.x;x+=6)vote(ivec2(x,y),d,sum,n);
-        float interior=1.-gate((intBitsToFloat(v[10])-.045)/.055);
-        return mix(interior,gate((.25-sum/max(1.,float(n)))/.12),gate(float(n)/6.));
+    // Same dense overlap and common exposure domain as SupportRecovery.h.
+    bool shadow=pc.gain>1.;
+    if(!shadow){
+        // Most short-exposure windows can skip the second RAW altogether.
+        bool clipped=false;
+        for(int y=lo.y;y<hi.y&&!clipped;y+=2)for(int x=lo.x;x<hi.x;x+=2){
+            if(peak(base(ivec2(x,y)))>.94){clipped=true;break;}
+        }
+        if(!clipped)return 0.;
     }
-    for(int y=lo.y;y<hi.y;y+=4)for(int x=lo.x;x<hi.x;x+=4){
+    float limit=shadow?1./pc.gain:1.;
+    vec4 colourBias=vec4(0.);
+    float pressure=0.,sa=0.,ss=0.,aa=0.,bb=0.,ab=0.,absError=0.,n=0.;
+    for(int y=lo.y;y<hi.y;y+=2)for(int x=lo.x;x<hi.x;x+=2){
         ivec2 q=ivec2(x,y);
-        float a=max(0.,avg(base(q))),s=max(0.,avg(aux(q+d)));
-        if(a>.19 && s>.19)continue;
-        float delta=clamp(s-a,-.08,.08);
-        sum+=abs(delta);bias+=delta;signal+=min(.12,.5*(a+s));++n;
+        vec4 a=clamp(base(q),0.,limit),s=clamp(aux(q+d),0.,limit);
+        float u=avg(a),w=avg(s),delta=abs(w-u),high=peak(a),residual=peak(abs(a-s));
+        if(shadow){
+            pressure=max(pressure,max(delta/(.018+.25*u),residual/(.035+.40*high)));
+            if(high>.10)continue;
+            colourBias+=s-a;
+        }else{
+            pressure=max(pressure,max(delta/(.024+.09*u),residual/(.06+.12*high)));
+            if(high>.94)continue;
+        }
+        sa+=u;ss+=w;aa+=u*u;bb+=w*w;ab+=u*w;absError+=delta;n+=1.;
     }
-    if(n==0u)return 0.;
-    float m=float(n);
-    return gate(m/5.)*gate((.26-sum/(.009*m+signal))/.14)*gate((.175-abs(bias)/(.014*m+signal))/.11);
+    if(shadow){
+        if(n<12.)return pressure>=1.?-1.:0.;
+        pressure=max(pressure,peak(abs(colourBias))/(.009*n+.07*sa));
+    }
+    if(pressure>=1.)return -1.;
+    float stable=gate((1.-pressure)/.30);
+    if(!shadow){
+        return stable*(n<6.?gate((.10-intBitsToFloat(v[10]))/.055):
+            gate((.21-absError/(.03*n+sa))/.12));
+    }
+    float va=max(0.,aa-sa*sa/n),vs=max(0.,bb-ss*ss/n);
+    float corr=(ab-sa*ss/n)/sqrt(max(1e-16,va*vs));
+    float texture=gate((min(va,vs)/n-.00000064)/.000002);
+    return stable*texture*gate((corr-.52)/.36)
+        *gate((.16-absError/(.009*n+sa))/.09)
+        *gate((.085-abs(ss-sa)/(.010*n+sa))/.055);
 }
-float node(int k){return intBitsToFloat(v[656+k]);}
-vec4 repair(ivec2 p,ivec2 d,int pitch,int cols,vec4 original){
+// A 16x16 workgroup footprint needs at most 3x3 nodes and a one-node
+// motion halo. Reuse registration scratch after the dispatch barrier.
+void loadWindow(uint lane,ivec2 nodes,int pitch){
+    if(lane<25u){
+        ivec2 origin=ivec2(gl_WorkGroupID.xy)*(16/pitch);
+        ivec2 pt=clamp(origin+ivec2(lane%5u,lane/5u)-1,ivec2(0),nodes-1);
+        loss[lane]=intBitsToFloat(v[656+pt.y*nodes.x+pt.x]);
+    }
+    barrier();
+    if(lane<9u){
+        int k=int(lane%3u+5u*(lane/3u));
+        float w=loss[k+6];
+        for(int i=0;i<3;i++,k+=5)
+            if(min(loss[k],min(loss[k+1],loss[k+2]))<0.)w=0.;
+        loss[25u+lane]=w;
+    }
+    barrier();
+}
+vec4 repair(ivec2 p,ivec2 d,int pitch,vec4 original){
     ivec2 q=p+d;
     if(v[pc.frame*4+3]<0||!inside(q))return original;
     bool shadow=pc.gain>1.;
     vec4 a=(original-pc.black)/(pc.white-pc.black);
     float high=peak(a);
-    if(shadow?high>=.14:high<=.70)return original;
+    if(shadow?high>=.08:high<=.80)return original;
     ivec2 cell=p/pitch;
-    int k=cell.y*cols+cell.x;
+    ivec2 local=ivec2(gl_LocalInvocationID.xy)*2/pitch;
+    int k=25+local.y*3+local.x;
     vec2 f=vec2(p+1-cell*pitch)/float(pitch);
-    float trust=mix(mix(node(k),node(k+1),f.x),mix(node(k+cols),node(k+cols+1),f.x),f.y);
+    vec4 weights=vec4(loss[k],loss[k+1],loss[k+3],loss[k+4]);
+    float trust=mix(mix(weights.x,weights.y,f.x),mix(weights.z,weights.w,f.x),f.y);
     int border=min(min(q.x,q.y),min(pc.size.x-2-q.x,pc.size.y-2-q.y));
     trust*=gate(float(border+1)*.0625);
     if(trust<=.01)return original;
     vec4 s=aux(q);
     float sp=peak(s),ceiling=.975/pc.gain;
-    if(sp>=ceiling||(shadow?sp<=.001:sp<=.70))return original;
+    if(sp>=ceiling||(shadow?sp<=.001:sp<=.76))return original;
     float mismatch=0.;
     if(shadow){
         float av=avg(a),sv=avg(s),res=peak(abs(a-s));
-        trust*=gate((.14-high)/.09)*gate((sv-.0006)/.0035)
-            *gate((.55-abs(sv-av)/(.007+max(av,0.)))/.30)*gate((.64-res/(.015+high))/.34);
+        trust*=gate((.08-high)/.05)*gate((sv-.0015)/.005)
+            *gate((.0035+.04*av-abs(sv-av))/.002)
+            *gate((.009+.07*high-res)/.003);
         if(trust<=.01)return original;
-        if(res>.003){
-            float detail=0.,other=0.;
+        if(res>.0015){
+            float lostDetail=0.;
             for(int j=0;j<4;j++){
                 if(!inside(p+axes[j])||!inside(q+axes[j]))continue;
                 vec4 ss=aux(q+axes[j]);
                 if(peak(ss)>=ceiling)continue;
                 float da=av-avg(base(p+axes[j])),ds=sv-avg(ss);
                 mismatch=max(mismatch,abs(da-ds));
-                if(abs(da)>detail){detail=abs(da);other=abs(ds);}
+                lostDetail=max(lostDetail,.75*abs(da)-abs(ds));
             }
-            trust*=1.-gate((.75*detail-other-.003)/.005);
+            trust*=1.-gate((lostDetail-.003)/.005);
             trust*=1.-gate((mismatch-.003-.035*high)/(.006+.06*high));
         }
+        s=a+.90*(s-a)-.25*(sv-av);
     }else{
         if(any(lessThan(mix(vec4(1.),s,greaterThanEqual(a,vec4(.97))),vec4(.92))))return original;
         float err=peak(abs(a-min(vec4(1.),s))/(.045+max(vec4(0.),a)));
-        trust*=gate((.48-err)/.31)*gate((high-.70)/.24);
+        trust*=gate((.32-err)/.20);
         if(trust<=.01)return original;
         bool interior=inside(p-2)&&inside(p+2);
         float agreement=interior?1.:0.;
@@ -180,11 +228,14 @@ vec4 repair(ivec2 p,ivec2 d,int pitch,int cols,vec4 original){
         }
         if(-peak(-a)>=.85)agreement=1.;
         trust*=1.-gate((mismatch-.065)/.14);
-        s=mix(a,s,smoothstep(.86,.98,a));
-        float m=peak(s),ex=max(0.,m-.70);
-        float scale=(.70+ex/(1.+ex/.30))/max(.70,m);
-        vec4 excess=max(vec4(0.),s-.70);
-        s=mix(s-excess+excess/(1.+excess/.30),s*scale,agreement);
+        s=mix(a,s,smoothstep(.94,.99,a));
+        // A reliable patch needs a common gain below the .94 RAW clip
+        // confidence threshold. Keep the intact ratios through Phase 9.
+        const float knee=.80,room=.138;
+        float m=peak(s),ex=max(0.,m-knee);
+        float scale=(knee+ex/(1.+ex/room))/max(knee,m);
+        vec4 excess=max(vec4(0.),s-knee);
+        s=mix(s-excess+excess/(1.+excess/room),s*scale,agreement);
     }
     if(trust<=.01)return original;
     return floor(clamp(pc.black+mix(a,s,trust)*(pc.white-pc.black)+.5,0.,pc.white));
@@ -205,11 +256,12 @@ void main(){
         return;
     }
     uint lane=gl_LocalInvocationIndex;
+    if(v[pc.frame*4+3]>0)loadWindow(lane,nodes,pitch);
     uint changed=0u;
     ivec2 p=id*2;
     if(inside(p)){
         vec4 original=anchor(p);
-        vec4 value=repair(p,d,pitch,nodes.x,original);
+        vec4 value=repair(p,d,pitch,original);
         changed=any(notEqual(original,value))?1u:0u;
         if(pc.frame==0||changed!=0u){
             uvec4 a=uvec4(value);

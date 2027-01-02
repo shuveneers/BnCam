@@ -31,8 +31,8 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
             PhotoControl.entries.filter { it.page == page }.sortedBy { if (it == PhotoControl.SATURATION) -1 else it.ordinal }
                 .forEach { control ->
                     key(id, control) {
-                        val flow = remember(id, control) { repo.getProfileFloat(id, control.key, 0f) }
-                        val stored by flow.collectAsStateWithLifecycle(initialValue = 0f)
+                        val flow = remember(id, control) { repo.getProfileFloat(id, control.key, control.defaultStrength) }
+                        val stored by flow.collectAsStateWithLifecycle(initialValue = control.defaultStrength)
                         val binding = rememberOptimisticPersistedBinding(
                             stableKey = "$id:${control.key}",
                             authoritativeValue = control.safe(stored),
@@ -41,10 +41,16 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
                         SettingSliderRow(
                             enabled = control != PhotoControl.SATURATION || com.bncam.core.quality.PROFILE_SATURATION_ENABLED,
                             title = control.title, description = control.hint,
-                            value = binding.value, valueRange = control.minimum..1f,
-                            valueFormatter = { String.format(Locale.US, if (control.gain) "%.2f" else "%+.2f", it) },
-                            onValueChange = { binding.update((control.safe(it) * 100f).roundToInt() / 100f) },
-                            onResetValue = if (control == PhotoControl.SATURATION && !com.bncam.core.quality.PROFILE_SATURATION_ENABLED) null else ({ binding.update(0f) })
+                            value = control.sliderValue(binding.value), valueRange = control.minimum..1f,
+                            valueFormatter = {
+                                when {
+                                    control == PhotoControl.TONE && it <= -1f -> "-1.00 (Off)"
+                                    control == PhotoControl.TONE && kotlin.math.abs(it) < .005f -> "0.00"
+                                    else -> String.format(Locale.US, if (control.gain) "%.2f" else "%+.2f", it)
+                                }
+                            },
+                            onValueChange = { binding.update(control.strengthAt((it * 100f).roundToInt() / 100f)) },
+                            onResetValue = if (control == PhotoControl.SATURATION && !com.bncam.core.quality.PROFILE_SATURATION_ENABLED) null else ({ binding.update(control.defaultStrength) })
                         )
                     }
                 }
@@ -55,14 +61,14 @@ fun PhotoSettingsScreen(lensId: String, profileIndex: Int, page: PhotoPage, onNa
                     val enabled by remember(id) { repo.getProfileString(id, SupportFramePolicy.ENABLE, "Disabled") }
                         .collectAsStateWithLifecycle(initialValue = "Disabled")
                     ChoiceSettingRow("Use support frame",
-                        "Single RAW only. Takes an extra exposure for local detail recovery in the JPEG and DNG. Hold still.",
+                        "Single RAW only. Uses local corrections in the DNG and JPEG. Hold still until capture finishes.",
                         enabled, listOf("Disabled", "Enabled"),
                         onSelected = { scope.launch { repo.setProfileString(id, SupportFramePolicy.ENABLE, it) } })
                     if (enabled == "Enabled") {
                         val bias by remember(id) { repo.getProfileString(id, SupportFramePolicy.BIAS, "Auto") }
                             .collectAsStateWithLifecycle(initialValue = "Auto")
                         ChoiceSettingRow("Supportive frame bias",
-                            "Shadow uses a longer exposure. Clipping uses a shorter one. +1 requests both. Auto chooses one.",
+                            "Shadow restores texture and sharpness. Clipping restores color and light in highlights. +1 requests both. Auto chooses one.",
                             bias, SupportFramePolicy.choices,
                             onSelected = { scope.launch { repo.setProfileString(id, SupportFramePolicy.BIAS, it) } })
                     }

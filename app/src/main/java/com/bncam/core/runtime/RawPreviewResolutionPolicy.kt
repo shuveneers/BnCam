@@ -1,12 +1,13 @@
 package com.bncam.core.runtime
 
-/** One user selection for the RAW producer, still master and display. */
+/** Display only. Capture geometry is chosen independently for each sensor and format. */
 enum class RawStreamPriority(val label: String) {
     RESOLUTION("Maximum resolution"),
     FPS("Maximum FPS");
 
     companion object {
-        fun parse(stored: String?) = entries.firstOrNull { it.name == stored } ?: RESOLUTION
+        val DEFAULT = FPS
+        fun parse(stored: String?) = entries.firstOrNull { it.name == stored } ?: DEFAULT
     }
 }
 

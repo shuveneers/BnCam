@@ -87,7 +87,7 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
     val edgeModeHint by repository.edgeModeHintFlow.collectAsState(initial = "Off")
     val tonemapHint by repository.tonemapHintFlow.collectAsState(initial = "Off")
     val rawPriority by repository.rawStreamPriorityFlow.collectAsState(
-        initial = com.bncam.core.runtime.RawStreamPriority.RESOLUTION)
+        initial = com.bncam.core.runtime.RawStreamPriority.DEFAULT)
     val antiBanding by repository.antiBandingFlow.collectAsState(initial = "Auto")
 
     // Kaart 5: Detection
@@ -113,8 +113,8 @@ fun ViewfinderScreen(onNavigateBack: () -> Unit) {
                 scope.launch { repository.setViewfinderStream(next) }
             }
             ViewfinderChoiceSettingRow(
-                title = "RAW stream priority",
-                description = "Maximum resolution uses full detail for the RAW viewfinder and photos. Maximum FPS favors a faster stream and may reduce preview and photo resolution.",
+                title = "Viewfinder priority",
+                description = "Maximum FPS uses a lighter preview. Maximum resolution favors viewfinder detail. Both keep full photo resolution for JPEG and DNG.",
                 value = rawPriority.label,
                 options = com.bncam.core.runtime.RawStreamPriority.entries.map { it.label },
                 onSelected = { label ->

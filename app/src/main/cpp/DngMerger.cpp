@@ -3016,6 +3016,11 @@ jobject mergeRawToDngRaw16Internal(
 
 #include "SupportRecovery.h"
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_bncam_core_isp_raw_SupportRecovery_prepare(JNIEnv*, jobject) {
+    bncam::vulkan::VulkanRuntime::instance().prepareSingleSupport();
+}
+
 extern "C" JNIEXPORT jobject JNICALL
 Java_com_bncam_core_isp_raw_SupportRecovery_recover(JNIEnv* env, jobject, jobject anchor,
         jobject first, jobject second, jintArray layout, jfloatArray levels, jintArray stats) {

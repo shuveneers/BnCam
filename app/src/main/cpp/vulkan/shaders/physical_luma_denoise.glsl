@@ -1,8 +1,8 @@
 #include "luma_reconstruction.glsl"
 // CPU oracle: PhysicalLumaDenoise.h. Mode 3 only; evidence reads immutable
 // demosaic Y. Add the existing camera-RGB luma delta AFTER physical chroma.
-vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 detail) {
-    telemetry=vec3(0); detail=vec4(0);
+vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 detail,out float textureDelta) {
+    telemetry=vec3(0); detail=vec4(0); textureDelta=0.f;
     if(pc.cfaEvidence1.y<=0.0 || !physicalChromaFinite(postChroma)) return postChroma;
     float center=opponentAtRgb(physicalChromaRead(xy)).x;
     float v=cameraVariance(xy);
@@ -14,6 +14,7 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
     bool adaptiveCoherentLuma=(pc.residualStride&4u)!=0u;
     float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
     float sumY=0.f,squaresY=0.f,sx=0.f,sy=0.f,strongestLine=0.f;
+    float low=0.f,high=0.f;
     float authority[2],applied[2],previous[4],priorSupport[4];
     const ivec2 directions[4]=ivec2[4](ivec2(1,0),ivec2(0,1),ivec2(1,1),ivec2(1,-1));
     for(int dir=0;dir<4;++dir){
@@ -40,6 +41,8 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
                 if(isnan(r)||isinf(r))return postChroma;
                 if(dir==0){
                     float l=aY-center,h=bY-center,m=band==0?cY-center:0.f;
+                    low=min(low,min(l,min(h,m)));
+                    high=max(high,max(l,max(h,m)));
                     sumY+=l+h+m;
                     squaresY+=l*l+h*h+m*m;
                     sx+=float(radius)*(h-l);
@@ -98,6 +101,7 @@ vec3 physicalLumaDenoise(ivec2 xy,vec3 postChroma,out vec3 telemetry,out vec4 de
         applied[1]*=1.f-blend;
         authority[0]+=blend*(gain-authority[0]);
         authority[1]*=1.f-blend;
+        textureDelta=textureResidual(sumY,squaresY,sx,sy,v,center,low,high,agreement,structure);
         correction=applied[0]+applied[1];
     }
     telemetry=vec3(authority[0],authority[1],structure);

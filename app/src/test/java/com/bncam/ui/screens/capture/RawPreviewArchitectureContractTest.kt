@@ -116,16 +116,19 @@ class RawPreviewArchitectureContractTest {
     }
 
     @Test
-    fun rawSensorUsesDevelopedAuthorityAndRatioPreservingHighlightHeadroom() {
+    fun rawSensorUsesDevelopedAuthorityAndSharedHighlightShoulder() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
         val previewNative = source("src/main/cpp/RawPreview.cpp")
 
         assertTrue(manager.contains("RawPreviewCalibrationTransform.developedLevelsInSourceDomain"))
         assertTrue(manager.contains("RAW_PREVIEW_WHITE_AUTHORITY"))
-        assertTrue(previewNative.contains("const float commonScale = 1.0f / maximumChannel"))
-        assertTrue(previewNative.contains("r *= commonScale"))
-        assertTrue(previewNative.contains("g *= commonScale"))
-        assertTrue(previewNative.contains("b *= commonScale"))
+        val preview = source("src/main/cpp/vulkan/shaders/raw_preview_image.comp")
+        val shoulder = source("src/main/cpp/vulkan/shaders/RawShoulder.glsl")
+        assertTrue(previewNative.contains("bncam::tone::softHighlightTone(scene,reserve)"))
+        assertTrue(previewNative.contains("bncam::tone::softHighlightGamut({r,g,b},tone)"))
+        assertTrue(preview.contains("rgb = rawDisplayTone(rgb,reserve)"))
+        assertTrue(preview.contains("rgb = rawOutputGamut(rgb,rendered)"))
+        assertTrue(shoulder.contains("return vec3(target)+(rgb-vec3(y))*gain"))
     }
 
     @Test

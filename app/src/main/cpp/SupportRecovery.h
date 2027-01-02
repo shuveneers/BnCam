@@ -91,39 +91,69 @@ struct Samples {
 template<bool Packed,bool Shadow>
 inline float confidence(const Samples& r,int dx,int dy,int x,int y,float fit) {
     constexpr int radius=Shadow?8:16;
-    constexpr int hop=Shadow?4:6;
-    int x0=std::max({0,-dx,x-radius}),y0=std::max({0,-dy,y-radius});
-    int x1=std::min({r.f.w,r.f.w-dx,x+radius}),y1=std::min({r.f.h,r.f.h-dy,y+radius});
-    if(x0>=x1 || y0>=y1) return 0;
-    if constexpr(!Shadow) {
-        int n;
-        float cost=r.error<Packed>(dx,dy,x0,y0,x1,y1,hop,n);
-        // Confidence in the inside of a clipped region is also gated by
-        // per-site checks against the short exposure below.
-        float interior=1.f-gate((fit-.045f)/.055f);
-        return interior+gate(n/6.f)*(gate((.25f-cost)/.12f)-interior);
-    }
-    // A coherent brightness error across a neighbourhood is more likely
-    // motion, flicker or parallax than independent read noise. Count both
-    // directions at edges so dark and bright residuals cannot cancel.
-    float absError=0,signedError=0,signal=0;
+    const int x0=std::max({0,-dx,x-radius}),y0=std::max({0,-dy,y-radius});
+    const int x1=std::min({r.f.w,r.f.w-dx,x+radius}),y1=std::min({r.f.h,r.f.h-dy,y+radius});
+    // Every output cell belongs to all four surrounding windows. A negative
+    // vote vetoes the entire overlap, even at a corner with tiny blend weight.
+    // In the long exposure only compare what both sensors could measure.
+    const float limit=Shadow?1.f/r.f.p[10]:1.f;
+    float pressure=0,sa=0,ss=0,aa=0,bb=0,ab=0,absError=0;
+    float colourBias[4]={};
     int n=0;
-    for(int yy=y0;yy<y1;yy+=hop) for(int xx=x0;xx<x1;xx+=hop) {
+    if constexpr(!Shadow) {
+        bool clipped=false;
+        for(int yy=y0;yy<y1 && !clipped;yy+=2) for(int xx=x0;xx<x1;xx+=2) {
+            float a[4];
+            r.anchor(xx,yy,a);
+            if(Samples::peak(a)>.94f) { clipped=true; break; }
+        }
+        if(!clipped) return 0;
+    }
+    for(int yy=y0;yy<y1;yy+=2) for(int xx=x0;xx<x1;xx+=2) {
         float a[4],s[4];
         r.anchor(xx,yy,a);
         r.support<Packed>(xx+dx,yy+dy,s);
-        float av=std::max(0.f,Samples::mean(a)),sv=std::max(0.f,Samples::mean(s));
-        if(av>.19f && sv>.19f) continue;
-        float delta=std::clamp(sv-av,-.08f,.08f);
-        absError+=std::abs(delta);
-        signedError+=delta;
-        signal+=std::min(.12f,.5f*(av+sv));
+        float residual=0;
+        for(int i=0;i<4;i++) {
+            a[i]=std::clamp(a[i],0.f,limit);
+            s[i]=std::clamp(s[i],0.f,limit);
+            residual=std::max(residual,std::abs(a[i]-s[i]));
+        }
+        const float u=Samples::mean(a),v=Samples::mean(s),delta=std::abs(v-u);
+        const float peak=Samples::peak(a);
+        if constexpr(Shadow) {
+            // Isolated read noise is rejected per cell. Veto a neighbourhood
+            // for a large excursion or sustained colour/luminance disagreement.
+            pressure=std::max({pressure,delta/(.018f+.25f*u),residual/(.035f+.40f*peak)});
+            if(peak>.10f) continue;
+            for(int i=0;i<4;i++) colourBias[i]+=s[i]-a[i];
+        } else {
+            pressure=std::max({pressure,delta/(.024f+.09f*u),residual/(.06f+.12f*peak)});
+            if(peak>.94f) continue;
+        }
+        sa+=u;ss+=v;aa+=u*u;bb+=v*v;ab+=u*v;absError+=delta;
         ++n;
     }
-    if(!n) return 0;
-    float contrast=absError/(.009f*n+signal);
-    float bias=std::abs(signedError)/(.014f*n+signal);
-    return gate(n/5.f)*gate((.26f-contrast)/.14f)*gate((.175f-bias)/.11f);
+    if constexpr(Shadow) {
+        if(n<12) return pressure>=1.f?-1.f:0.f;
+        for(float bias:colourBias)
+            pressure=std::max(pressure,std::abs(bias)/(.009f*n+.07f*sa));
+    }
+    if(pressure>=1.f) return -1.f;
+    const float stable=gate((1.f-pressure)/.30f);
+    if constexpr(!Shadow) {
+        // A fully clipped window has no local registration evidence.
+        return stable*(n<6 ? gate((.10f-fit)/.055f) :
+            gate((.21f-absError/(.03f*n+sa))/.12f));
+    }
+    // Mean agreement alone accepts flat fields and shifted textures. Require
+    // correlated local structure, a measurable signal and low temporal bias.
+    const float va=std::max(0.f,aa-sa*sa/n),vs=std::max(0.f,bb-ss*ss/n);
+    const float corr=(ab-sa*ss/n)/std::sqrt(std::max(1e-16f,va*vs));
+    const float texture=gate((std::min(va,vs)/n-.00000064f)/.000002f);
+    return stable*texture*gate((corr-.52f)/.36f)
+        *gate((.16f-absError/(.009f*n+sa))/.09f)
+        *gate((.085f-std::abs(ss-sa)/(.010f*n+sa))/.055f);
 }
 
 template<bool Packed,bool Shadow>
@@ -133,19 +163,35 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
     const float maxSupport=.975f/f.p[10];
     int changedCells=0;
     constexpr int pitch=Shadow?8:16;
-    // Two rolling rows of confidence values, bounded even on a 32K sensor.
-    std::array<float,32768/pitch+1> row0,row1;
-    float* upper=row0.data();
-    float* lower=row1.data();
+    // Dilate motion before interpolation. A veto covers its entire window
+    // and tapers outside it without a hard jump at the next tile boundary.
+    const int cols=(w+pitch-1)/pitch+1;
+    const int lastY=(h+pitch-1)/pitch*pitch;
+    using Row=std::array<float,32768/pitch+1>;
+    Row a0,a1,a2,row0,row1;
+    float *prev=a0.data(),*cur=a1.data(),*next=a2.data();
+    float *upper=row0.data(),*lower=row1.data();
     auto sampleRow=[&](float* row,int y) {
-        for(int x=0;x<w+pitch;x+=pitch) {
-            row[x/pitch]=confidence<Packed,Shadow>(r,dx,dy,x,y,registration);
-            if(x>=w) break;
+        y=std::clamp(y,0,lastY);
+        for(int k=0;k<cols;k++) row[k]=confidence<Packed,Shadow>(r,dx,dy,k*pitch,y,registration);
+    };
+    auto filter=[&](float* row) {
+        for(int k=0;k<cols;k++) {
+            float value=cur[k];
+            for(int j=std::max(0,k-1);j<=std::min(cols-1,k+1);j++)
+                if(std::min({prev[j],cur[j],next[j]})<0) value=0;
+            row[k]=value;
         }
     };
-    sampleRow(upper,start);
+    sampleRow(prev,start-pitch);
+    sampleRow(cur,start);
+    sampleRow(next,start+pitch);
+    filter(upper);
     for(int by=start;by<end;by+=pitch) {
-        sampleRow(lower,by+pitch);
+        std::swap(prev,cur);
+        std::swap(cur,next);
+        sampleRow(next,by+2*pitch);
+        filter(lower);
         for(int bx=0;bx<w;bx+=pitch) {
             int k=bx/pitch;
             if(upper[k]+upper[k+1]+lower[k]+lower[k+1]<=.01f) continue;
@@ -155,10 +201,10 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
                 float a[4],s[4];
                 r.anchor(x,y,a);
                 const float peak=Samples::peak(a);
-                if(Shadow ? peak>=.14f : peak<=.70f) continue;
+                if(Shadow ? peak>=.08f : peak<=.80f) continue;
                 r.support<Packed>(x+dx,y+dy,s);
                 const float sp=Samples::peak(s);
-                if(sp>=maxSupport || (Shadow ? sp<=.001f : sp<=.70f)) continue;
+                if(sp>=maxSupport || (Shadow ? sp<=.001f : sp<=.76f)) continue;
                 float fx=float(x+1-bx)/pitch,fy=float(y+1-by)/pitch;
                 float top=upper[k]+fx*(upper[k+1]-upper[k]);
                 float bottom=lower[k]+fx*(lower[k+1]-lower[k]);
@@ -167,18 +213,16 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
                 trust*=gate((border+1)*.0625f);
                 if constexpr(Shadow) {
                     const float av=Samples::mean(a),sv=Samples::mean(s);
-                    // A noisy or black-clamped single colour site must not veto
-                    // the entire cell. Check shared brightness and colour separately.
                     float residual=0;
                     for(int i=0;i<4;i++) residual=std::max(residual,std::abs(a[i]-s[i]));
-                    trust*=gate((.14f-peak)/.09f)*gate((sv-.0006f)/.0035f)
-                        *gate((.55f-std::abs(sv-av)/(.007f+std::max(av,0.f)))/.30f)
-                        *gate((.64f-residual/(.015f+peak))/.34f);
+                    trust*=gate((.08f-peak)/.05f)*gate((sv-.0015f)/.005f)
+                        *gate((.0035f+.04f*av-std::abs(sv-av))/.002f)
+                        *gate((.009f+.07f*peak-residual)/.003f);
                     if(trust<=.01f) continue;
                     // Keep a sharper anchor edge if a longer integration washed it
                     // out. Compare nearby CFA cell means, with a noise floor.
-                    if(residual>.003f) {
-                        float detail=0,aux=0,mismatch=0;
+                    if(residual>.0015f) {
+                        float lostDetail=0,mismatch=0;
                         for(int j=0;j<4;j++) {
                             int xx=x+(j==0?-2:j==1?2:0),yy=y+(j==2?-2:j==3?2:0);
                             if(xx<0 || xx>=w || yy<0 || yy>=h || xx+dx<0 ||
@@ -191,18 +235,22 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
                             // Leaves crossing the sky can produce an equally
                             // strong but reversed edge in the support frame.
                             mismatch=std::max(mismatch,std::abs(da-ds));
-                            if(std::abs(da)>detail) { detail=std::abs(da); aux=std::abs(ds); }
+                            lostDetail=std::max(lostDetail,.75f*std::abs(da)-std::abs(ds));
                         }
-                        trust*=1.f-gate((.75f*detail-aux-.003f)/.005f);
+                        trust*=1.f-gate((lostDetail-.003f)/.005f);
                         trust*=1.f-gate((mismatch-.003f-.035f*peak)/(.006f+.06f*peak));
                     }
+                    // Bound changes to brightness independently from colour.
+                    // Even a perfect match retains anchor luminance detail.
+                    for(int i=0;i<4;i++)
+                        s[i]=a[i]+.90f*(s[i]-a[i])-.25f*(sv-av);
                 } else {
                     float err=0;
                     for(int i=0;i<4;i++) {
                         if(a[i]>=.97f && s[i]<.92f) { err=1; break; }
                         err=std::max(err,std::abs(a[i]-std::min(1.f,s[i]))/(.045f+std::max(0.f,a[i])));
                     }
-                    trust*=gate((.48f-err)/.31f)*gate((peak-.70f)/.24f);
+                    trust*=gate((.32f-err)/.20f);
                     // A small gap of bright sky between moving branches can
                     // agree at the centre but disagree on every adjacent edge.
                     // Compare in the anchor's clipped domain before remapping.
@@ -222,10 +270,14 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
                     // Reconstruct clipped channels from the short exposure. Use
                     // the cleaner anchor for intact channels, then compress all
                     // four by the same factor to retain measured colour ratios.
-                    for(int i=0;i<4;i++) s[i]=a[i]+gate((a[i]-.86f)/.12f)*(s[i]-a[i]);
+                    for(int i=0;i<4;i++) s[i]=a[i]+gate((a[i]-.94f)/.05f)*(s[i]-a[i]);
                     const float m=Samples::peak(s);
-                    const float extra=std::max(0.f,m-.70f);
-                    const float scale=(.70f+extra/(1.f+extra/.30f))/std::max(.70f,m);
+                    // Phase 9 starts lowering source colour confidence at .94.
+                    // Give a verified reconstruction headroom below it, otherwise
+                    // JPEG desaturates the ratios just restored in the master.
+                    constexpr float knee=.80f,room=.138f;
+                    const float extra=std::max(0.f,m-knee);
+                    const float scale=(knee+extra/(1.f+extra/room))/std::max(knee,m);
                     // A 2x2 cell may straddle a hard luminance edge. Only scale
                     // intact sites with the peak when the same colour pattern is
                     // locally supported along both axes. Across an edge, roll off
@@ -243,8 +295,8 @@ inline int repairRows(const Samples& r,uint16_t* out,int dx,int dy,float registr
                     }
                     for(int i=0;i<4;i++) {
                         const float compressed=s[i]*scale;
-                        const float excess=std::max(0.f,s[i]-.70f);
-                        const float isolated=s[i]-excess+excess/(1.f+excess/.30f);
+                        const float excess=std::max(0.f,s[i]-knee);
+                        const float isolated=s[i]-excess+excess/(1.f+excess/room);
                         s[i]=isolated+coherent*(compressed-isolated);
                     }
                 }

@@ -874,6 +874,21 @@ std::uint64_t VulkanRuntime::rawPreviewOutputHardwareBufferUsage() const noexcep
     return ahbUsage.androidHardwareBufferUsage;
 }
 
+// Compile only on an opted-in capture while the sensor is still exposing.
+// No command pool, queue submission or resident image access is needed.
+void VulkanRuntime::prepareSingleSupport() noexcept {
+    std::lock_guard<std::mutex> owner(rawProducerMutex_);
+    VkDevice device;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != RuntimeState::READY || !handles_.complete()) return;
+        inFlightSubmissionCount_.fetch_add(1, std::memory_order_acq_rel);
+        device = handles_.device;
+    }
+    rawCaptureBackend_.prepareSupport(device);
+    completeSubmission();
+}
+
 SingleSupportResult VulkanRuntime::executeSingleSupport(const SingleSupportRequest& request) noexcept {
     std::lock_guard<std::mutex> owner(rawProducerMutex_);
     VkDevice device;

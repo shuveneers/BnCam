@@ -28,7 +28,8 @@ def build():
         if src.count(match)!=1:raise RuntimeError('Review ablation anchor '+match)
         (BIN/(name+'.h')).write_text(src.replace('bncam::baseline','bncam::'+namespace).replace(match,'light' if name=='Confidence' else '1.0f'))
     cc=[os.environ['CXX']] if 'CXX' in os.environ else [sys.executable,'-m','ziglang','c++']
-    flags=['-std=c++17','-O2','-I',CPP,'-I',BIN]
+    # zig c++ defines NDEBUG with -O2. The native regression gates use assert().
+    flags=['-std=c++17','-O2','-UNDEBUG','-I',CPP,'-I',BIN]
     lib=BIN/('lab.dll' if os.name=='nt' else 'liblab.so')
     deps=[*CPP.glob('*.h'),*SH.glob('*.glsl'),*BIN.glob('*.h'),BIN/'Shoulder5E.glsl']
     registry=(CPP/'RawCameraColorProfileRegistry.cpp').read_text()

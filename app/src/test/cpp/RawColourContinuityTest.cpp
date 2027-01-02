@@ -11,7 +11,7 @@ static Rgb render(Rgb input,const photo::Plan& plan,float reserve=0) {
     auto base=tone::softHighlightTone(input,reserve);
     float y=highlight::luma(base);
     float gain=baseline::rawSceneColorGain(base.r,base.g,base.b,y,0,
-            baseline::rawSceneSaturation(input.r,input.g,input.b));
+            baseline::rawSceneSaturation(input.r,input.g,input.b),reserve);
     Rgb c=base;
     for(int k=0;k<3;k++) c[k]=y+(c[k]-y)*gain;
     c=tone::softHighlightGamut(c,base);
@@ -43,7 +43,7 @@ static Rgb previous(Rgb c,const photo::Plan& plan) {
 
 int main() {
     std::setbuf(stdout,nullptr);
-    for(float setting : {0.f,.42f}) {
+    for(float setting : {0.f,.42f,.5f,1.f,1.15f}) {
         float controls[13]{}; controls[12]=setting;
         auto plan=photo::make(controls);
         float oldPeak=0,peak=0,oldDrop=0,drop=0,lastBlue=0;

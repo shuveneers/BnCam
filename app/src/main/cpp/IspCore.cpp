@@ -6780,7 +6780,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
                         lift=pyramid.liftBand(x,y,pyramid.source(x,y),noise,protect,difference,
                                                    {0.f,c.redGain,c.blueGain});
                         l.hf*=1.f-protect;l.mid*=1.f-protect;
-                        for(int i=0;i<3;i++)p[i]+=protect*(c.pixel[i]-p[i]);
+                        for(int i=0;i<3;i++)p[i]+=protect*(c.pixel[i]+l.textureDelta-p[i]);
                         if(!bncam::chroma::finite(lift))lift={};
                     }
                     if(baselinePhysicalChroma.colorDomain){
@@ -7881,7 +7881,7 @@ std::vector<uint8_t> IspCore::renderRawBaselineJpeg(
         }
         const float displayY=std::max(0.f,phase5LumaCpu({r,g,blue}));
         const float gain=bncam::baseline::rawSceneColorGain(r,g,blue,displayY,baselineSigma,
-                bncam::baseline::rawSceneSaturation(scene[0],scene[1],scene[2]));
+                bncam::baseline::rawSceneSaturation(scene[0],scene[1],scene[2]),rawReserve);
         r=displayY+(r-displayY)*gain;
         g=displayY+(g-displayY)*gain;
         blue=displayY+(blue-displayY)*gain;

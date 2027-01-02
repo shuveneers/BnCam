@@ -279,7 +279,7 @@ data class PipelineIdentity(
     val width: Int,
     val height: Int,
     val maxImages: Int,
-    val rawPriority: RawStreamPriority = RawStreamPriority.RESOLUTION,
+    val rawPriority: RawStreamPriority = RawStreamPriority.DEFAULT,
     val rawPreviewBindingSignature: String = "none",
     val rawPreviewFormatCode: Int? = null,
     val vendorConfigSignature: String = "none",
@@ -2783,7 +2783,7 @@ class BnCameraManager(private val context: Context) {
                 val config = RawPreviewRenderConfig(
                     source = source,
                     pipelineGeneration = generation,
-                    rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.RESOLUTION,
+                    rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.DEFAULT,
                     profileId = profileId,
                     cfaPattern = quality.cfaPattern,
                     demosaicMode = previewDemosaic.bridgeMode,
@@ -2974,7 +2974,7 @@ class BnCameraManager(private val context: Context) {
         RawPreviewRenderConfig(
             source = source,
             pipelineGeneration = generation,
-            rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.RESOLUTION,
+            rawPriority = synchronized(pipelineLock) { activePipelineIdentity?.rawPriority } ?: RawStreamPriority.DEFAULT,
             profileId = profileId,
             cfaPattern = bootstrapCfaPattern,
             // Bootstrap is deliberately deterministic and matches the noise-robust BnCam product default.
@@ -4656,16 +4656,19 @@ class BnCameraManager(private val context: Context) {
         ) { time ->
             if (anchor.generationId != pipelineGeneration || anchor.disposalRequested)
                 return@collect " rejected=stale_anchor"
-            val target = com.bncam.core.capture.BnAutoExposureDecision(time,iso,
-                maxOf(time,metadata.frameDurationNs ?: time).coerceAtMost(maxFrame),
+            // The RAW stream enforces its own minimum frame period. A short
+            // bracket need not inherit a slower warm preview cadence.
+            val target = com.bncam.core.capture.BnAutoExposureDecision(time,iso,time,
                 "SUPPORT",1f,"single_frame_local_recovery")
             try {
+                val timing = StringBuilder()
                 val extra = acquireBnAutoLongExposure(target, recipe, lens, focus,
-                    supportMaxFrame = maxFrame, shortSupport = time < ns)
+                    supportMaxFrame = maxFrame, shortSupport = time < ns, timing = timing)
                 // Transfer ownership immediately, including when a sibling
                 // is later cancelled. The runner releases all leases in finally.
                 synchronized(leases) { leases.add(extra.lease) }
-                " requestedNs=$time acceptedTs=${extra.frame.timestamp}"
+                " requestedNs=$time acceptedTs=${extra.frame.timestamp}" +
+                    " anchorGapUs=${(extra.frame.timestamp-anchor.timestamp)/1000L}$timing"
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
@@ -4684,8 +4687,10 @@ class BnCameraManager(private val context: Context) {
         activeLens: LensInfo,
         focusContext: FocusCaptureContext,
         supportMaxFrame: Long? = null,
-        shortSupport: Boolean = false
+        shortSupport: Boolean = false,
+        timing: StringBuilder? = null
     ): FrameRingBuffer.LeasedCandidate {
+        val beginNs = System.nanoTime()
         val support = supportMaxFrame != null
         val reason = if (support) com.bncam.core.capture.SupportFramePolicy.REQUEST else "BN_AUTO_LONG_EXPOSURE"
         val device = cameraDevice ?: error("BnC Auto camera unavailable")
@@ -4696,7 +4701,11 @@ class BnCameraManager(private val context: Context) {
         check(generation == recipe.pipelineGenerationId)
         if (!support) check(bnAutoControlKey == "$generation:${identity.physicalCameraId ?: device.id}:$activeZslFormat")
         val chars = cameraManager.getCameraCharacteristics(device.id)
-        val builder = createPipelineCaptureRequestBuilder(device, CameraDevice.TEMPLATE_STILL_CAPTURE)
+        // Keep support on the same full-resolution RAW sensor route as the
+        // warm anchor. The controls below still force a fresh manual exposure.
+        val warm = if (support) resolveWarmRepeatingRequestTemplate(device, activeZslFormat) else null
+        val builder = createPipelineCaptureRequestBuilder(device, warm?.template ?: CameraDevice.TEMPLATE_STILL_CAPTURE)
+        warm?.let { builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, it.captureIntent) }
         builder.addTarget(reader.surface)
         applyViewfinderCam2ApiSettings(builder, chars, device.id, activeLens.id,
             recipe.executionSettings.opticalStabilization, recipe.executionSettings.hotPixelMode,
@@ -4744,10 +4753,12 @@ class BnCameraManager(private val context: Context) {
             if (CaptureRequest.SENSOR_FRAME_DURATION in keys) builder.setPhysicalCameraKey(CaptureRequest.SENSOR_FRAME_DURATION, target.frameDurationNs, id)
         }
         val completed = kotlinx.coroutines.CompletableDeferred<Long>()
+        val startedNs = java.util.concurrent.atomic.AtomicLong()
         val callback = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest,
                                           timestamp: Long, frameNumber: Long) {
                 if (support && generation == pipelineGeneration) {
+                    startedNs.set(System.nanoTime())
                     if (shortSupport) shortSupportTimestamp = timestamp else longSupportTimestamp = timestamp
                 }
             }
@@ -4783,12 +4794,15 @@ class BnCameraManager(private val context: Context) {
             // analysis/processing frames retain their existing deferred-close ownership contract.
             if (!support) ringBuffer.resizeBuffer(minOf(4, warmCapacity))
             check(generation == pipelineGeneration && session === captureSession && reader === imageReader)
+            val submitNs = System.nanoTime()
             val submitted = submitOneShotRequestWithProvenance(session, builder, callback, backgroundHandler,
                 reason = reason)
+            val queuedNs = System.nanoTime()
             val epoch = submitted.prepared.tag.controlRequestEpoch
             val timeoutMs = target.frameDurationNs / 1_000_000L + 4_000L
             val timestamp = withTimeoutOrNull(if (support) 950L else timeoutMs) { completed.await() }
                 ?: error("still_result_timeout")
+            val resultNs = System.nanoTime()
             lease = ringBuffer.awaitAndLeaseExactRequestFrame(timestamp, generation, epoch, activeZslFormat,
                 if (support) 500L else 2500L)
                 ?: error("BnC Auto exact still RAW/metadata pair unavailable")
@@ -4807,6 +4821,13 @@ class BnCameraManager(private val context: Context) {
             check(kotlin.math.abs(actualTime - target.targetExposureNs) <= maxOf(100_000L, target.targetExposureNs / 50) &&
                 kotlin.math.abs(actualIso - target.targetISO) <= maxOf(1, target.targetISO / 50)) {
                 "BnC Auto still exposure not realized: requested=${target.summary()} actualNs=$actualTime actualIso=$actualIso"
+            }
+            timing?.apply {
+                val started = startedNs.get()
+                append(" template=${warm?.template} buildUs=${(submitNs-beginNs)/1000L}")
+                append(" submitUs=${(queuedNs-submitNs)/1000L}")
+                append(" toStartCallbackUs=${if (started==0L) -1L else (started-submitNs)/1000L}")
+                append(" toResultUs=${(resultNs-submitNs)/1000L} leaseUs=${(System.nanoTime()-resultNs)/1000L}")
             }
             traceCaptureRuntime("${reason}_EXACT generation=$generation epoch=$epoch timestamp=$timestamp ${target.summary()}")
             return FrameRingBuffer.LeasedCandidate(frame, lease, frame.frameVersion, frame.timestamp).also { lease = null }
@@ -7163,8 +7184,7 @@ class BnCameraManager(private val context: Context) {
         map: android.hardware.camera2.params.StreamConfigurationMap?,
         format: Int
     ): Boolean {
-        return if (format == ImageFormat.RAW10 || format == ImageFormat.RAW_SENSOR)
-            map.rawSizes(format).isNotEmpty() else map?.getOutputSizes(format)?.isNotEmpty() == true
+        return map.captureSizes(format).isNotEmpty()
     }
 
     private fun configureNearZslTimestampObservability(cameraId: String) {
@@ -7511,21 +7531,9 @@ class BnCameraManager(private val context: Context) {
         }
 
         val standardMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val rawStream = effectiveFormat == ImageFormat.RAW10 || effectiveFormat == ImageFormat.RAW_SENSOR
-        val rawPriority = if (rawStream) SettingsRepository(context).rawStreamPriorityFlow.first()
-            else RawStreamPriority.RESOLUTION
+        val rawPriority = SettingsRepository(context).rawStreamPriorityFlow.first()
         val regular = standardMap?.getOutputSizes(effectiveFormat)?.toList().orEmpty()
-        val standardSizes = if (rawStream) standardMap.rawSizes(effectiveFormat) else regular
-        var recommendedSizes = emptyList<android.util.Size>()
-
-        try {
-            val recMap = chars.getRecommendedStreamConfigurationMap(
-                android.hardware.camera2.params.RecommendedStreamConfigurationMap.USECASE_PREVIEW
-            )
-            recommendedSizes = recMap?.getOutputSizes(effectiveFormat)?.toList().orEmpty()
-        } catch (_: Exception) {
-            // Standard SCALER_STREAM_CONFIGURATION_MAP remains the portable fallback.
-        }
+        val standardSizes = standardMap.captureSizes(effectiveFormat)
 
         val supportsYuv = outputSizesAvailable(standardMap, ImageFormat.YUV_420_888)
         val supportsRaw10 = hasRawCapability && outputSizesAvailable(standardMap, ImageFormat.RAW10)
@@ -7562,48 +7570,16 @@ class BnCameraManager(private val context: Context) {
         val sensorWidth = sensorRect?.width() ?: 0
         val sensorHeight = sensorRect?.height() ?: 0
         fun android.util.Size.extent() = CameraStreamGeometryPolicy.Extent(width, height)
-        fun selectByExtent(
-            source: List<android.util.Size>,
-            extents: Collection<CameraStreamGeometryPolicy.Extent>
-        ): List<android.util.Size> {
-            val keys = extents.mapTo(hashSetOf()) { it.width to it.height }
-            return source.filter { (it.width to it.height) in keys }
-        }
-
-        val standardFullFov = CameraStreamGeometryPolicy.fullFovCandidates(
-            candidates = standardSizes.map { it.extent() },
-            sensorWidth = sensorWidth,
-            sensorHeight = sensorHeight,
-            aspectTolerance = if (
-                effectiveFormat == ImageFormat.RAW10 || effectiveFormat == ImageFormat.RAW_SENSOR
-            ) 0.025 else CameraStreamGeometryPolicy.DEFAULT_ASPECT_TOLERANCE
-        )
-        val recommendedFullFov = CameraStreamGeometryPolicy.fullFovCandidates(
-            candidates = recommendedSizes.map { it.extent() },
-            sensorWidth = sensorWidth,
-            sensorHeight = sensorHeight
-        )
-
         val availableSizes: List<android.util.Size>
         val geometrySource: String
         if (effectiveFormat == ImageFormat.YUV_420_888) {
-            // A preview recommendation is an optimization hint, not permission to reduce FOV.
-            // Keep the optimized pool only when its aspect matches the selected physical sensor.
-            // If it exposes only cropped variants (commonly 16:9), return to the standard Camera2
-            // YUV pool and preserve the sensor's full active-array aspect.
-            val prioritized = CameraStreamGeometryPolicy.prioritizedFullFovPool(
-                preferred = recommendedSizes.map { it.extent() },
-                standard = standardSizes.map { it.extent() },
-                sensorWidth = sensorWidth,
-                sensorHeight = sensorHeight
-            )
-            val allSources = (recommendedSizes + standardSizes).distinctBy { it.width to it.height }
-            availableSizes = selectByExtent(allSources, prioritized)
-            geometrySource = when {
-                recommendedFullFov.isNotEmpty() -> "RECOMMENDED_PREVIEW_FULL_FOV"
-                standardFullFov.isNotEmpty() -> "STANDARD_YUV_FULL_FOV_FALLBACK"
-                else -> "STANDARD_YUV_GEOMETRY_FALLBACK"
-            }
+            // The YUV reader also supplies the JPEG. PREVIEW recommendations
+            // belong to the separate display surface, never to this reader.
+            val chosen = CameraStreamGeometryPolicy.selectYuv(
+                standardSizes.map { it.extent() }, sensorWidth, sensorHeight
+            ) ?: return null
+            availableSizes = standardSizes.filter { it.extent() == chosen }
+            geometrySource = "YUV_MAX_FULL_FOV"
         } else {
             val pixel = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
             val chosen = CameraStreamGeometryPolicy.selectRaw(
@@ -7613,11 +7589,10 @@ class BnCameraManager(private val context: Context) {
                     CameraStreamGeometryPolicy.RawMode(size.extent(), duration, size !in regular)
                 },
                 active = CameraStreamGeometryPolicy.Extent(sensorWidth, sensorHeight),
-                pixel = pixel?.extent(),
-                preferFps = rawPriority == RawStreamPriority.FPS
+                pixel = pixel?.extent()
             ) ?: return null
             availableSizes = standardSizes.filter { it.extent() == chosen.size }
-            geometrySource = "RAW_${rawPriority.name}_minNs=${chosen.durationNs}_highList=${chosen.slowList}"
+            geometrySource = "RAW_MAX_FULL_FOV_minNs=${chosen.durationNs}_highList=${chosen.slowList}"
         }
 
         val bestSize = availableSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: run {
@@ -7630,7 +7605,7 @@ class BnCameraManager(private val context: Context) {
             "PIPELINE_STREAM_GEOMETRY_SELECTED format=${formatName(effectiveFormat)} " +
                 "selected=${bestSize.width}x${bestSize.height} candidates=${availableSizes.size} " +
                 "source=$geometrySource sensor=${sensorWidth}x$sensorHeight " +
-                "standardCandidates=${standardSizes.size} recommendedCandidates=${recommendedSizes.size}"
+                "standardCandidates=${standardSizes.size} viewfinderPriority=${rawPriority.name}"
         )
 
         val (totalRamBytes, memoryClassBytes) = memoryBudgetInputs(context)

@@ -7,8 +7,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RawPreviewResolutionPolicyTest {
-    @Test fun defaultNeverDecimatesNativePayload() {
-        assertEquals(RawStreamPriority.RESOLUTION,RawStreamPriority.parse(null))
+    @Test fun defaultFavoursFpsAndKeepsExplicitPriority() {
+        assertEquals(RawStreamPriority.FPS,RawStreamPriority.parse(null))
+        assertEquals(RawStreamPriority.FPS,RawStreamPriority.parse("unknown"))
+        for (priority in RawStreamPriority.entries)
+            assertEquals(priority, RawStreamPriority.parse(priority.name))
+    }
+
+    @Test fun nativeTierNeverDecimatesNativePayload() {
         for ((w,h) in listOf(4096 to 3072,4080 to 3060,8192 to 6144,4000 to 3000,4032 to 3024)) {
             assertEquals(1,RawPreviewResolutionPolicy.cfaCellDecimation(w,h))
             assertEquals(w to h,RawPreviewResolutionPolicy.outputDimensions(w,h))
@@ -24,16 +30,23 @@ class RawPreviewResolutionPolicyTest {
         }
     }
 
-    @Test fun largestCalibratedOutputIncludesHighListAndFastestBreaksTiesBySize() {
-        val pixel=Extent(4096,3072)
-        val active=Extent(4032,3024)
-        val modes=listOf(RawMode(pixel,66_666_667L,true),RawMode(active,16_666_667L),
+    @Test fun previewMayTradeResolutionForCadenceWithoutChangingMaster() {
+        val pixel = Extent(4096,3072)
+        val active = Extent(4032,3024)
+        val modes = listOf(RawMode(pixel,66_666_667L,true),RawMode(active,16_666_667L),
             RawMode(Extent(4096,2304),8_333_333L))
-        fun select(fast:Boolean, list:List<RawMode> = modes) =
-            CameraStreamGeometryPolicy.selectRaw(list,active,pixel,fast)?.size
-        assertEquals(pixel,select(false))
-        assertEquals(active,select(true))
-        assertEquals(pixel,select(true,listOf(modes[0].copy(durationNs=16_666_668L),modes[1])))
-        assertEquals(active,select(true,listOf(modes[0].copy(durationNs=0L),modes[1])))
+        val master = CameraStreamGeometryPolicy.selectRaw(modes,active,pixel)!!.size
+        assertEquals(pixel, master)
+        fun preview(priority: RawStreamPriority) = RawPreviewResolutionPolicy.outputDimensions(
+            master.width, master.height, RawPreviewResolutionPolicy.tier(priority))
+        assertEquals(1364 to 1024, preview(RawStreamPriority.FPS))
+        assertEquals(4096 to 3072, preview(RawStreamPriority.RESOLUTION))
+        val sizes = listOf(Extent(640,480),Extent(1280,960),Extent(1440,1080),Extent(1920,1440))
+        fun display(fast: Boolean) = CameraStreamGeometryPolicy.selectDisplay(sizes,1440,fast) {
+            if (it.width <= 1280) 16_666_667L else 33_333_333L
+        }
+        assertEquals(Extent(1280,960),display(true))
+        assertEquals(Extent(1920,1440),display(false))
+        assertEquals(pixel,CameraStreamGeometryPolicy.selectRaw(modes,active,pixel)!!.size)
     }
 }

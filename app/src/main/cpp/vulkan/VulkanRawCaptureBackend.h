@@ -94,6 +94,7 @@ public:
             VulkanAllocatorOwner& allocatorOwner,
             const RawCaptureCanonicalizeRequest& request) noexcept;
 
+    void prepareSupport(VkDevice device) noexcept;
     SingleSupportResult recoverSingle(VkDevice device, VkQueue queue, VkCommandPool pool,
             const SingleSupportRequest& request) noexcept;
 
@@ -114,6 +115,7 @@ private:
         std::uint64_t capacityBytes = 0u;
     };
 
+    bool ensureSupportPipelineLocked(VkDevice device);
     bool ensureInitializedLocked(VkDevice device, std::string& failureReason) noexcept;
     bool ensureBufferLocked(
             VmaAllocator allocator,

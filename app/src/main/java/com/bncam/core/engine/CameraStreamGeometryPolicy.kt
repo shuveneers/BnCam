@@ -19,25 +19,34 @@ object CameraStreamGeometryPolicy {
 
     data class RawMode(val size: Extent, val durationNs: Long, val slowList: Boolean = false)
 
-    /** Area breaks ties at the fastest reported nominal frame rate. Unknown
-     * durations never beat known fast modes. Keep calibration-safe sizes
-     * together: an arbitrary scaled RAW cannot be written by DngCreator. */
-    fun selectRaw(modes: List<RawMode>, active: Extent, pixel: Extent?,
-                  preferFps: Boolean): RawMode? {
+    /** Capture always uses the largest calibrated full-FOV mode. A preview
+     * preference must never change the sensor payload sent to DNG or JPEG. */
+    fun selectRaw(modes: List<RawMode>, active: Extent, pixel: Extent?): RawMode? {
         val valid = modes.filter { it.size.valid }
         val exact = valid.filter { it.size == active || it.size == pixel }
         val pool = exact.ifEmpty {
             val full = fullFovCandidates(valid.map { it.size }, active.width, active.height, .025)
             valid.filter { it.size in full }.ifEmpty { valid }
         }
-        fun fps(m: RawMode): Long = when {
-            !preferFps -> 0L
-            m.durationNs > 0L -> (1_000_000_000L + m.durationNs/2) / m.durationNs
-            m.slowList -> -1L
-            else -> 0L
-        }
-        return pool.maxWithOrNull(compareBy<RawMode> { fps(it) }.thenBy { it.size.area }
+        return pool.maxWithOrNull(compareBy<RawMode> { it.size.area }
             .thenBy { if (it.durationNs > 0) -it.durationNs else Long.MIN_VALUE })
+    }
+
+    /** SurfaceTexture is display-only. Retain the full field, with no benefit
+     * from allocating a larger preview than the one that fills the display. */
+    fun selectDisplay(candidates: List<Extent>, screenShortSide: Int, preferFps: Boolean,
+                      minFrameNs: (Extent) -> Long): Extent? {
+        val valid = candidates.filter { it.valid }
+        val screen = screenShortSide.coerceAtLeast(1)
+        val native = valid.filter { min(it.width,it.height) >= screen }.minByOrNull { it.area }
+            ?: valid.maxByOrNull { it.area } ?: return null
+        if (!preferFps) return native
+        val target = min(screen,1080)
+        val pool = valid.filter { min(it.width,it.height) in min(target,720)..target }
+        return pool.maxWithOrNull(compareBy<Extent> {
+            val ns = minFrameNs(it)
+            if (ns > 0L) (1_000_000_000L + ns/2)/ns else 0L
+        }.thenBy { it.area }) ?: native
     }
 
     const val DEFAULT_ASPECT_TOLERANCE = 0.03
@@ -68,36 +77,9 @@ object CameraStreamGeometryPolicy {
             .toList()
     }
 
-    /**
-     * Prefer the optimized/recommended pool only when it preserves full sensor aspect. If it does
-     * not, use the standard Camera2 pool with full sensor aspect. Last-resort fallback is standard
-     * before preferred so a recommendation can never hide a more complete standard stream list.
-     */
-    fun prioritizedFullFovPool(
-        preferred: Collection<Extent>,
-        standard: Collection<Extent>,
-        sensorWidth: Int,
-        sensorHeight: Int,
-        aspectTolerance: Double = DEFAULT_ASPECT_TOLERANCE
-    ): List<Extent> {
-        val preferredFull = fullFovCandidates(
-            preferred,
-            sensorWidth,
-            sensorHeight,
-            aspectTolerance
-        )
-        if (preferredFull.isNotEmpty()) return preferredFull
-
-        val standardFull = fullFovCandidates(
-            standard,
-            sensorWidth,
-            sensorHeight,
-            aspectTolerance
-        )
-        if (standardFull.isNotEmpty()) return standardFull
-
-        val standardValid = standard.filter { it.valid }
-        if (standardValid.isNotEmpty()) return standardValid
-        return preferred.filter { it.valid }
-    }
+    /** A smaller preview recommendation must not displace a JPEG master. */
+    fun selectYuv(candidates: Collection<Extent>, sensorWidth: Int, sensorHeight: Int): Extent? =
+        fullFovCandidates(candidates, sensorWidth, sensorHeight)
+            .ifEmpty { candidates.filter { it.valid } }
+            .maxByOrNull { it.area }
 }

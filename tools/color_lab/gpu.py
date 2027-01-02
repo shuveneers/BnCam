@@ -95,7 +95,7 @@ class Vulkan:
         self.stats=dict(clipped=int(stats[539]),samples=int(stats[540]),reserve=float(stats.view('f')[550]))
         assert k[0][:len(data)]==data
         return np.frombuffer(k[1][:4*w*h],'u1').reshape(h,w,4)[:,:,:3].astype(float)/255
-    def sensor(self,src,wb=(1,1,1),matrix=np.eye(3),pattern=0,route=(1,),cov=None,luma=False,chroma=True,diagnostic=False,hsm=None,edge_repair=False):
+    def sensor(self,src,wb=(1,1,1),matrix=np.eye(3),pattern=0,route=(1,),cov=None,luma=False,chroma=True,diagnostic=False,hsm=None,edge_repair=False,clip_source=None):
         k=self.d
         h,w=src.shape[:2]
         model=cov is not None
@@ -116,7 +116,8 @@ class Vulkan:
         def dispatch(mode,step=1):
             values=(*wb,.0001,*np.ravel(matrix),1,1,1) if mode==3 or mode>=14 else [0]*16
             push=pack('4I16f4I8f',w,h,pattern,mode,*values,((31 if luma else 27) | (32 if edge_repair else 0)) if model else 0,
-                      3,3,0,*m[0],0,.9 if luma else 0,int(diagnostic),int(model and chroma))
+                      3,3,int(mode==3 and clip_source=="neutral"),*m[0],
+                      int(mode==3 and clip_source is not None),.9 if luma else 0,int(diagnostic),int(model and chroma))
             k.run(push,groups((w+step-1)//step),groups((h+step-1)//step))
         if src.ndim==2:
             put(k[0],src)
@@ -126,5 +127,20 @@ class Vulkan:
         self.demosaic=read(1)
         if model:
             for mode,step in zip(range(14,21),(4,8,16,32,16,8,4)):dispatch(mode,step)
+        if clip_source is not None:
+            # Mirror writeSourceClipConfidenceCell for a known linear RAW.
+            # The actual production AWB+CCM shader samples this map in mode 3.
+            assert src.ndim==2 and h%2==w%2==0
+            c=src.reshape(h//2,2,w//2,2).transpose(0,2,1,3).reshape(h//2,w//2,4)
+            t=np.clip((c-.94)/.06,0,1)
+            if clip_source=="neutral":
+                confidence=1-t**3*(t*(t*6-15)+10)
+                packed=np.rint(255*confidence).astype('u1').tobytes()
+                k[0][:len(packed)]=packed
+            else:
+                assert clip_source=="spectra"
+                confidence=1-t*t*(3-2*t)
+                v=.55*confidence.min(2)+.45*confidence.mean(2)
+                put(k[0],np.where(c.min(2)>=.99,0,v))
         dispatch(3)
         return read(2)

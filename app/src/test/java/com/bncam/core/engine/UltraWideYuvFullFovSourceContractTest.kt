@@ -17,8 +17,10 @@ class UltraWideYuvFullFovSourceContractTest {
     fun `yuv pipeline cannot let cropped recommended streams hide standard full fov geometry`() {
         val manager = source("src/main/java/com/bncam/core/engine/BnCameraManager.kt")
 
-        assertTrue(manager.contains("CameraStreamGeometryPolicy.prioritizedFullFovPool"))
-        assertTrue(manager.contains("STANDARD_YUV_FULL_FOV_FALLBACK"))
+        val master = manager.substringAfter("private suspend fun buildPipelineIdentity").substringBefore("private fun decidePipelineReset")
+        assertTrue(master.contains("CameraStreamGeometryPolicy.selectYuv"))
+        assertTrue(master.contains("availableSizes.maxByOrNull"))
+        assertFalse(master.contains("USECASE_PREVIEW"))
         assertFalse(
             "YUV must not blindly replace the standard size list with PREVIEW recommendations",
             manager.contains("sizes = recSizes.toTypedArray()")

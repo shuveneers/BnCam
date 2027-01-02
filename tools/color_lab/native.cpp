@@ -47,7 +47,7 @@ LAB void render(int n,const float* src,const float* controls,float sigma,float r
         Rgb a{src[0],src[1],src[2]};
         float y=rawY(a.r,a.g,a.b);
         float sat=baseline::rawSceneSaturation(a.r,a.g,a.b);
-        out[0]=baseline::rawSceneColorGain(a.r,a.g,a.b,y,sigma,sat);
+        out[0]=baseline::rawSceneColorGain(a.r,a.g,a.b,y,sigma,sat,res);
         out[1]=out[0];
         out[2]=sat;
         float cone=out[3]=y>1e-12f?rawConeGain(a.r,a.g,a.b,y):0;
@@ -55,7 +55,7 @@ LAB void render(int n,const float* src,const float* controls,float sigma,float r
         Rgb t=(flags&1)?a:softHighlightTone(a,res);
         float l=rawY(t.r,t.g,t.b);
         auto fn=baseline::rawSceneColorGain;
-        float gain=out[5]=(flags&8)?1:fn(t.r,t.g,t.b,l,sigma,sat);
+        float gain=out[5]=(flags&8)?1:fn(t.r,t.g,t.b,l,sigma,sat,res);
         Rgb c{};
         for(int j=0;j<3;j++) {out[6+j]=t[j];out[9+j]=c[j]=l+(t[j]-l)*gain;}
         auto d=(flags&16)?c:softHighlightGamut(c,t);

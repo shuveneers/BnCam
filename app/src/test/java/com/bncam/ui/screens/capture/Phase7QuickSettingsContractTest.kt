@@ -1,11 +1,32 @@
 package com.bncam.ui.screens.capture
 
 import java.io.File
+import com.bncam.data.settings.ViewfinderQuickSettingIds
+import kotlin.test.assertEquals
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class Phase7QuickSettingsContractTest {
+    @Test fun defaultsAndPencilAssignmentsUseTheSameNineSlots() {
+        val ids = ViewfinderQuickSettingIds
+        assertEquals(listOf("flash","timer","debug","output","viewfinder","ae_control",
+            "metering","histogram","focus_peaking"),ids.resolve(emptyList()))
+        assertEquals(ids.all.size, ids.all.distinct().size)
+        val old = listOf("flash","timer","watermark","output","viewfinder","geotag",
+            "focus_peaking","metering","histogram")
+        assertEquals(old,ids.resolve(old))
+        assertEquals("debug",ids.assign(old,2,"debug")[2])
+        for (id in ids.all) for (slot in 0..8) {
+            val result = ids.assign(ids.defaults,slot,id)
+            assertEquals(id,result[slot])
+            assertEquals(9,result.distinct().size)
+            assertEquals(result,ids.resolve(result))
+        }
+        assertEquals("debug",ids.assign(ids.defaults,2,"flash")[0])
+        assertEquals(ids.defaults,ids.resolve(listOf(" flash ","flash","invalid")))
+    }
+
     private fun source(path: String): String = File(path).readText()
 
     @Test
@@ -37,7 +58,15 @@ class Phase7QuickSettingsContractTest {
             "repository.setFocusTracking(enabled)",
             "repository.setHorizonLeveler(enabled)",
             "repository.setFaceDetection(enabled)",
-            "repository.setQuickSettingsAssignments(normalized.take(9))",
+            "repository.setQuickSettingsAssignments(normalized)",
+            "repository.setEnableShotLogger(enabled)",
+            "repository.setRawStreamPriority(value)",
+            "repository.setGridLines(value)",
+            "repository.setCenterCrosshair(enabled)",
+            "repository.setFocusData(enabled)",
+            "repository.setCameraSounds(enabled)",
+            "repository.setForceMaxBrightness(enabled)",
+            "repository.setHapticFeedback(enabled)",
             "repository.setUltraHdrGainmapEnabled(!turnOff)",
             "repository.setUltraHdrGainmapEnabled(false)"
         ).forEach { expected -> assertTrue(camera.contains(expected), expected) }

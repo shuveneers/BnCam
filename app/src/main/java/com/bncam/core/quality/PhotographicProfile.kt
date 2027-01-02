@@ -24,14 +24,36 @@ enum class PhotoControl(val page: PhotoPage, val title: String, val hint: String
     BLUE(PhotoPage.COLOR, "Blue Tone", "Adjust blue and cyan colors."),
     POP(PhotoPage.DETAIL, "Pop", "Emphasize local contrast. Sharpening and denoise remain in Original settings.", true),
     VIGNETTE(PhotoPage.EFFECTS, "Vignette", "Shade the edges of the frame.", true),
-    TONE(PhotoPage.LIGHT, "Tone", "Lift shadows and soften bright areas while keeping midtones steady.", true),
+    TONE(PhotoPage.LIGHT, "Tone", "Balance dark and light areas. -1 is off, 0 is standard and +1 adds a little more lift and highlight protection."),
     SATURATION(PhotoPage.COLOR, "Saturation", "Shared with Original settings. Zero retains the BnCam baseline.");
 
     val key get() = if (this == SATURATION) ProfileIspKeys.PRESENCE_SATURATION else "photo_v1_" + name.lowercase()
     val minimum get() = if (gain) 0f else -1f
-    fun safe(value: Float) = if (value.isFinite()) value.coerceIn(minimum, 1f) else 0f
+    // Keep photo_v1_tone in physical strength units. Existing overrides and
+    // portable profiles retain their exact appearance, including explicit Off.
+    val defaultStrength get() = if (this == TONE) 1f else 0f
+    fun safe(value: Float): Float = when {
+        !value.isFinite() -> defaultStrength
+        this == TONE -> value.coerceIn(0f, 1f + TONE_EXTENSION)
+        else -> value.coerceIn(minimum, 1f)
+    }
+
+    fun sliderValue(stored: Float): Float {
+        val strength = safe(stored)
+        if (this != TONE) return strength
+        val delta = strength - 1f
+        return if (delta <= 0f) delta else (delta / TONE_EXTENSION).coerceAtMost(1f)
+    }
+
+    fun strengthAt(slider: Float): Float {
+        if (!slider.isFinite()) return defaultStrength
+        if (this != TONE) return safe(slider)
+        val x = slider.coerceIn(-1f, 1f)
+        return 1f + if (x <= 0f) x else TONE_EXTENSION * x
+    }
 
     companion object {
+        private const val TONE_EXTENSION = .15f
         val nativeControls = entries.filterNot { it == SATURATION }
         val byKey = entries.associateBy { it.key }
     }
@@ -43,9 +65,9 @@ data class PhotographicProfile private constructor(private val values: List<Floa
     fun parameters() = PhotoControl.nativeControls.associate { it.key to values[it.ordinal] }
     companion object {
         fun from(source: Map<String, Float>) = PhotographicProfile(
-            PhotoControl.nativeControls.map { it.safe(source[it.key] ?: 0f) }
+            PhotoControl.nativeControls.map { it.safe(source[it.key] ?: it.defaultStrength) }
         )
-        val Neutral = from(emptyMap())
+        val Neutral = from(mapOf(PhotoControl.TONE.key to 0f))
     }
 }
 

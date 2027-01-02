@@ -5,6 +5,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RawColorHistoryTest {
+    @Test fun toneSetpointKeepsStoredAndPortableStrengths() {
+        val tone = PhotoControl.TONE
+        assertEquals(-1f, tone.minimum, 0f)
+        assertEquals(0f, tone.strengthAt(-1f), 0f)
+        assertEquals(1f, tone.strengthAt(0f), 0f)
+        assertEquals(1.15f, tone.strengthAt(1f), 0f)
+        assertEquals(1f, PhotographicProfile.from(emptyMap()).transport()[tone.ordinal], 0f)
+        assertEquals(0f, PhotographicProfile.Neutral.transport()[tone.ordinal], 0f)
+        assertEquals(1f, LibpatcherProfileResolver.byKey.getValue(tone.key).portableDefault!!.toFloat(), 0f)
+        for (n in -100..100) {
+            val position = n/100f
+            val stored = tone.strengthAt(position)
+            val snapshot = ProfilePreferences.sanitize(ProfileSettingsSnapshot(floatValues=mapOf(tone.key to stored)))
+            val profile = LibpatcherProfileResolver.photographic("1_profile_1",snapshot)
+            assertEquals(stored,profile.transport()[tone.ordinal],0f)
+            assertEquals(position,tone.sliderValue(profile.parameters().getValue(tone.key)),1e-6f)
+            assertEquals(PhotographicProfile.Neutral,LibpatcherProfileResolver.photographic("disabled",snapshot))
+        }
+    }
+
     private val t = RawColorHistory.Frame("wide", 5, 800000000L, 320, 10000000L)
     private val m = floatArrayOf(1.2f,-.2f,0f,0f,1f,0f,0f,-.1f,1.1f)
     private val indoor = floatArrayOf(1.42321f, 1f, 1f, 2.51388f)

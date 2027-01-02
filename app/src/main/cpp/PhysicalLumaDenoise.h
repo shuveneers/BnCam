@@ -18,7 +18,7 @@ inline Model fromNoiseState(const spectra2::NoiseState& state, bool available) {
     Model m{float(state.varianceY), float(state.confidence)};
     return available && m.valid() ? m : Model{};
 }
-struct Result { Pixel pixel; float hf=0, mid=0, structure=0, pressure=0, support=0, agreement=0, hfDelta=0, midDelta=0; };
+struct Result { Pixel pixel; float hf=0, mid=0, structure=0, pressure=0, support=0, agreement=0, hfDelta=0, midDelta=0, textureDelta=0; };
 #include "vulkan/shaders/luma_reconstruction.glsl"
 // Redundant directional lifting residuals at spacing 1 and 2. Each prediction
 // reproduces affine illumination exactly; no coarse/DC band is attenuated.
@@ -44,6 +44,7 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
     const float pressure=adaptive ? bncam::physical::noisePressure(v,center) : 0.f;
     float correction=0.f,structure=0.f,support=0.f,agreement=0.f;
     float sumY=0.f,squaresY=0.f,sx=0.f,sy=0.f,strongestLine=0.f;
+    float low=0.f,high=0.f,textureDelta=0.f;
     float authority[2],applied[2],previous[4],priorSupport[4];
     const int dx[4]={1,0,1,1}, dy[4]={0,1,1,-1};
     bool adaptiveCoherentLuma=model.adaptiveCoherentLuma;
@@ -72,6 +73,8 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
                 if(!std::isfinite(r))return {postChroma};
                 if(dir==0){
                     float l=a-center,h=b-center,m=band==0?c-center:0.f;
+                    low=min(low,min(l,min(h,m)));
+                    high=max(high,max(l,max(h,m)));
                     sumY+=l+h+m;
                     squaresY+=l*l+h*h+m*m;
                     sx+=float(radius)*(h-l);
@@ -130,10 +133,11 @@ Result filter(int x, int y, Model model, Pixel postChroma, Read read, Shape shap
         applied[1]*=1.f-blend;
         authority[0]+=blend*(gain-authority[0]);
         authority[1]*=1.f-blend;
+        textureDelta=textureResidual(sumY,squaresY,sx,sy,v,center,low,high,agreement,structure);
         correction=applied[0]+applied[1];
     }
     Pixel out{postChroma[0]-correction,postChroma[1]-correction,postChroma[2]-correction};
     if(!chroma::finite(out)) return {postChroma};
-    return {out,authority[0],authority[1],structure,pressure,support,agreement,applied[0],applied[1]};
+    return {out,authority[0],authority[1],structure,pressure,support,agreement,applied[0],applied[1],textureDelta};
 }
 } // namespace bncam::luma

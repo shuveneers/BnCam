@@ -727,7 +727,7 @@ void renderPass() {
     float shot = uintBitsToFloat(statsBuffer[PHYSICAL_NOISE_GREEN_S_INDEX]);
     float readNoise = uintBitsToFloat(statsBuffer[PHYSICAL_NOISE_GREEN_S_INDEX+1u]);
     float sigma = min(0.05,pc.postRawGain*sqrt(max(0.0,shot*sensor.g+readNoise)));
-    rgb = vec3(y)+(rgb-vec3(y))*rawSceneColorGain(rgb.r,rgb.g,rgb.b,y,sigma,sceneSat);
+    rgb = vec3(y)+(rgb-vec3(y))*rawSceneColorGain(rgb.r,rgb.g,rgb.b,y,sigma,sceneSat,reserve);
     rgb = rawOutputGamut(rgb,rendered);
     // Profile Tone must not contaminate the existing analysis buffer.
     if (PHOTO_AT(12) != 0.0) {

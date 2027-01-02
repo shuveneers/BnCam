@@ -108,12 +108,21 @@ RAW_FN float rawOpponentGain(float y,float target,float peak,float reserve,float
     float desired=target/y;
     float span=max(0.0f,peak-y);
     float endpoint=rawShoulder(peak,reserve);
-    float cap=endpoint+(0.53f-0.16f*reserve)*(1.0f-endpoint);
+    // Give highly saturated colours more room only if the scene
+    // has not reserved that headroom for highlight gradients.
+    float primary=rawUnitRamp(.70f,.97f,spread/peak)*(1.0f-reserve);
+    float cap=endpoint+(0.53f+0.16f*primary-0.16f*reserve)*(1.0f-endpoint);
     float ratio=span*desired/max(1.e-12f,cap-target);
     float color=desired*rawChromaGain(ratio,0.90f);
     // Keep near-white light and its residual noise on the luminance slope.
     // A narrow transition exaggerates small differences in pale highlights.
-    float evidence=rawUnitRamp(0.24f,0.65f,spread/peak);
+    // Above diffuse white, retain some scene chroma even when the
+    // shoulder has very little slope. Keep the transition broad in Y
+    // and attenuate it for colours with a distant minimum channel.
+    float sat=spread/peak;
+    float evidence=rawUnitRamp(0.24f,0.65f,sat);
+    float pale=rawUnitRamp(.04f,.23f,sat)*(1.0f-rawUnitRamp(.23f,.47f,sat));
+    evidence+=(1.0f-evidence)*pale*(.055f+.135f*rawUnitRamp(.70f,1.52f,y));
     if (evidence>=1.0f) return color;
     float secant=(endpoint-target)/max(span,1.e-7f);
     if (span<0.002f) {

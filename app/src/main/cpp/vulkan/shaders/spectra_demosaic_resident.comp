@@ -984,9 +984,9 @@ void main() {
         tileOpponent[localIndex]=vec4(chromaAuthority,any(notEqual(rawForWb,rawInput))?1.0:0.0,ye);
         tileOpponent[256u+localIndex]=vec4(ye,ye*ye,ci.yz);
         chromaStats2[localIndex]=vec4(dot(ci.yz,ci.yz),co.yz,dot(co.yz,co.yz));
-        vec3 lumaTelemetry; vec4 detail;
+        vec3 lumaTelemetry; vec4 detail; float textureDelta;
         vec3 postChroma=rawForWb;
-        rawForWb=physicalLumaDenoise(ivec2(gid),postChroma,lumaTelemetry,detail);
+        rawForWb=physicalLumaDenoise(ivec2(gid),postChroma,lumaTelemetry,detail,textureDelta);
         vec3 fineResult=rawForWb;
         vec3 lift=vec3(0);
         vec4 localModel=chromaNoise(ivec2(gid));
@@ -996,7 +996,9 @@ void main() {
             float protect;
             lift=liftBand(int(gid.x),int(gid.y),evidence,vec4(cameraVariance(ivec2(gid)),localModel.yzw),protect,
                 vec3(0,fineDelta),vec3(0,retainedChroma));
-            rawForWb=mix(rawForWb,postChroma,protect);
+            // Apply detail only where the coarser scale independently
+            // protects the original signal from fine noise removal.
+            rawForWb=mix(rawForWb,postChroma+vec3(textureDelta),protect);
             fineResult=rawForWb;
             lumaTelemetry.xy*=1.0-protect;
             detail.zw*=1.0-protect;

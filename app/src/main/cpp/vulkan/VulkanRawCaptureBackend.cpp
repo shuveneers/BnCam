@@ -374,6 +374,35 @@ bool VulkanRawCaptureBackend::ensureInitializedLocked(VkDevice device, std::stri
 }
 
 
+bool VulkanRawCaptureBackend::ensureSupportPipelineLocked(VkDevice device) {
+#if BNCAM_VMA_HEADER_AVAILABLE && BNCAM_SINGLE_SUPPORT_SHADER_AVAILABLE
+    if (!supportPipeline_) {
+        const auto& code=getSingleSupportSpirv();
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize=code.size()*sizeof(std::uint32_t); info.pCode=code.data();
+        VkShaderModule module=VK_NULL_HANDLE;
+        if(vkCreateShaderModule(device,&info,nullptr,&module)!=VK_SUCCESS)return false;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module=module;
+        ci.stage.pName="main"; ci.layout=pipelineLayout_;
+        const auto rc=VulkanPipelineCacheRegistry::createComputePipelines(device,1,&ci,nullptr,&supportPipeline_);
+        vkDestroyShaderModule(device,module,nullptr);
+        if(rc!=VK_SUCCESS)return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void VulkanRawCaptureBackend::prepareSupport(VkDevice device) noexcept try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (initialized_ && initializedDevice_ == device) ensureSupportPipelineLocked(device);
+} catch (...) {
+    // Optional warmup. Recovery can still retry or use the reference path.
+}
+
 // The immutable canonical buffer and mapped readback buffer already exist for
 // DNG publication. Only the two input planes and a confidence grid need space.
 // All dispatches for a shot share one submission, with no mid-pass CPU reads.
@@ -423,20 +452,7 @@ SingleSupportResult VulkanRawCaptureBackend::recoverSingle(
     }
     if (!limits.fits(total) || total>INT32_MAX) return result;
     result.error=3;
-    if (!supportPipeline_) {
-        const auto& code=getSingleSupportSpirv();
-        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        info.codeSize=code.size()*sizeof(std::uint32_t); info.pCode=code.data();
-        VkShaderModule module=VK_NULL_HANDLE;
-        if(vkCreateShaderModule(device,&info,nullptr,&module)!=VK_SUCCESS)return result;
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module=module;
-        ci.stage.pName="main"; ci.layout=pipelineLayout_;
-        const auto rc=VulkanPipelineCacheRegistry::createComputePipelines(device,1,&ci,nullptr,&supportPipeline_);
-        vkDestroyShaderModule(device,module,nullptr);
-        if(rc!=VK_SUCCESS)return result;
-    }
+    if (!ensureSupportPipelineLocked(device)) return result;
     result.error=4;
     auto start=Clock::now();
     std::string reason;

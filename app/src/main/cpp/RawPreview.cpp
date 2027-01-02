@@ -283,7 +283,7 @@ void toneAndPackPreview(
                 const float lum=bncam::tone::rawY(r,g,b);
                 const float sigma=std::min(.05f,exposureGain*std::sqrt(std::max(0.f,shot*row[x][1]+readNoise)));
                 const float gain=bncam::baseline::rawSceneColorGain(r,g,b,lum,sigma,
-                        bncam::baseline::rawSceneSaturation(scene.r,scene.g,scene.b));
+                        bncam::baseline::rawSceneSaturation(scene.r,scene.g,scene.b),reserve);
                 r=lum+(r-lum)*gain;g=lum+(g-lum)*gain;b=lum+(b-lum)*gain;
                 applyBncamProfileColorManagement(r,g,b,quality,false,false);
                 auto mapped=bncam::tone::softHighlightGamut({r,g,b},tone);

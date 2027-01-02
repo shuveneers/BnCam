@@ -250,9 +250,14 @@ object SingleRaw16FrameBuilder {
         } ?: return null
         val nativeRaw16Buffer = if (supportAnchor != null && awaitSupport != null) {
             try {
+                val start = System.nanoTime()
+                SupportRecovery.prepare()
+                val prepareUs = (System.nanoTime()-start)/1000L
                 val leases = awaitSupport()
                 if (leases.isEmpty()) original
-                else SupportRecovery.apply(original, supportAnchor, leases, initialContract, supportReport)
+                else SupportRecovery.apply(original, supportAnchor, leases, initialContract) {
+                    supportReport("$it prepareUs=$prepareUs")
+                }
             } catch (failure: Throwable) {
                 original.close()
                 throw failure
